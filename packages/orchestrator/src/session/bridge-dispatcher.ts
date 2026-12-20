@@ -125,6 +125,8 @@ export async function executeBridgeRun(
   let bridgeTokensDelta = 0;
   let transcriptFinalized = false;
   let shouldEvictWarmSession = false;
+  let droppedPostAbortFrame = false;
+  let bridgeConfirmedAborted = false;
   let finalizedPreviousEngine: AgentEngineType | undefined;
   let plannedDispatch: PlannedBridgeDispatch | undefined;
   const transcript = createBridgeTranscriptAccumulator();
@@ -179,8 +181,9 @@ export async function executeBridgeRun(
     finalizedPreviousEngine = finalized.previousEngineType;
     if (plannedDispatch && !nativeCompleted) {
       const persistedHandle = persistBridgeTurnHandleState({
-        orchestrator: deps.orchestrator, context, engineType, baseTurn,
-        planned: plannedDispatch, terminalStatus, transcriptPersisted: finalized.persisted, nowFn: deps.nowFn
+        orchestrator: deps.orchestrator, context, engineType, baseTurn, planned: plannedDispatch,
+        terminalStatus, transcriptPersisted: finalized.persisted,
+        abortedCleanly: bridgeConfirmedAborted && !droppedPostAbortFrame, nowFn: deps.nowFn
       });
       if (persistedHandle.invalidatedHandle) shouldEvictWarmSession = true;
     }
@@ -225,7 +228,9 @@ export async function executeBridgeRun(
           !('error' in env) &&
           env.payload.type === 'run.finished' &&
           env.payload.status === 'aborted';
+        if (abortedFrame) bridgeConfirmedAborted = true;
         if (controller.signal.aborted && !abortedFrame) {
+          droppedPostAbortFrame = true;
           if (!('error' in env) && engineType.startsWith('acp:')) continue;
           break;
         }
@@ -263,12 +268,8 @@ export async function executeBridgeRun(
         if (payload.type === 'tool.approval_required') {
           deps.interactions.ensurePendingApprovalEntry(
             {
-              projectId: env.projectId,
-              agentId: env.agentId,
-              runId: env.runId,
-              callId: payload.callId,
-              toolName: payload.toolName,
-              args: payload.args
+              projectId: env.projectId, agentId: env.agentId, runId: env.runId,
+              callId: payload.callId, toolName: payload.toolName, args: payload.args
             },
             controller.signal
           );
@@ -277,11 +278,7 @@ export async function executeBridgeRun(
           emittedBridgeApprovalResolutions.add(payload.callId);
           await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
         } else if (payload.type === 'plan.updated') {
-          try {
-            deps.orchestrator.store.upsertAgentPlan(project.projectId, payload.plan);
-          } catch {
-            // Best-effort ACP plan persistence
-          }
+          try { deps.orchestrator.store.upsertAgentPlan(project.projectId, payload.plan); } catch { /* best-effort */ }
         } else if (payload.type === 'tool.started' || payload.type === 'turn.llm_request') {
           await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
         } else if (payload.type === 'run.paused') {
@@ -292,12 +289,9 @@ export async function executeBridgeRun(
           finished = true;
           bridgeFinalStatus = payload.status;
           bridgeTokensDelta =
-            payload.totalUsage.inputTokens +
-            payload.totalUsage.cacheReadTokens +
-            payload.totalUsage.cacheWriteTokens +
-            payload.totalUsage.outputTokens;
-          // Persist canonical transcript BEFORE emitting `run.finished` so synchronous/microtask
-          // observers (e.g. CloudConnector) read the freshly persisted turn without racing.
+            payload.totalUsage.inputTokens + payload.totalUsage.cacheReadTokens +
+            payload.totalUsage.cacheWriteTokens + payload.totalUsage.outputTokens;
+          // Persist canonical transcript BEFORE emitting `run.finished` so observers never race.
           finalizeTranscriptOnce(payload.status);
         }
         await record(persistedPayload, env.timestamp, env.groupId);
@@ -329,6 +323,16 @@ export async function executeBridgeRun(
       });
     }
     if (retry) {
+      if (plannedDispatch) {
+        const { invalidatedHandle } = persistBridgeTurnHandleState({
+          orchestrator: deps.orchestrator, context, engineType, baseTurn, planned: plannedDispatch,
+          terminalStatus: 'failed', transcriptPersisted: false, abortedCleanly: false, nowFn: deps.nowFn
+        });
+        if (invalidatedHandle) {
+          await deps.evictBridgeSessions?.(agent.agentId, engineType).catch(() => {});
+          await bridge?.evictSession?.(agent.agentId).catch(() => {});
+        }
+      }
       const nativeRunId = recordedEvents.length ? `${runId}_fallback` : runId;
       if (session.activeRun) session.activeRun.nativeRunId = nativeRunId;
       await record({

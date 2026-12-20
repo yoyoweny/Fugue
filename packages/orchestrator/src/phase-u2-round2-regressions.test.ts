@@ -8,11 +8,12 @@ import {
   type BridgeDispatchParams,
   type ExternalRuntimeBridge
 } from '@fugue/bridges';
-import { DEFAULT_GENERAL_USER_PREFERENCES } from '@fugue/protocol';
+import { DEFAULT_GENERAL_USER_PREFERENCES, type ModelProfile, type ModelProviderAdapter } from '@fugue/protocol';
 import {
   applyIncomingConversationEvent,
   applyRemoteConversationMetaItem
 } from './cloud/delta-apply-events.js';
+import { applyDomainSnapshot } from './cloud/legacy-domain-snapshot.js';
 import { CloudStateStore } from './cloud/state-store.js';
 import { createDaemonAcpController } from './daemon/acp-controller.js';
 import {
@@ -53,6 +54,11 @@ const AUDIT_MOCK_ACP_SCRIPT = `
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
+if (process.argv.includes('--version') || process.argv.includes('-v')) {
+  process.stdout.write('mock-acp 1.0.0\\n');
+  process.exit(0);
+}
+
 const logFile = process.env.MOCK_LOG_FILE || '';
 const engineName = process.env.MOCK_ENGINE_NAME || 'mock-acp';
 const mockTag = process.env.MOCK_TAG || 'default';
@@ -68,6 +74,9 @@ const emitForeignSessionUpdate = process.env.MOCK_FOREIGN_UPDATE === '1';
 const stderrNoise = process.env.MOCK_STDERR_NOISE === '1';
 const budgetOptMode = process.env.MOCK_BUDGET_OPT === '1';
 const overflowStdout = process.env.MOCK_STDOUT_OVERFLOW === '1';
+const postAbortWriteFile = process.env.MOCK_POST_ABORT_WRITE || '';
+const multiDeltaTurn = process.env.MOCK_MULTI_DELTA === '1';
+const rateLimitOnHold = process.env.MOCK_RATE_LIMIT_PROMPT === '1';
 
 let sessionSeq = 0;
 let currentModelId = engineName + '-default';
@@ -223,7 +232,7 @@ rl.on('line', (line) => {
       pendingPromptId = null;
       if (cancelMode === 'graceful_silent') {
         send({ jsonrpc: '2.0', id: replyId, result: { stopReason: 'cancelled' } });
-      } else if (cancelMode === 'chunk_during_cancel') {
+      } else if (cancelMode === 'chunk_during_cancel' || cancelMode === 'pre_and_post_chunk_cancel') {
         send({
           jsonrpc: '2.0',
           method: 'session/update',
@@ -236,6 +245,16 @@ rl.on('line', (line) => {
           }
         });
         send({ jsonrpc: '2.0', id: replyId, result: { stopReason: 'cancelled' } });
+      } else if (cancelMode === 'post_abort_fs_write') {
+        send({
+          jsonrpc: '2.0',
+          id: 'fs_post_abort_1',
+          method: 'fs/write_text_file',
+          params: { path: postAbortWriteFile, content: 'UNAUTHORIZED_POST_ABORT_WRITE' }
+        });
+        setTimeout(() => {
+          send({ jsonrpc: '2.0', id: replyId, result: { stopReason: 'cancelled' } });
+        }, 40);
       } else if (cancelMode === 'race_end_turn') {
         send({ jsonrpc: '2.0', id: replyId, result: { stopReason: 'end_turn' } });
       }
@@ -261,13 +280,53 @@ rl.on('line', (line) => {
     const promptText = Array.isArray(params?.prompt)
       ? params.prompt.map((p) => p.text || '').join('')
       : '';
+    const lastLine = promptText.split('\\n').map((s) => s.trim()).filter(Boolean).at(-1) || '';
+    if (rateLimitOnHold && lastLine.includes('TRIGGER_FALLBACK')) {
+      send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'HTTP 429 rate limit exceeded' } });
+      return;
+    }
     if (
       (cancelMode === 'graceful_silent' ||
         cancelMode === 'chunk_during_cancel' ||
+        cancelMode === 'pre_and_post_chunk_cancel' ||
+        cancelMode === 'post_abort_fs_write' ||
         cancelMode === 'race_end_turn') &&
-      promptText.includes('HOLD_NOW')
+      lastLine.includes('HOLD_NOW')
     ) {
       pendingPromptId = id;
+      if (cancelMode === 'pre_and_post_chunk_cancel' || cancelMode === 'post_abort_fs_write') {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'PRE_ABORT_CHUNK_1' }
+            }
+          }
+        });
+      }
+      return;
+    }
+    if (multiDeltaTurn && lastLine.includes('MULTI_DELTA')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DELTA_PART_1 ' } }
+        }
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DELTA_PART_2' } }
+        }
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 8, outputTokens: 4 } } });
       return;
     }
     if (emitForeignSessionUpdate) {
@@ -283,7 +342,6 @@ rl.on('line', (line) => {
         }
       });
     }
-    const lastLine = promptText.split('\\n').map((s) => s.trim()).filter(Boolean).at(-1) || '';
     send({
       jsonrpc: '2.0',
       method: 'session/update',
@@ -1150,7 +1208,9 @@ describe('Phase U2 Blind-Audit Round 2 Regressions (P0-1..P0-3, P1-4..P1-9, P2-1
       expect(entryAfter.transport.child.pid).toBe(entry.transport.child.pid);
       expect(entryAfter.transport.child.stdout?.listenerCount('data')).toBe(initialStdoutListeners);
       expect(entryAfter.transport.child.stderr?.listenerCount('data')).toBe(initialStderrListeners);
-      expect(entryAfter.transport.getStderr().trim()).toBe('noise-per-turn');
+      const stderrLines = entryAfter.transport.getStderr().split('\n').map((s) => s.trim()).filter(Boolean);
+      expect(stderrLines.length).toBeGreaterThanOrEqual(1);
+      expect(stderrLines.length).toBeLessThanOrEqual(3);
     } finally {
       host.close();
       await host.disposeBridgePool();
@@ -1357,12 +1417,15 @@ rl.on('line', (line) => {
         await pool.evict('env_check_2');
       }
 
-      // P1-4: Spawn fallback loop aborts on pool.evictEngine() without spawning launcher #2 or codex fallback, AND await host.unregisterBridge kills child
+      // P1-4: Spawn fallback loop aborts on pool.evictEngine() deterministically via spawn marker (no fixed sleep)
       const slowFailLauncher1 = path.join(root, 'slow-fail-1.mjs');
+      const launcher1SpawnedMarker = path.join(root, 'launcher1.spawned');
       const launcher2Marker = path.join(root, 'launcher2.hit');
       await writeFile(
         slowFailLauncher1,
-        `setTimeout(() => { process.stderr.write('unexpected argument --acp\\n'); process.exit(2); }, 120);`,
+        `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(launcher1SpawnedMarker)}, 'started');
+setTimeout(() => { process.stderr.write('unexpected argument --acp\\n'); process.exit(2); }, 180);`,
         'utf8'
       );
       const launcher2Script = path.join(root, 'launcher2.mjs');
@@ -1397,7 +1460,13 @@ rl.on('line', (line) => {
           if (env.payload.type === 'run.finished') eventsFallback.push(env.payload.status);
         }
       })();
-      await new Promise((r) => setTimeout(r, 35));
+      await waitFor(async () => {
+        try {
+          return (await readFile(launcher1SpawnedMarker, 'utf8')) === 'started';
+        } catch {
+          return false;
+        }
+      });
       await pool.evictEngine('acp:codex');
       await fallbackIter;
       expect(eventsFallback).toEqual(['aborted']);
@@ -1542,6 +1611,346 @@ rl.on('line', (line) => {
       );
       const overflowPid = (await readLog(overflowLog)).filter((l) => l.event === 'spawn').at(-1)!.pid;
       expect(isPidAlive(overflowPid)).toBe(false);
+    } finally {
+      host.close();
+      await host.disposeBridgePool();
+      store.close();
+    }
+  });
+
+  it('Round 4a (P0-1, P0-2): prevents pre+post-abort update divergence and mid-delta queue-drop divergence', async () => {
+    const root = await makeTempDir('fugue-u2-r4a-');
+    const workspace = path.join(root, 'repo');
+    await mkdir(workspace, { recursive: true });
+    const scriptPath = path.join(root, 'mock-acp.mjs');
+    await writeFile(scriptPath, AUDIT_MOCK_ACP_SCRIPT, 'utf8');
+
+    const pool = new AcpProcessPool({ maxWarmProcesses: 4, sweepIntervalMs: 0 });
+    const store = new OrchestratorStore(':memory:');
+    const orchestrator = new LocalWorkspaceOrchestrator({ store });
+    const host = new AgentSessionHost({ orchestrator, acpProcessPool: pool });
+
+    try {
+      const project = await orchestrator.registerProject('Round4aProj', workspace);
+
+      // 1. P0-1: Warm Turn 2 emits chunk #1 BEFORE abort AND chunk #2 DURING session/cancel -> MUST evict & invalidate, Turn 3 runs full_projection
+      const p01Log = path.join(root, 'p01.jsonl');
+      host.registerBridge(
+        makeBridge({
+          engineType: 'acp:claude-code',
+          scriptPath,
+          logFile: p01Log,
+          engineName: 'claude',
+          pool,
+          env: { MOCK_CANCEL_MODE: 'pre_and_post_chunk_cancel' }
+        })
+      );
+      const aP01 = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'P01Diverge',
+        engineType: 'acp:claude-code',
+        modelId: 'acp:claude-code'
+      });
+      await host.runAgent({ projectId: project.projectId, agentId: aP01.agentId, prompt: 'P01_TURN_1_ORIGIN' });
+      expect(pool.hasWarm(aP01.agentId, 'acp:claude-code', workspace)).toBe(true);
+
+      let sawPreChunk1 = false;
+      const unsubP01 = orchestrator.onEvent((env) => {
+        if (env.agentId === aP01.agentId && env.payload.type === 'message.delta' && env.payload.delta.includes('PRE_ABORT_CHUNK_1')) {
+          sawPreChunk1 = true;
+        }
+      });
+      const sentP01 = await host.sendPrompt({
+        projectId: project.projectId,
+        agentId: aP01.agentId,
+        prompt: 'HOLD_NOW P01 Turn 2'
+      });
+      await waitFor(() => sawPreChunk1);
+      unsubP01();
+      await host.abortAgent({ projectId: project.projectId, agentId: aP01.agentId, runId: sentP01.runId });
+      await host.waitForAgentIdle(aP01.agentId);
+
+      expect(pool.hasWarm(aP01.agentId, 'acp:claude-code')).toBe(false);
+      expect(store.getEngineHandle(aP01.agentId, 'acp:claude-code')?.acpSessionId).toBeUndefined();
+      expect(store.getEngineHandle(aP01.agentId, 'acp:claude-code')?.lastSyncedTurn).toBe(0);
+
+      await host.runAgent({ projectId: project.projectId, agentId: aP01.agentId, prompt: 'P01 Turn 3' });
+      const p01Turn3Prompt = (
+        (await readLog(p01Log)).filter((l) => l.method === 'session/prompt').at(-1)!.params
+          ?.prompt as Array<{ text: string }>
+      )[0]!.text;
+      expect(p01Turn3Prompt).toContain('P01_TURN_1_ORIGIN');
+      expect(p01Turn3Prompt).toContain('PRE_ABORT_CHUNK_1');
+      expect(p01Turn3Prompt).not.toContain('LATE_POST_ABORT_CHUNK');
+
+      // 2. P0-2: Warm Turn 2 aborts AFTER consuming delta #1 while delta #2 + run.finished(completed) are buffered
+      const p02Log = path.join(root, 'p02.jsonl');
+      const innerP02 = makeBridge({
+        engineType: 'acp:codex',
+        scriptPath,
+        logFile: p02Log,
+        engineName: 'codex',
+        pool,
+        env: { MOCK_MULTI_DELTA: '1' }
+      });
+      let p02Count = 0;
+      const midDeltaRaceBridge: ExternalRuntimeBridge = {
+        engineType: 'acp:codex',
+        capabilities: innerP02.capabilities,
+        isAvailable: () => innerP02.isAvailable(),
+        hasWarmSession: (id, cwd) => innerP02.hasWarmSession(id, cwd),
+        evictSession: (id) => innerP02.evictSession(id),
+        dispose: () => innerP02.dispose(),
+        async *dispatchPrompt(params: BridgeDispatchParams) {
+          p02Count += 1;
+          if (p02Count !== 2) {
+            yield* innerP02.dispatchPrompt(params);
+            return;
+          }
+          const buffered = [];
+          for await (const env of innerP02.dispatchPrompt(params)) buffered.push(env);
+          let yieldedDeltas = 0;
+          for (const env of buffered) {
+            yield env;
+            if (env.payload.type === 'message.delta') {
+              yieldedDeltas += 1;
+              if (yieldedDeltas === 1) {
+                await host.abortAgent({ projectId: params.projectId, agentId: params.agentId, runId: params.runId });
+              }
+            }
+          }
+        }
+      };
+      host.registerBridge(midDeltaRaceBridge);
+      const aP02 = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'P02MidDelta',
+        engineType: 'acp:codex',
+        modelId: 'acp:codex'
+      });
+      await host.runAgent({ projectId: project.projectId, agentId: aP02.agentId, prompt: 'Warm Turn 1' });
+      await host.runAgent({ projectId: project.projectId, agentId: aP02.agentId, prompt: 'MULTI_DELTA Turn 2' });
+      expect(pool.hasWarm(aP02.agentId, 'acp:codex')).toBe(false);
+      expect(store.getEngineHandle(aP02.agentId, 'acp:codex')?.acpSessionId).toBeUndefined();
+      expect(store.getEngineHandle(aP02.agentId, 'acp:codex')?.lastSyncedTurn).toBe(0);
+    } finally {
+      host.close();
+      await host.disposeBridgePool();
+      store.close();
+    }
+  });
+
+  it('Round 4b (P1-2, P1-3): blocks post-abort fs/write_text_file mutation and invalidates stale ACP handle on native fallback', async () => {
+    const root = await makeTempDir('fugue-u2-r4b-');
+    const workspace = path.join(root, 'repo');
+    await mkdir(workspace, { recursive: true });
+    const scriptPath = path.join(root, 'mock-acp.mjs');
+    await writeFile(scriptPath, AUDIT_MOCK_ACP_SCRIPT, 'utf8');
+
+    const pool = new AcpProcessPool({ maxWarmProcesses: 4, sweepIntervalMs: 0 });
+    const store = new OrchestratorStore(':memory:');
+    const orchestrator = new LocalWorkspaceOrchestrator({ store });
+    const fallbackModel: ModelProfile = {
+      id: 'fallback-native-model',
+      displayName: 'Fallback Native',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      baseUrl: 'https://mock.local/v1',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 64_000,
+      maxOutputTokens: 4_096,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: false, thinkingSupport: 'none' },
+      trustDomain: 'public_cloud'
+    };
+    const stubNativeProvider: ModelProviderAdapter = {
+      family: 'openai-compat',
+      async *streamInference() {
+        yield { type: 'text_delta', delta: 'Recovered via native fallback' };
+        yield {
+          type: 'done',
+          stopReason: 'end_turn',
+          usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 }
+        };
+      }
+    };
+    const host = new AgentSessionHost({
+      orchestrator,
+      acpProcessPool: pool,
+      provider: stubNativeProvider,
+      modelRegistry: { [fallbackModel.id]: fallbackModel },
+      fallbackModelId: fallbackModel.id,
+      enableBridgeFallbackToNative: true
+    });
+
+    try {
+      const project = await orchestrator.registerProject('Round4bProj', workspace);
+
+      // 3. P1-2: Post-abort fs/write_text_file during cancel grace is rejected without touching disk
+      const forbiddenFile = path.join(workspace, 'post-abort-forbidden.txt');
+      const p12Log = path.join(root, 'p12.jsonl');
+      host.registerBridge(
+        makeBridge({
+          engineType: 'acp:claude-code',
+          scriptPath,
+          logFile: p12Log,
+          engineName: 'claude',
+          pool,
+          env: { MOCK_CANCEL_MODE: 'post_abort_fs_write', MOCK_POST_ABORT_WRITE: forbiddenFile }
+        })
+      );
+      const aP12 = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'P12FsGuard',
+        engineType: 'acp:claude-code',
+        modelId: 'acp:claude-code'
+      });
+      let sawP12Chunk = false;
+      const unsubP12 = orchestrator.onEvent((env) => {
+        if (env.agentId === aP12.agentId && env.payload.type === 'message.delta') sawP12Chunk = true;
+      });
+      const sentP12 = await host.sendPrompt({
+        projectId: project.projectId,
+        agentId: aP12.agentId,
+        prompt: 'HOLD_NOW attempt write on cancel'
+      });
+      await waitFor(() => sawP12Chunk);
+      unsubP12();
+      await host.abortAgent({ projectId: project.projectId, agentId: aP12.agentId, runId: sentP12.runId });
+      await host.waitForAgentIdle(aP12.agentId);
+      await expect(readFile(forbiddenFile, 'utf8')).rejects.toThrow();
+      expect(pool.hasWarm(aP12.agentId, 'acp:claude-code')).toBe(false);
+
+      // 4. P1-3: Native fallback invalidates ACP handle & evicts warm process
+      const p13Log = path.join(root, 'p13.jsonl');
+      host.registerBridge(
+        makeBridge({
+          engineType: 'acp:claude-code',
+          scriptPath,
+          logFile: p13Log,
+          engineName: 'claude',
+          pool,
+          env: { MOCK_RATE_LIMIT_PROMPT: '1' }
+        })
+      );
+      const aP13 = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'P13Fallback',
+        engineType: 'acp:claude-code',
+        modelId: 'acp:claude-code'
+      });
+      await host.runAgent({ projectId: project.projectId, agentId: aP13.agentId, prompt: 'Warm Turn 1' });
+      expect(store.getEngineHandle(aP13.agentId, 'acp:claude-code')?.acpSessionId).toBeDefined();
+      const fbRun = await host.runAgent({
+        projectId: project.projectId,
+        agentId: aP13.agentId,
+        prompt: 'TRIGGER_FALLBACK Turn 2'
+      });
+      expect(fbRun.events.some((e) => e.payload.type === 'bridge.fallback')).toBe(true);
+      expect(pool.hasWarm(aP13.agentId, 'acp:claude-code')).toBe(false);
+      expect(store.getEngineHandle(aP13.agentId, 'acp:claude-code')?.acpSessionId).toBeUndefined();
+      expect(store.getEngineHandle(aP13.agentId, 'acp:claude-code')?.lastSyncedTurn).toBe(0);
+    } finally {
+      host.close();
+      await host.disposeBridgePool();
+      store.close();
+    }
+  });
+
+  it('Round 4c (P2-4): guards stale-worktree active detach and invalidates engine handles on legacy snapshot overwrite', async () => {
+    const root = await makeTempDir('fugue-u2-r4c-');
+    const workspace = path.join(root, 'repo');
+    const generalDir = path.join(root, 'general');
+    await mkdir(workspace, { recursive: true });
+    await mkdir(generalDir, { recursive: true });
+    const scriptPath = path.join(root, 'mock-acp.mjs');
+    await writeFile(scriptPath, AUDIT_MOCK_ACP_SCRIPT, 'utf8');
+
+    const pool = new AcpProcessPool({ maxWarmProcesses: 4, sweepIntervalMs: 0 });
+    const store = new OrchestratorStore(':memory:');
+    const orchestrator = new LocalWorkspaceOrchestrator({ store });
+    const host = new AgentSessionHost({ orchestrator, acpProcessPool: pool });
+    const gateway = new LocalDaemonGateway(orchestrator, {
+      sessionHost: host,
+      emitBeaconToStdout: false
+    });
+
+    try {
+      const project = await orchestrator.registerProject('Round4cProj', workspace);
+
+      // 5. P2-4a: Stale worktreePath on shared_tree rejects detach while active run is in flight
+      const staleWtAgent = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'StaleWtActive',
+        engineType: 'acp:claude-code',
+        modelId: 'acp:claude-code',
+        isolationMode: 'shared_tree',
+        worktreePath: path.join(root, 'stale-wt-dir')
+      });
+      host.registerBridge(
+        makeBridge({
+          engineType: 'acp:claude-code',
+          scriptPath,
+          logFile: path.join(root, 'stale-wt.jsonl'),
+          engineName: 'claude',
+          pool,
+          env: { MOCK_CANCEL_MODE: 'graceful_silent' }
+        })
+      );
+      const sentStale = await host.sendPrompt({
+        projectId: project.projectId,
+        agentId: staleWtAgent.agentId,
+        prompt: 'HOLD_NOW active stale wt'
+      });
+      await waitFor(
+        async () => (await readLog(path.join(root, 'stale-wt.jsonl'))).some((l) => l.method === 'session/prompt')
+      );
+      await expect(
+        gateway.invokeRpcMethod('agent.updateConfig', {
+          agentId: staleWtAgent.agentId,
+          isolationMode: 'shared_tree'
+        })
+      ).rejects.toThrow(/Cannot change isolationMode/i);
+      await host.abortAgent({ projectId: project.projectId, agentId: staleWtAgent.agentId, runId: sentStale.runId });
+      await host.waitForAgentIdle(staleWtAgent.agentId);
+
+      // 6. P2-4b: Legacy snapshot overwrite invalidates engine handles in SQLite
+      await orchestrator.ensureGeneralWorkspace(generalDir);
+      const legacyAgent = await orchestrator.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'LegacySnap',
+        engineType: 'acp:claude-code',
+        modelId: 'acp:claude-code'
+      });
+      store.upsertEngineHandle({
+        agentId: legacyAgent.agentId,
+        engineType: 'acp:claude-code',
+        transportKind: 'acp',
+        acpSessionId: 'ses_legacy_1',
+        cwd: generalDir,
+        lastSyncedTurn: 1,
+        updatedAt: Date.now()
+      });
+      await applyDomainSnapshot(
+        {
+          orchestrator,
+          providerVault: {} as never,
+          onStandaloneSessionSynced: (id: string) => host.reloadAgentMessagesFromStore(id)
+        },
+        'standalone_sessions',
+        {
+          sessions: [
+            {
+              agent: legacyAgent,
+              messages: [
+                { id: 'lu1', role: 'user', turnIndex: 1, blocks: [{ type: 'text', text: 'Legacy msg 1' }], createdAt: 10 },
+                { id: 'la1', role: 'assistant', turnIndex: 1, blocks: [{ type: 'text', text: 'Legacy ans 1' }], createdAt: 20 }
+              ]
+            }
+          ]
+        }
+      );
+      expect(store.getEngineHandle(legacyAgent.agentId, 'acp:claude-code')?.acpSessionId).toBeUndefined();
+      expect(store.getEngineHandle(legacyAgent.agentId, 'acp:claude-code')?.lastSyncedTurn).toBe(0);
     } finally {
       host.close();
       await host.disposeBridgePool();

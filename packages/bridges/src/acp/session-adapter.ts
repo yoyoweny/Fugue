@@ -78,10 +78,10 @@ export async function* streamAcpInitializedSession(options: {
   let promptActive = false;
   let promptInFlight = false;
   let aborted = false;
+  let divergedAfterAbort = false;
   let timedOut = false;
   let cancelEscalated = false;
-  let released = false;
-  let lastKeptWarm = false;
+  let releasePromise: Promise<boolean> | undefined;
   let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
 
   const clearCancelTimer = (): void => {
@@ -91,12 +91,14 @@ export async function* streamAcpInitializedSession(options: {
     }
   };
 
-  const releaseOnce = async (alive: boolean): Promise<boolean> => {
-    if (released) return lastKeptWarm;
-    released = true;
-    lastKeptWarm = await pool.release(entry, { keepAlive: alive });
-    if (!lastKeptWarm) params.acpSession?.onSessionStateChanged?.({ warm: false });
-    return lastKeptWarm;
+  const releaseOnce = (alive: boolean): Promise<boolean> => {
+    if (!releasePromise) {
+      releasePromise = pool.release(entry, { keepAlive: alive }).then((kept) => {
+        if (!kept) params.acpSession?.onSessionStateChanged?.({ warm: false });
+        return kept;
+      });
+    }
+    return releasePromise;
   };
 
   const emitFinished = async (
@@ -172,6 +174,10 @@ export async function* streamAcpInitializedSession(options: {
         return;
       }
       if (isRecord(notif.update)) {
+        if (promptActive && aborted) {
+          divergedAfterAbort = true;
+          return;
+        }
         if (!promptActive || aborted) {
           if (!aborted) {
             const metaPatch = extractAcpSessionMetaPatch(notif.update);
@@ -185,35 +191,41 @@ export async function* streamAcpInitializedSession(options: {
     }
 
     if (method === 'session/request_permission' && msgId !== undefined && isRecord(msg['params'])) {
+      if (!promptActive || aborted) {
+        if (aborted) divergedAfterAbort = true;
+        session.sendResponse(msgId, { outcome: { outcome: 'cancelled' } });
+        return;
+      }
       await handleAcpPermissionRequest({
-        msgId,
-        permParams: msg['params'] as unknown as AcpPermissionRequestParams,
-        dispatchParams: params,
+        msgId, permParams: msg['params'] as unknown as AcpPermissionRequestParams, dispatchParams: params,
         ...(approvalHandler !== undefined ? { approvalHandler } : {}),
-        sequencer,
-        pushEvent: (env) => queue.push(env),
-        sendResponse: session.sendResponse
+        sequencer, pushEvent: (env) => queue.push(env), sendResponse: session.sendResponse
       });
       return;
     }
 
-    if (method === 'fs/read_text_file' && msgId !== undefined && isRecord(msg['params'])) {
-      await handleAcpFsReadTextFile(
-        params.workspaceRoot,
-        msgId,
-        msg['params'] as unknown as AcpFsReadTextFileParams,
-        session.sendResponse
-      );
-      return;
-    }
-
-    if (method === 'fs/write_text_file' && msgId !== undefined && isRecord(msg['params'])) {
-      await handleAcpFsWriteTextFile(
-        params.workspaceRoot,
-        msgId,
-        msg['params'] as unknown as AcpFsWriteTextFileParams,
-        session.sendResponse
-      );
+    if (
+      (method === 'fs/read_text_file' || method === 'fs/write_text_file') &&
+      msgId !== undefined &&
+      isRecord(msg['params'])
+    ) {
+      if (!promptActive || aborted) {
+        if (aborted) divergedAfterAbort = true;
+        session.sendResponse(msgId, undefined, {
+          code: -32000,
+          message: 'ACP prompt is not active or has been aborted.'
+        });
+        return;
+      }
+      if (method === 'fs/read_text_file') {
+        await handleAcpFsReadTextFile(
+          params.workspaceRoot, msgId, msg['params'] as unknown as AcpFsReadTextFileParams, session.sendResponse
+        );
+      } else {
+        await handleAcpFsWriteTextFile(
+          params.workspaceRoot, msgId, msg['params'] as unknown as AcpFsWriteTextFileParams, session.sendResponse
+        );
+      }
       return;
     }
 
@@ -250,11 +262,8 @@ export async function* streamAcpInitializedSession(options: {
 
       const canPreservePrePromptWarm = (): boolean =>
         (isWarmReuse ||
-          (hint?.persistedSessionId !== undefined &&
-            resolved.sessionId === hint.persistedSessionId)) &&
-        !timedOut &&
-        !cancelEscalated &&
-        !session.isExited();
+          (hint?.persistedSessionId !== undefined && resolved.sessionId === hint.persistedSessionId)) &&
+        !timedOut && !cancelEscalated && !session.isExited();
 
       if (aborted || params.signal?.aborted) {
         await emitFinished('aborted', canPreservePrePromptWarm());
@@ -262,14 +271,11 @@ export async function* streamAcpInitializedSession(options: {
       }
 
       const controls = await applyAcpDynamicControls({
-        entry,
-        sessionId: activeSessionId,
+        entry, sessionId: activeSessionId,
         ...(params.model !== undefined ? { requestedModel: params.model } : {}),
         ...(params.executionMode !== undefined ? { executionMode: params.executionMode } : {}),
         ...(params.reasoningEffort !== undefined ? { reasoningEffort: params.reasoningEffort } : {}),
-        ...(hint?.desiredConfigOptions !== undefined
-          ? { desiredConfigOptions: hint.desiredConfigOptions }
-          : {}),
+        ...(hint?.desiredConfigOptions !== undefined ? { desiredConfigOptions: hint.desiredConfigOptions } : {}),
         ...(params.signal !== undefined ? { signal: params.signal } : {}),
         timeoutMs: initializeTimeoutMs
       });
@@ -319,6 +325,7 @@ export async function* streamAcpInitializedSession(options: {
       if (aborted || params.signal?.aborted || promptRes?.stopReason === 'cancelled') {
         const alignedCancel =
           promptRes?.stopReason === 'cancelled' &&
+          !divergedAfterAbort &&
           !timedOut &&
           !cancelEscalated &&
           !session.isExited() &&

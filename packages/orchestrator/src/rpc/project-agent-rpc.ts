@@ -130,7 +130,8 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
     let shouldClearWorktree = false;
     const isChangingIsolation =
       (rawIsolationMode !== undefined && rawIsolationMode !== existing.isolationMode) ||
-      (rawIsolationMode === 'shared_tree' && Boolean(existing.worktreePath));
+      (rawIsolationMode === 'shared_tree' && Boolean(existing.worktreePath)) ||
+      (rawIsolationMode === 'git_worktree' && !existing.worktreePath);
     if (isChangingIsolation && ctx.sessionHost?.isAgentRunning?.(agentId)) {
       throw new OrchestratorValidationError(
         `Cannot change isolationMode while agent "${agentId}" has an active run.`

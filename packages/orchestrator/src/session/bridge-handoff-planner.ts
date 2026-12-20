@@ -320,9 +320,13 @@ export function persistBridgeTurnHandleState(params: {
   planned: PlannedBridgeDispatch;
   terminalStatus: BridgeTerminalStatus;
   transcriptPersisted: boolean;
+  abortedCleanly?: boolean;
   nowFn: () => number;
 }): { invalidatedHandle: boolean } {
-  const { orchestrator, context, engineType, baseTurn, planned, terminalStatus, transcriptPersisted, nowFn } = params;
+  const {
+    orchestrator, context, engineType, baseTurn, planned,
+    terminalStatus, transcriptPersisted, abortedCleanly, nowFn
+  } = params;
   const { agent, session, effectiveWorkspaceRoot } = context;
   const observed = planned.observedState;
   const effectiveTransportKind: EngineHandleTransportKind =
@@ -350,6 +354,7 @@ export function persistBridgeTurnHandleState(params: {
     candidateSessionId === existing.acpSessionId;
   const warmAlignedAbort =
     terminalStatus === 'aborted' &&
+    abortedCleanly !== false &&
     observed.warm === true &&
     (transcriptPersisted || !observed.promptDispatched) &&
     (isSameSession || (existing?.acpSessionId === undefined && (existing?.lastSyncedTurn ?? 0) === 0));
@@ -357,7 +362,7 @@ export function persistBridgeTurnHandleState(params: {
   const mustInvalidateAcpHandle =
     effectiveTransportKind === 'acp' &&
     ((terminalStatus !== 'completed' && !warmAlignedAbort) ||
-      (observed.promptDispatched === true && !transcriptPersisted && terminalStatus !== 'completed') ||
+      (observed.promptDispatched === true && !transcriptPersisted) ||
       (observed.warm === false && terminalStatus !== 'completed') ||
       (candidateSessionId !== (existing?.acpSessionId ?? null) && !shouldAdvanceSync));
 
