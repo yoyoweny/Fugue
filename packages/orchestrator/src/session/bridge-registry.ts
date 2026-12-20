@@ -1,3 +1,4 @@
+import type { AcpBridgeDiscoveredMetadata } from '@fugue/bridges';
 import type { BridgeStatusSummary } from '@fugue/protocol';
 import { ALL_BRIDGED_ENGINES } from './model-helpers.js';
 import type {
@@ -40,6 +41,23 @@ export class SessionBridgeRegistry {
 
   getMetadata(engineType: BridgedAgentEngineType): BridgeRegistrationMetadata | undefined {
     return this.bridgeMetadata.get(engineType);
+  }
+
+  getDiscoveredMetadata(engineType: BridgedAgentEngineType): AcpBridgeDiscoveredMetadata | undefined {
+    return this.bridges.get(engineType)?.getDiscoveredMetadata?.();
+  }
+
+  async evictAgentSessions(agentId: string, engineType?: BridgedAgentEngineType): Promise<void> {
+    const targets = engineType ? [this.bridges.get(engineType)] : [...this.bridges.values()];
+    await Promise.all(
+      targets.map((bridge) => bridge?.evictSession?.(agentId).catch(() => undefined))
+    );
+  }
+
+  async disposeAll(): Promise<void> {
+    await Promise.all(
+      [...this.bridges.values()].map((bridge) => bridge.dispose?.().catch(() => undefined))
+    );
   }
 
   getFallbackModelId(): string | undefined {

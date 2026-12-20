@@ -31,5 +31,6 @@ export interface ForkRewindServiceDeps {
   readonly getOrCreateSession: (agentId: string) => RewindableSessionView;
   readonly abortAgent: (params: SessionAbortRpcParams) => Promise<SessionAbortRpcResult>;
   readonly waitForAgentIdle: (agentId: string) => Promise<void>;
+  readonly evictBridgeSessions?: (agentId: string) => Promise<void>;
   readonly cloneMessages: (messages: readonly CanonicalMessage[]) => CanonicalMessage[];
 }

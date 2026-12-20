@@ -1,4 +1,5 @@
 import type {
+  AcpProcessPool,
   BridgeDispatchParams,
   BridgeFailureReason,
   ExternalRuntimeBridge
@@ -13,11 +14,13 @@ import type {
 import type { TemporalKnowledgeEngine } from '@fugue/knowledge';
 import type {
   AccessClearanceTier,
+  AcpSessionModelInfo,
   AgentEngineType,
   AgentInstanceSummary,
   AgentLifecycleState,
   BridgeRuntimeCapabilities,
   CanonicalMessage,
+  CrossEngineHandoffMode,
   EventEnvelope,
   ExecutionMode,
   ExecutionPermissionMode,
@@ -149,6 +152,8 @@ export interface AgentSessionHostOptions {
   runtimeFactory?: AgentRuntimeFactory;
   /** Optional external runtime bridges (e.g. `bridge:opencode`, `bridge:codex`) for hybrid orchestration. */
   bridges?: Partial<Record<BridgedAgentEngineType, SessionBridge>>;
+  /** Optional shared Phase U2 bounded LRU ACP process pool across all `acp:*` bridges. */
+  acpProcessPool?: AcpProcessPool;
   /** Allow native recovery before any substantive assistant output. Default: true. */
   enableBridgeFallbackToNative?: boolean;
   /** Time before retrying a quota-exhausted bridge. Default: 15 minutes. */
@@ -301,6 +306,11 @@ export interface AgentSessionState {
   danglingFailedUserMessageId?: string;
   /** Tracks the engineType that executed the most recent turn in this session (`v0.7.0`). */
   lastEngineType?: AgentEngineType;
+  /** Live Phase U2 ACP session metadata cache per engine (`availableModels`, `lastHandoffMode`). */
+  readonly liveAcpMetaByEngine: Map<
+    BridgedAgentEngineType,
+    { availableModels?: AcpSessionModelInfo[]; lastHandoffMode?: CrossEngineHandoffMode }
+  >;
   readonly projectionCache: SessionProjectionCache;
   pendingSwarmWakeup?: boolean;
   pendingSteeringFollowup?: boolean;

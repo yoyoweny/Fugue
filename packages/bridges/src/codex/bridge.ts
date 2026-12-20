@@ -4,6 +4,7 @@ import {
   type BridgeRuntimeCapabilities,
   type EventEnvelope
 } from '@fugue/protocol';
+import { applyCrossEngineHandoffToPrompt } from '../acp/presets-registry.js';
 import {
   BridgeEventSequencer,
   classifyBridgeFailureReason,
@@ -185,7 +186,8 @@ export class CodexBridge implements ExternalRuntimeBridge {
       managedArgs.push('--ephemeral');
     }
 
-    return [...this.baseArgs, ...managedArgs, ...this.extraArgs, params.prompt];
+    const effectivePrompt = applyCrossEngineHandoffToPrompt(params.prompt, params.contextHandoff);
+    return [...this.baseArgs, ...managedArgs, ...this.extraArgs, effectivePrompt];
   }
 
   async *dispatchPrompt(params: BridgeDispatchParams): AsyncIterable<EventEnvelope> {

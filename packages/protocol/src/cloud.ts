@@ -193,8 +193,10 @@ export function compareCloudLwwTimestamps(
   a: CloudLwwVersionStamp,
   b: CloudLwwVersionStamp
 ): number {
-  if (a.calibratedTsMs !== b.calibratedTsMs) {
-    return a.calibratedTsMs - b.calibratedTsMs;
+  const tsA = Number.isFinite(a.calibratedTsMs) ? a.calibratedTsMs : 0;
+  const tsB = Number.isFinite(b.calibratedTsMs) ? b.calibratedTsMs : 0;
+  if (tsA !== tsB) {
+    return tsA - tsB;
   }
   if (a.deviceId === b.deviceId) {
     return 0;

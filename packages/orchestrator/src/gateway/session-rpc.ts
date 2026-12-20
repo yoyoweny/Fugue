@@ -100,10 +100,12 @@ export function registerSessionRpcMethods(ctx: SessionRpcRegistrationContext): v
       isRunning || (livePendingChoices && livePendingChoices.length > 0)
         ? livePendingChoices
         : undefined;
+    const liveAcpHandle = sessionHost?.getLiveAcpHandleOverlay?.(agentId);
     return orchestrator.getAgentHistory(projectId, agentId, {
       ...(limit !== undefined ? { limit: Math.floor(limit) } : {}),
       ...(effectiveApprovals !== undefined ? { livePendingApprovals: effectiveApprovals } : {}),
-      ...(effectiveChoices !== undefined ? { livePendingChoices: effectiveChoices } : {})
+      ...(effectiveChoices !== undefined ? { livePendingChoices: effectiveChoices } : {}),
+      ...(liveAcpHandle !== undefined ? { liveAcpHandle } : {})
     });
   });
 

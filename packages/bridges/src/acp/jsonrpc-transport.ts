@@ -27,11 +27,16 @@ export interface AcpRpcErrorObject {
 
 export interface AcpTransportSession {
   child: ChildProcess;
+  readonly initializeResult: AcpInitializeResult;
   sendRequest: <T>(method: string, reqParams: unknown, timeoutMs?: number) => Promise<T>;
   sendNotification: (method: string, notifParams: unknown) => void;
   sendResponse: (id: string | number, result?: unknown, error?: AcpRpcErrorObject) => void;
-  setIncomingHandler: (handler: (msg: Record<string, unknown>) => void | Promise<void>) => void;
+  setIncomingHandler: (
+    handler: ((msg: Record<string, unknown>) => void | Promise<void>) | undefined
+  ) => void;
   getStderr: () => string;
+  resetStderr: () => void;
+  isExited: () => boolean;
   terminateGracefully: (immediate?: boolean) => void;
   waitExit: Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: string }>;
 }
@@ -320,7 +325,7 @@ export async function spawnAndInitializeAcpTransport(options: {
   }
 
   try {
-    await sendRequest<AcpInitializeResult>(
+    const rawInit = await sendRequest<AcpInitializeResult>(
       'initialize',
       {
         protocolVersion: ACP_PROTOCOL_VERSION,
@@ -332,10 +337,15 @@ export async function spawnAndInitializeAcpTransport(options: {
       },
       initializeTimeoutMs
     );
+    const initializeResult: AcpInitializeResult =
+      rawInit && isRecord(rawInit)
+        ? rawInit
+        : { protocolVersion: ACP_PROTOCOL_VERSION };
     return {
       ok: true,
       session: {
         child,
+        initializeResult,
         sendRequest,
         sendNotification,
         sendResponse,
@@ -343,6 +353,10 @@ export async function spawnAndInitializeAcpTransport(options: {
           incomingHandler = handler;
         },
         getStderr: () => stderrCapture,
+        resetStderr: () => {
+          stderrCapture = '';
+        },
+        isExited: () => exited,
         terminateGracefully,
         waitExit
       }

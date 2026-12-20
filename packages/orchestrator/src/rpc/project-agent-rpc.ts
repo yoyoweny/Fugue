@@ -186,6 +186,16 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
       });
     }
 
+    if (
+      provisionedWorktree ||
+      shouldClearWorktree ||
+      updated.isolationMode !== existing.isolationMode ||
+      updated.worktreePath !== existing.worktreePath
+    ) {
+      ctx.orchestrator.store.invalidateEngineHandlesAfterTurn(updated.agentId, 0, Date.now());
+      await ctx.sessionHost?.evictBridgeSessions?.(updated.agentId);
+    }
+
     if (acpConfigOptions && updated.engineType !== 'native') {
       persistAgentAcpConfigOptions(ctx.orchestrator, updated, acpConfigOptions);
     }

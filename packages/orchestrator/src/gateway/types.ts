@@ -49,6 +49,7 @@ import type { LocalProviderVault } from '../provider-vault.js';
 import type { AdaptiveResourceGovernor } from '../resource-governor.js';
 import type { RuntimeSettingsStore, StoredBridgeEngineType } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
+import type { LiveAcpHandleOverlay } from '../store.js';
 import type { GitWorktreeManager } from '../worktree-manager.js';
 
 export type RpcMethodHandler = (params: Record<string, unknown>) => unknown | Promise<unknown>;
@@ -81,6 +82,8 @@ export interface GatewaySessionController {
   ): void;
   setAgentReasoningEffort?(agentId: string, effort: ReasoningEffortLevel | undefined): void;
   clearAgentModelProfile?(agentId: string): void;
+  evictBridgeSessions?(agentId: string): Promise<void> | void;
+  getLiveAcpHandleOverlay?(agentId: string): LiveAcpHandleOverlay | undefined;
   cleanupAgentSession?(agentId: string): Promise<void> | void;
   sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult>;
   resolveToolApproval(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult>;

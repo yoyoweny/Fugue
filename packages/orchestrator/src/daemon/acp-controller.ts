@@ -23,6 +23,7 @@ export function createDaemonAcpController(deps: {
     const status = await deps.sessionHost.probeBridgeStatus(cfg.engineType, probeNow);
     const effectiveEnabled = cfg.enabled || status.enabled;
     const fallbackModelId = status.fallbackModelId ?? cfg.fallbackModelId;
+    const discovered = deps.sessionHost.getBridgeDiscoveredMetadata(cfg.engineType);
     return {
       engineType: cfg.engineType,
       presetId: cfg.presetId,
@@ -36,6 +37,12 @@ export function createDaemonAcpController(deps: {
       ...(cfg.env !== undefined ? { env: { ...cfg.env } } : {}),
       ...(cfg.defaultModel !== undefined ? { defaultModel: cfg.defaultModel } : {}),
       ...(fallbackModelId !== undefined ? { fallbackModelId } : {}),
+      ...(discovered?.models && discovered.models.length > 0
+        ? { discoveredModels: discovered.models }
+        : {}),
+      ...(discovered?.configOptions && discovered.configOptions.length > 0
+        ? { discoveredConfigOptions: discovered.configOptions }
+        : {}),
       ...(status.quotaExhausted !== undefined ? { quotaExhausted: status.quotaExhausted } : {}),
       ...(status.detail !== undefined ? { detail: status.detail } : {}),
       capabilities: status.capabilities

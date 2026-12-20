@@ -12,6 +12,7 @@ export {
   type AgentActiveGroupMembership,
   type InterruptedAgentClaim,
   type InterruptedHistoryHealSummary,
+  type LiveAcpHandleOverlay,
   type OrchestratorStoreOptions,
   type SqlRow,
   type StoredMessageCheckpoint,

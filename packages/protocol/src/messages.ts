@@ -3,6 +3,15 @@ import type { ProviderFamily } from './models.js';
 
 export type MessageOriginEngineType = AgentEngineType | 'direct';
 
+export type CrossEngineHandoffMode = 'reuse_warm' | 'delta_catchup' | 'full_projection';
+
+export interface PersistedHandoffSummary {
+  syncedTurnCount: number;
+  fromEngineType?: MessageOriginEngineType;
+  fromModelId?: string;
+  handoffMode?: CrossEngineHandoffMode;
+}
+
 export type MessageRole = 'system' | 'user' | 'assistant' | 'tool';
 
 export interface TextContentBlock {
@@ -110,6 +119,8 @@ export interface CanonicalMessage {
   originModelId?: string;
   /** Optional engine that produced this message (`native`, `direct`, `acp:*`, `bridge:*`). */
   originEngineType?: MessageOriginEngineType;
+  /** Optional concise summary when cross-engine handoff projected context into this turn. */
+  handoffSummary?: PersistedHandoffSummary;
 }
 
 export interface TokenUsage {

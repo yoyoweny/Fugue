@@ -1,3 +1,4 @@
+import { AcpProcessPool, computeDefaultAcpPoolMaxProcesses } from '@fugue/bridges';
 import type {
   AgentRuntime,
   ApprovalDecision,
@@ -53,6 +54,7 @@ export interface SessionHostState {
   readonly staticRuntime?: AgentRuntime;
   readonly runtimeFactory?: AgentRuntimeFactory;
   readonly bridgeRegistry: SessionBridgeRegistry;
+  readonly acpProcessPool: AcpProcessPool;
   readonly nowFn: () => number;
   readonly enableBridgeFallbackToNative: boolean;
   readonly resolveModelFn?: ModelProfileResolver;
@@ -111,14 +113,23 @@ export function createSessionHostState(options: AgentSessionHostOptions): Sessio
     }
   }
 
+  const resourceGovernor =
+    options.resourceGovernor ??
+    new AdaptiveResourceGovernor(options.now ? { now: options.now } : {});
+  const totalMemBytes = resourceGovernor.getProfile().totalMemGb * 1024 * 1024 * 1024;
+  const acpProcessPool =
+    options.acpProcessPool ??
+    new AcpProcessPool({
+      maxWarmProcesses: computeDefaultAcpPoolMaxProcesses(totalMemBytes),
+      now: nowFn
+    });
+
   return {
     orchestrator: options.orchestrator,
     fileLease:
       options.fileLease ??
       new InMemoryFileLeaseCoordinator(options.now ? { now: options.now } : {}),
-    resourceGovernor:
-      options.resourceGovernor ??
-      new AdaptiveResourceGovernor(options.now ? { now: options.now } : {}),
+    resourceGovernor,
     knowledge: options.knowledge,
     anchors: options.anchors ?? new InMemoryTier0AnchorStore(),
     trace,
@@ -131,6 +142,7 @@ export function createSessionHostState(options: AgentSessionHostOptions): Sessio
       bridgeCooldownMs: options.bridgeCooldownMs ?? 15 * 60 * 1000,
       nowFn
     }),
+    acpProcessPool,
     nowFn,
     enableBridgeFallbackToNative: options.enableBridgeFallbackToNative ?? true,
     resolveModelFn: options.resolveModel,

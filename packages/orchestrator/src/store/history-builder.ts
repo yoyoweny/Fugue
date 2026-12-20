@@ -8,6 +8,7 @@ import type {
   ImageAttachmentMimeType,
   MessageOriginEngineType,
   PersistedChatItem,
+  PersistedHandoffSummary,
   PersistedPendingApproval,
   PersistedToolStep,
   SessionGetHistoryRpcResult,
@@ -16,7 +17,12 @@ import type {
 import { reconstructLegacyChatItemsFromEvents } from '../legacy-migration.js';
 import type { AgentsRepo } from './agents-repo.js';
 import type { CheckpointsRepo } from './checkpoints-repo.js';
-import type { EngineHandlesRepo } from './engine-handles-repo.js';
+import {
+  toAcpSessionHandleState,
+  type EngineHandlesRepo,
+  type LiveAcpHandleOverlay
+} from './engine-handles-repo.js';
+export type { LiveAcpHandleOverlay };
 import type { EventsRepo } from './events-repo.js';
 import {
   appendTrailingFailedOrAbortedRun,
@@ -48,6 +54,7 @@ interface PendingAssistantCarry {
   lastTurn: number;
   modelId?: string;
   originEngineType?: MessageOriginEngineType;
+  handoffSummary?: PersistedHandoffSummary;
   createdAt: number;
 }
 
@@ -106,9 +113,8 @@ function appendChatItemsFromStoredMessages(params: {
       text: '',
       ...(pending.steps.length > 0 ? { toolSteps: pending.steps } : {}),
       ...(resolvedModelId !== undefined ? { modelId: resolvedModelId } : {}),
-      ...(pending.originEngineType !== undefined
-        ? { originEngineType: pending.originEngineType }
-        : {}),
+      ...(pending.originEngineType !== undefined ? { originEngineType: pending.originEngineType } : {}),
+      ...(pending.handoffSummary !== undefined ? { handoffSummary: pending.handoffSummary } : {}),
       createdAt: pending.createdAt || pending.steps[0]?.startedAt || fallbackCreatedAt
     });
   };
@@ -189,6 +195,7 @@ function appendChatItemsFromStoredMessages(params: {
       const carriedSteps = pending?.steps ?? [];
       const carriedThinking = pending?.thinkingParts ?? [];
       const resolvedOriginEngine = msg.originEngineType ?? pending?.originEngineType;
+      const resolvedHandoffSummary = msg.handoffSummary ?? pending?.handoffSummary;
 
       if (text.trim().length > 0) {
         pendingByRunId.delete(runId);
@@ -209,6 +216,7 @@ function appendChatItemsFromStoredMessages(params: {
           ...(combinedSteps.length > 0 ? { toolSteps: combinedSteps } : {}),
           ...(modelId !== undefined ? { modelId } : {}),
           ...(resolvedOriginEngine !== undefined ? { originEngineType: resolvedOriginEngine } : {}),
+          ...(resolvedHandoffSummary !== undefined ? { handoffSummary: resolvedHandoffSummary } : {}),
           createdAt: pending?.createdAt ?? msg.createdAt
         });
       } else if (matchedSteps.length > 0 || thinking.length > 0) {
@@ -223,6 +231,7 @@ function appendChatItemsFromStoredMessages(params: {
               ? { modelId: pending.modelId }
               : {}),
           ...(resolvedOriginEngine !== undefined ? { originEngineType: resolvedOriginEngine } : {}),
+          ...(resolvedHandoffSummary !== undefined ? { handoffSummary: resolvedHandoffSummary } : {}),
           createdAt: pending?.createdAt ?? msg.createdAt
         });
       }
@@ -289,6 +298,7 @@ export function buildAgentHistory(
     limit?: number;
     livePendingApprovals?: readonly PersistedPendingApproval[];
     livePendingChoices?: readonly UserChoiceRequest[];
+    liveAcpHandle?: LiveAcpHandleOverlay;
   }
 ): SessionGetHistoryRpcResult {
   const latestSeq = deps.events.getLatestEventSeq(projectId);
@@ -364,22 +374,12 @@ export function buildAgentHistory(
   let acpHandleState: AcpSessionHandleState | undefined;
   if (deps.agents && deps.engineHandles) {
     const agent = deps.agents.getAgent(agentId);
-    if (agent && agent.engineType !== 'native') {
-      const handle = deps.engineHandles.get(agentId, agent.engineType);
-      if (handle) {
-        acpHandleState = {
-          engineType: agent.engineType,
-          transportKind: handle.transportKind,
-          ...(handle.acpSessionId !== undefined ? { acpSessionId: handle.acpSessionId } : {}),
-          cwd: handle.cwd,
-          ...(handle.currentModelId !== undefined ? { currentModelId: handle.currentModelId } : {}),
-          ...(handle.currentModeId !== undefined ? { currentModeId: handle.currentModeId } : {}),
-          ...(handle.configOptions !== undefined ? { configOptions: handle.configOptions } : {}),
-          warm: Boolean(handle.acpSessionId),
-          lastSyncedTurn: handle.lastSyncedTurn,
-          updatedAt: handle.updatedAt
-        };
-      }
+    const handle =
+      agent && agent.engineType !== 'native'
+        ? deps.engineHandles.get(agentId, agent.engineType)
+        : undefined;
+    if (agent && agent.engineType !== 'native' && handle) {
+      acpHandleState = toAcpSessionHandleState(agent.engineType, handle, options?.liveAcpHandle);
     }
   }
 

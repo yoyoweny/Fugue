@@ -104,6 +104,9 @@ export function applySchemaAndMigrations(conn: DbConnection): void {
   if (!sessionMsgColumns.some((col) => col.name === 'origin_engine_type')) {
     conn.exec('ALTER TABLE session_messages ADD COLUMN origin_engine_type TEXT;');
   }
+  if (!sessionMsgColumns.some((col) => col.name === 'handoff_summary_json')) {
+    conn.exec('ALTER TABLE session_messages ADD COLUMN handoff_summary_json TEXT;');
+  }
   conn.exec(
     'CREATE INDEX IF NOT EXISTS idx_session_messages_agent_turn ON session_messages(agent_id, turn_index, seq_order);'
   );

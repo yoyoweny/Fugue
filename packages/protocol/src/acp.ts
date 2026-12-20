@@ -1,5 +1,8 @@
 import type { AcpPresetId, AgentEngineType } from './collaboration.js';
+import type { CrossEngineHandoffMode } from './messages.js';
 import type { BridgeRuntimeCapabilities } from './rpc.js';
+
+export type { CrossEngineHandoffMode };
 
 export interface AcpClientCapabilities {
   fs?: {
@@ -304,8 +307,6 @@ export interface AcpFsWriteTextFileParams {
 }
 
 export type AcpFsWriteTextFileResult = Record<string, never>;
-
-export type CrossEngineHandoffMode = 'reuse_warm' | 'delta_catchup' | 'full_projection';
 
 export type EngineHandleTransportKind = 'acp' | 'codex_exec_fallback' | 'legacy_bridge';
 

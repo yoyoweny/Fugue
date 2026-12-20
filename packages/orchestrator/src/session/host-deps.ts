@@ -257,7 +257,11 @@ export function createSessionHostCoordinator(
       getTokenEstimatorForModel,
       resolveModel,
       resolveAllowedTiers,
-      resolveEffectiveReasoningEffort: resolveEffort
+      resolveEffectiveReasoningEffort: resolveEffort,
+      evictBridgeSessions: async (agentId: string) => {
+        await state.acpProcessPool.evict(agentId);
+        await state.bridgeRegistry.evictAgentSessions(agentId);
+      }
     }),
     peerAccessDeps: () => ({
       orchestrator: state.orchestrator,

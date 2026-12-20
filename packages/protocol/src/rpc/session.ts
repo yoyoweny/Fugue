@@ -1,12 +1,16 @@
-import type { AcpSessionHandleState, CrossEngineHandoffMode } from '../acp.js';
+import type { AcpSessionHandleState } from '../acp.js';
 import type { AgentEngineType } from '../collaboration.js';
 import type { ContextProjectionTelemetry, RedactedRequestSnapshot } from '../events.js';
 import type {
   ChatFileAttachment,
   ChatImageAttachment,
+  CrossEngineHandoffMode,
   MessageOriginEngineType,
+  PersistedHandoffSummary,
   TokenUsage
 } from '../messages.js';
+
+export type { PersistedHandoffSummary };
 import type { ReasoningEffortLevel } from '../models.js';
 import type { ExecutionMode } from '../parts.js';
 import type {
@@ -51,13 +55,6 @@ export interface PersistedToolStep {
   durationMs?: number;
   startedAt: number;
   finishedAt?: number;
-}
-
-export interface PersistedHandoffSummary {
-  syncedTurnCount: number;
-  fromEngineType?: MessageOriginEngineType;
-  fromModelId?: string;
-  handoffMode?: CrossEngineHandoffMode;
 }
 
 export interface PersistedChatItem {

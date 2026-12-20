@@ -1,5 +1,8 @@
 export type { BridgeRuntimeCapabilities, ReasoningEffortLevel } from '@fugue/protocol';
 export type {
+  AcpBridgeDiscoveredMetadata,
+  AcpBridgeSessionDispatchHint,
+  AcpBridgeSessionStateUpdate,
   BridgeApprovalHandler,
   BridgeDispatchParams,
   BridgeFailureReason,
@@ -15,8 +18,13 @@ export {
   ACP_PRESETS,
   ACP_PROTOCOL_VERSION,
   AcpBridge,
+  AcpProcessPool,
+  DEFAULT_ACP_CANCEL_GRACE_MS,
+  DEFAULT_ACP_POOL_IDLE_TTL_MS,
   applyCrossEngineHandoffToPrompt,
+  buildAcpPoolKey,
   buildCrossEngineHandoffPrompt,
+  computeDefaultAcpPoolMaxProcesses,
   defaultAcpProbeRunner,
   detectAcpAuthRequiredSignal,
   diagnoseAcpAgentHealth,
@@ -34,9 +42,12 @@ export {
   type AcpPresetSpec,
   type AcpProbeResult,
   type AcpProbeRunner,
+  type AcpProcessPoolOptions,
+  type AcpProcessPoolStats,
   type BuildCrossEngineHandoffOptions,
   type DiagnoseAcpHealthOptions,
-  type DiscoverAcpBinaryOptions
+  type DiscoverAcpBinaryOptions,
+  type PooledAcpProcessEntry
 } from './acp-bridge.js';
 
 export {

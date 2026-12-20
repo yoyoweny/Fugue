@@ -1,3 +1,13 @@
+export {
+  AcpProcessPool,
+  DEFAULT_ACP_CANCEL_GRACE_MS,
+  DEFAULT_ACP_POOL_IDLE_TTL_MS,
+  buildAcpPoolKey,
+  computeDefaultAcpPoolMaxProcesses,
+  type AcpProcessPoolOptions,
+  type AcpProcessPoolStats,
+  type PooledAcpProcessEntry
+} from './process-pool.js';
 export { AcpBridge, type AcpBridgeOptions } from './bridge.js';
 export { resolveSandboxedAcpPath } from './diff-tracker.js';
 export {

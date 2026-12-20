@@ -20,6 +20,7 @@ import {
   type SpawnLike
 } from '../codex/index.js';
 import type {
+  AcpBridgeDiscoveredMetadata,
   BridgeApprovalHandler,
   BridgeDispatchParams,
   BridgeFailureReason,
@@ -30,18 +31,16 @@ import { discoverAcpBinary, probeAcpBinaryVersion } from './discovery.js';
 import {
   DEFAULT_ACP_AVAILABILITY_TIMEOUT_MS,
   DEFAULT_ACP_INITIALIZE_TIMEOUT_MS,
-  DEFAULT_ACP_TIMEOUT_MS,
-  isUnsupportedAcpLauncherError,
-  spawnAndInitializeAcpTransport,
-  type AcpTransportSession
+  DEFAULT_ACP_TIMEOUT_MS
 } from './jsonrpc-transport.js';
 import {
   ACP_BRIDGE_CAPABILITIES,
-  applyCrossEngineHandoffToPrompt,
   getAcpPresetSpec,
   type AcpLauncherCommand
 } from './presets-registry.js';
+import { AcpProcessPool, DEFAULT_ACP_CANCEL_GRACE_MS } from './process-pool.js';
 import { streamAcpInitializedSession } from './session-adapter.js';
+import { acquireOrSpawnPooledAcpEntry, streamCodexExecFallback } from './session-launcher.js';
 
 export interface AcpBridgeOptions {
   /** Target engineType (e.g. `'acp:claude-code'`, `'acp:codex'`, `'acp:gemini'`, `'acp:dsh'`, `'acp:opencode'`, `'acp:custom:my-agent'`). */
@@ -75,6 +74,10 @@ export interface AcpBridgeOptions {
   availabilityCheck?: () => Promise<boolean>;
   /** Injectable process-group killer for offline tests. */
   killProcessGroupImpl?: ProcessGroupKiller;
+  /** Optional shared daemon-wide bounded persistent ACP process pool (defaults to private pool). */
+  processPool?: AcpProcessPool;
+  /** Graceful `session/cancel` convergence wait window in ms (default: 2,000ms). */
+  cancelGraceMs?: number;
 }
 
 /**
@@ -104,9 +107,13 @@ export class AcpBridge implements ExternalRuntimeBridge {
   private readonly hasCustomSpawnImpl: boolean;
   private readonly availabilityCheck?: () => Promise<boolean>;
   private readonly killProcessGroupImpl: ProcessGroupKiller;
+  private readonly processPool: AcpProcessPool;
+  private readonly ownsProcessPool: boolean;
+  private readonly cancelGraceMs: number;
 
   private quotaExhausted = false;
   private lastFailureReason: BridgeFailureReason | undefined;
+  private discoveredMetadata: AcpBridgeDiscoveredMetadata | undefined;
 
   constructor(options: AcpBridgeOptions) {
     this.engineType = options.engineType;
@@ -134,6 +141,31 @@ export class AcpBridge implements ExternalRuntimeBridge {
     this.spawnImpl = options.spawnImpl ?? ((cmd, args, opts) => spawn(cmd, args, opts));
     this.availabilityCheck = options.availabilityCheck;
     this.killProcessGroupImpl = options.killProcessGroupImpl ?? killBridgeProcessGroup;
+    this.ownsProcessPool = options.processPool === undefined;
+    this.cancelGraceMs = options.cancelGraceMs ?? options.processPool?.cancelGraceMs ?? DEFAULT_ACP_CANCEL_GRACE_MS;
+    this.processPool =
+      options.processPool ??
+      new AcpProcessPool({
+        cancelGraceMs: this.cancelGraceMs
+      });
+  }
+
+  hasWarmSession(agentId: string, cwd?: string): boolean {
+    return this.processPool.hasWarm(agentId, this.engineType, cwd);
+  }
+
+  async evictSession(agentId: string): Promise<void> {
+    await this.processPool.evict(agentId, this.engineType);
+  }
+
+  getDiscoveredMetadata(): AcpBridgeDiscoveredMetadata | undefined {
+    return this.discoveredMetadata;
+  }
+
+  async dispose(): Promise<void> {
+    if (this.ownsProcessPool) {
+      await this.processPool.dispose();
+    }
   }
 
   isQuotaExhausted(): boolean {
@@ -247,112 +279,68 @@ export class AcpBridge implements ExternalRuntimeBridge {
     const totalUsage = createEmptyUsage();
     const effectiveModelId = params.model?.trim() || this.defaultModel || this.engineType;
 
-    if (params.signal?.aborted) {
-      yield sequencer.next({
-        type: 'run.started',
-        modelId: effectiveModelId,
-        workspaceRoot: params.workspaceRoot
-      });
-      yield sequencer.next({
+    const emitImmediate = (status: 'aborted' | 'failed', error?: string): EventEnvelope[] => [
+      sequencer.next({ type: 'run.started', modelId: effectiveModelId, workspaceRoot: params.workspaceRoot }),
+      sequencer.next({
         type: 'run.finished',
-        status: 'aborted',
-        totalUsage: { ...totalUsage }
-      });
+        status,
+        totalUsage: { ...totalUsage },
+        ...(error !== undefined ? { error } : {})
+      })
+    ];
+
+    if (params.signal?.aborted) {
+      yield* emitImmediate('aborted');
       return;
     }
 
     if (this.quotaExhausted) {
-      yield sequencer.next({
-        type: 'run.started',
-        modelId: effectiveModelId,
-        workspaceRoot: params.workspaceRoot
-      });
-      yield sequencer.next({
-        type: 'run.finished',
-        status: 'failed',
-        totalUsage: { ...totalUsage },
-        error: formatBridgeErrorWithFallbackTag(
+      yield* emitImmediate(
+        'failed',
+        formatBridgeErrorWithFallbackTag(
           `${this.engineType} quota is currently marked exhausted; call resetQuotaStatus() before retrying.`,
           'quota_exhausted'
         )
-      });
+      );
       return;
     }
 
     const launchers = this.resolveLaunchers();
     if (launchers.length === 0) {
-      yield sequencer.next({
-        type: 'run.started',
-        modelId: effectiveModelId,
-        workspaceRoot: params.workspaceRoot
-      });
       const { formattedError } = this.classifyAndTrackFailure(
         `ACP agent "${this.engineType}" has no executable command configured.`
       );
-      yield sequencer.next({
-        type: 'run.finished',
-        status: 'failed',
-        totalUsage: { ...totalUsage },
-        error: formattedError
-      });
+      yield* emitImmediate('failed', formattedError);
       return;
     }
 
-    // Attempt ACP spawn + `initialize` across configured launcher candidates before emitting `run.started`,
-    // so `acp:codex` can seamlessly fall back to `CodexBridge` (`exec --json`) with zero duplicate lifecycle events!
-    let initializedSession: AcpTransportSession | undefined;
-    let lastInitError = '';
-    let shouldTryCodexExecFallback = false;
+    const acquired = await acquireOrSpawnPooledAcpEntry({
+      engineType: this.engineType,
+      launchers,
+      params,
+      env: this.buildChildEnv(),
+      initializeTimeoutMs: this.initializeTimeoutMs,
+      fallbackToCodexExec: this.fallbackToCodexExec,
+      processPool: this.processPool,
+      spawnImpl: this.spawnImpl,
+      killProcessGroupImpl: this.killProcessGroupImpl
+    });
 
-    for (const launcher of launchers) {
-      const attempt = await spawnAndInitializeAcpTransport({
-        launcher,
-        workspaceRoot: params.workspaceRoot,
-        env: this.buildChildEnv(),
-        initializeTimeoutMs: this.initializeTimeoutMs,
-        spawnImpl: this.spawnImpl,
-        killProcessGroupImpl: this.killProcessGroupImpl,
-        ...(params.signal !== undefined ? { signal: params.signal } : {})
-      });
-      if (attempt.ok) {
-        initializedSession = attempt.session;
-        break;
-      }
-
-      lastInitError = attempt.error;
-      if (params.signal?.aborted) {
-        yield sequencer.next({
-          type: 'run.started',
-          modelId: effectiveModelId,
-          workspaceRoot: params.workspaceRoot
-        });
-        yield sequencer.next({
-          type: 'run.finished',
-          status: 'aborted',
-          totalUsage: { ...totalUsage }
-        });
-        return;
-      }
-
-      if (this.fallbackToCodexExec && isUnsupportedAcpLauncherError(attempt.error)) {
-        shouldTryCodexExecFallback = true;
-      }
-
-      // Only try subsequent fallback launchers when the error looks like missing binary or unsupported ACP flag.
-      if (!isUnsupportedAcpLauncherError(attempt.error)) {
-        break;
-      }
+    if (acquired.kind === 'aborted') {
+      yield* emitImmediate('aborted');
+      return;
     }
 
-    if (initializedSession === undefined && shouldTryCodexExecFallback && this.fallbackToCodexExec) {
-      const codexFallback = this.createCodexFallbackBridge();
-      const handoffPrompt = applyCrossEngineHandoffToPrompt(params.prompt, params.contextHandoff);
-      for await (const env of codexFallback.dispatchPrompt({
-        ...params,
-        prompt: handoffPrompt
-      })) {
-        yield env;
-      }
+    if (acquired.kind === 'codex_exec_fallback') {
+      yield* streamCodexExecFallback(this.createCodexFallbackBridge(), params);
+      return;
+    }
+
+    if (acquired.kind === 'failed') {
+      const { formattedError } = this.classifyAndTrackFailure(
+        acquired.error || `Failed to initialize ACP agent "${this.engineType}".`
+      );
+      yield* emitImmediate('failed', formattedError);
       return;
     }
 
@@ -362,34 +350,30 @@ export class AcpBridge implements ExternalRuntimeBridge {
       workspaceRoot: params.workspaceRoot
     });
 
-    if (initializedSession === undefined) {
-      const { formattedError } = this.classifyAndTrackFailure(
-        lastInitError || `Failed to initialize ACP agent "${this.engineType}".`
-      );
-      yield sequencer.next({
-        type: 'run.finished',
-        status: 'failed',
-        totalUsage: { ...totalUsage },
-        error: formattedError
-      });
-      return;
-    }
-
     const effectiveApprovalHandler = params.approvalHandler ?? this.defaultApprovalHandler;
     for await (const env of streamAcpInitializedSession({
       engineType: this.engineType,
-      session: initializedSession,
+      pool: this.processPool,
+      entry: acquired.entry,
+      isWarmReuse: acquired.isWarmReuse,
       params,
       sequencer,
       totalUsage,
       timeoutMs: this.timeoutMs,
       initializeTimeoutMs: this.initializeTimeoutMs,
+      cancelGraceMs: this.cancelGraceMs,
       ...(effectiveApprovalHandler !== undefined
         ? { approvalHandler: effectiveApprovalHandler }
         : {}),
       classifyAndTrackFailure: (detail, stderr) => this.classifyAndTrackFailure(detail, stderr),
       onRunCompleted: () => {
         this.quotaExhausted = false;
+      },
+      onDiscoveredMetadata: (meta) => {
+        this.discoveredMetadata = {
+          ...(this.discoveredMetadata ?? {}),
+          ...meta
+        };
       }
     })) {
       yield env;

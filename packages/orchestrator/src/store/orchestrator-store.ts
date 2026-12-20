@@ -13,7 +13,7 @@ import {
   migrateAndPruneLegacyEventDeltas,
   type LegacyDeltaMigrationSummary
 } from '../legacy-migration.js';
-import { buildAgentHistory } from './history-builder.js';
+import { buildAgentHistory, type LiveAcpHandleOverlay } from './history-builder.js';
 import { queryAgentMessages, searchSessionMessages } from './message-search.js';
 import { OrchestratorStoreBase } from './store-base.js';
 import type {
@@ -246,6 +246,7 @@ export class OrchestratorStore extends OrchestratorStoreBase {
       limit?: number;
       livePendingApprovals?: readonly PersistedPendingApproval[];
       livePendingChoices?: readonly UserChoiceRequest[];
+      liveAcpHandle?: LiveAcpHandleOverlay;
     }
   ): SessionGetHistoryRpcResult {
     return buildAgentHistory(

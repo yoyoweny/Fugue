@@ -1,5 +1,6 @@
 import type {
   AcpPlanEntry,
+  AcpSessionConfigOption,
   AgentPlanSnapshot,
   EventEnvelope,
   PlanStepStatus
@@ -96,12 +97,18 @@ export interface AcpSessionStreamMetrics {
   activeToolStartTimes: Map<string, ActiveAcpToolState>;
 }
 
+export interface AcpSessionMetaUpdatePatch {
+  currentModeId?: string;
+  configOptions?: AcpSessionConfigOption[];
+}
+
 export function handleAcpSessionUpdate(
   update: Record<string, unknown>,
   agentId: string,
   metrics: AcpSessionStreamMetrics,
   sequencer: BridgeEventSequencer,
-  queue: AsyncEventQueue<EventEnvelope>
+  queue: AsyncEventQueue<EventEnvelope>,
+  onSessionMetaUpdate?: (patch: AcpSessionMetaUpdatePatch) => void
 ): void {
   const updateKind = update['sessionUpdate'];
   if (typeof updateKind !== 'string') {
@@ -212,6 +219,34 @@ export function handleAcpSessionUpdate(
           plan: mapAcpPlanEntries(agentId, entries)
         })
       );
+    }
+    return;
+  }
+
+  if (updateKind === 'current_mode_update' && typeof update['currentModeId'] === 'string') {
+    const modeId = update['currentModeId'].trim();
+    if (modeId.length > 0) {
+      onSessionMetaUpdate?.({ currentModeId: modeId });
+    }
+    return;
+  }
+
+  if (updateKind === 'config_option_update' && Array.isArray(update['configOptions'])) {
+    const configOptions = update['configOptions'].filter(
+      (opt): opt is AcpSessionConfigOption =>
+        isRecord(opt) &&
+        typeof opt['id'] === 'string' &&
+        typeof opt['name'] === 'string' &&
+        typeof opt['currentValue'] === 'string' &&
+        Array.isArray(opt['options'])
+    );
+    if (configOptions.length > 0) {
+      onSessionMetaUpdate?.({
+        configOptions: configOptions.map((opt) => ({
+          ...opt,
+          options: opt.options.map((choice) => ({ ...choice }))
+        }))
+      });
     }
   }
 }

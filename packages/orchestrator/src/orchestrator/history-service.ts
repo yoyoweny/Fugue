@@ -7,6 +7,7 @@ import type {
   SessionSearchMessagesRpcResult,
   UserChoiceRequest
 } from '@fugue/protocol';
+import type { LiveAcpHandleOverlay } from '../store/history-builder.js';
 import {
   CrossProjectIsolationError,
   OrchestratorNotFoundError,
@@ -70,6 +71,7 @@ export function getOrchestratorAgentHistory(
     limit?: number;
     livePendingApprovals?: readonly PersistedPendingApproval[];
     livePendingChoices?: readonly UserChoiceRequest[];
+    liveAcpHandle?: LiveAcpHandleOverlay;
   }
 ): SessionGetHistoryRpcResult {
   const project = deps.store.getProject(projectId);

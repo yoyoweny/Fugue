@@ -162,6 +162,7 @@ export async function executeRewindToMessage(
     }
     orchestrator.store.invalidateEngineHandlesAfterTurn(agent.agentId, maxRemainingTurn, now());
   });
+  await deps.evictBridgeSessions?.(agent.agentId).catch(() => {});
 
   session.messages = deps.cloneMessages(remainingCanonical);
   const lastSurvivingOrigin = [...remainingCanonical]

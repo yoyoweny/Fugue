@@ -111,6 +111,7 @@ export function createDaemonShutdownController(params: {
       await params.gateway.stop();
       await params.mcpRuntime.closeAll();
       params.sessionHost.close();
+      await params.sessionHost.disposeBridgePool();
       params.knowledgeStore.close();
       params.store.close();
     })();

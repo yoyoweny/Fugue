@@ -203,7 +203,7 @@ function toRawPosixPath(input: string): string {
   }
   s = s.replace(WIN_EXTENDED_PREFIX_RE, '');
   if (!UNC_SHARE_PREFIX_RE.test(s)) {
-    s = s.replace(/\/{2,}/g, '/');
+    s = s.replace(/\/{2,}/g, '/').replace(/^\/private(?=\/Users\/)/i, '');
   }
   while (s.length > 1 && s.endsWith('/') && !/^[A-Za-z]:\/$/.test(s)) {
     s = s.slice(0, -1);

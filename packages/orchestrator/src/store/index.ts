@@ -1,4 +1,4 @@
-export { EngineHandlesRepo } from './engine-handles-repo.js';
+export { EngineHandlesRepo, type LiveAcpHandleOverlay } from './engine-handles-repo.js';
 export { OrchestratorStore } from './orchestrator-store.js';
 export {
   ATTACHED_FILE_BLOCK_REGEX,

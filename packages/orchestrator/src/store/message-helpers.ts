@@ -19,8 +19,8 @@ import type { AgentSessionMessageCache, CachedSessionMessageRow, SqlRow } from '
 
 export const UPSERT_SESSION_MESSAGE_SQL = `INSERT INTO session_messages (
   agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
-  origin_engine_type, role, turn_index, blocks_json, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  origin_engine_type, handoff_summary_json, role, turn_index, blocks_json, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(agent_id, seq_order) DO UPDATE SET
   project_id = excluded.project_id,
   message_id = excluded.message_id,
@@ -28,6 +28,7 @@ ON CONFLICT(agent_id, seq_order) DO UPDATE SET
   model_id = excluded.model_id,
   origin_provider = excluded.origin_provider,
   origin_engine_type = excluded.origin_engine_type,
+  handoff_summary_json = excluded.handoff_summary_json,
   role = excluded.role,
   turn_index = excluded.turn_index,
   blocks_json = excluded.blocks_json,
@@ -43,6 +44,7 @@ export function isRowContentIdentical(
     a.modelId === b.modelId &&
     a.originProvider === b.originProvider &&
     a.originEngineType === b.originEngineType &&
+    a.handoffSummaryJson === b.handoffSummaryJson &&
     a.role === b.role &&
     a.turnIndex === b.turnIndex &&
     a.blocksJson === b.blocksJson &&
@@ -56,7 +58,8 @@ export function isSameRefAndMeta(
   runId: string | null,
   modelId: string | null,
   originProvider: ProviderFamily | null,
-  originEngineType: MessageOriginEngineType | null
+  originEngineType: MessageOriginEngineType | null,
+  handoffSummaryJson: string | null
 ): boolean {
   return (
     prev !== undefined &&
@@ -65,7 +68,8 @@ export function isSameRefAndMeta(
     prev.runId === runId &&
     prev.modelId === modelId &&
     prev.originProvider === originProvider &&
-    prev.originEngineType === originEngineType
+    prev.originEngineType === originEngineType &&
+    prev.handoffSummaryJson === handoffSummaryJson
   );
 }
 
@@ -85,6 +89,7 @@ export function runUpsertSessionRow(
     row.modelId,
     row.originProvider,
     row.originEngineType,
+    row.handoffSummaryJson,
     row.role,
     row.turnIndex,
     row.blocksJson,
@@ -99,7 +104,7 @@ export function hydrateAgentSessionMessageCache(
   const rows = conn
     .prepare(
       `SELECT seq_order, message_id, run_id, model_id, origin_provider, origin_engine_type,
-              role, turn_index, blocks_json, created_at
+              handoff_summary_json, role, turn_index, blocks_json, created_at
          FROM session_messages
         WHERE agent_id = ?
         ORDER BY seq_order ASC`
@@ -122,6 +127,7 @@ export function hydrateAgentSessionMessageCache(
       modelId: asOptionalString(row.model_id) ?? null,
       originProvider,
       originEngineType,
+      handoffSummaryJson: asOptionalString(row.handoff_summary_json) ?? null,
       role: asString(row.role, 'role') as MessageRole,
       turnIndex: asNumber(row.turn_index, 'turn_index'),
       blocksJson: asString(row.blocks_json, 'blocks_json'),

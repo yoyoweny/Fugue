@@ -1,12 +1,15 @@
 import {
   ACP_BRIDGE_CAPABILITIES,
   AcpBridge,
+  AcpProcessPool,
   CodexBridge,
+  computeDefaultAcpPoolMaxProcesses,
   getAcpPresetSpec,
   OpenCodeBridge
 } from '@fugue/bridges';
 import type { BridgeConfigureRpcParams, BridgeStatusSummary } from '@fugue/protocol';
 import { OrchestratorValidationError } from '../orchestrator.js';
+import type { AdaptiveResourceGovernor } from '../resource-governor.js';
 import type {
   RuntimeSettingsStore,
   StoredAcpAgentConfig,
@@ -53,24 +56,42 @@ export function toBridgeMetadata(
   };
 }
 
-export const defaultAcpBridgeFactory: DaemonAcpBridgeFactory = (cfg) => {
-  const preset = cfg.presetId !== 'custom' ? getAcpPresetSpec(cfg.presetId) : undefined;
-  const isDefaultCommand = preset !== undefined && cfg.command === preset.command;
-  return new AcpBridge({
-    engineType: cfg.engineType,
-    presetId: cfg.presetId,
-    command: cfg.command,
-    args: cfg.args,
-    ...(isDefaultCommand && preset?.fallbackLaunchers
-      ? { fallbackLaunchers: preset.fallbackLaunchers }
-      : {}),
-    ...(isDefaultCommand && preset?.fallbackToCodexExec !== undefined
-      ? { fallbackToCodexExec: preset.fallbackToCodexExec }
-      : {}),
-    ...(cfg.env !== undefined ? { env: cfg.env } : {}),
-    ...(cfg.defaultModel !== undefined ? { model: cfg.defaultModel } : {})
+export function createDaemonAcpProcessPool(
+  resourceGovernor: AdaptiveResourceGovernor,
+  now?: () => number
+): AcpProcessPool {
+  const totalMemBytes = resourceGovernor.getProfile().totalMemGb * 1024 * 1024 * 1024;
+  return new AcpProcessPool({
+    maxWarmProcesses: computeDefaultAcpPoolMaxProcesses(totalMemBytes),
+    ...(now !== undefined ? { now } : {})
   });
-};
+}
+
+export function createDefaultAcpBridgeFactory(
+  processPool?: AcpProcessPool
+): DaemonAcpBridgeFactory {
+  return (cfg) => {
+    const preset = cfg.presetId !== 'custom' ? getAcpPresetSpec(cfg.presetId) : undefined;
+    const isDefaultCommand = preset !== undefined && cfg.command === preset.command;
+    return new AcpBridge({
+      engineType: cfg.engineType,
+      presetId: cfg.presetId,
+      command: cfg.command,
+      args: cfg.args,
+      ...(isDefaultCommand && preset?.fallbackLaunchers
+        ? { fallbackLaunchers: preset.fallbackLaunchers }
+        : {}),
+      ...(isDefaultCommand && preset?.fallbackToCodexExec !== undefined
+        ? { fallbackToCodexExec: preset.fallbackToCodexExec }
+        : {}),
+      ...(cfg.env !== undefined ? { env: cfg.env } : {}),
+      ...(cfg.defaultModel !== undefined ? { model: cfg.defaultModel } : {}),
+      ...(processPool !== undefined ? { processPool } : {})
+    });
+  };
+}
+
+export const defaultAcpBridgeFactory: DaemonAcpBridgeFactory = createDefaultAcpBridgeFactory();
 
 export function toAcpBridgeMetadata(cfg: StoredAcpAgentConfig): BridgeRegistrationMetadata {
   return {

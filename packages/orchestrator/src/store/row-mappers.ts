@@ -15,6 +15,7 @@ import {
   type EventEnvelope,
   type MessageOriginEngineType,
   type MessageRole,
+  type PersistedHandoffSummary,
   type ProjectWorkspace,
   type ProviderFamily,
   type SwarmBoardEntry,
@@ -227,6 +228,18 @@ export function toStoredSessionMessage(row: SqlRow): StoredSessionMessage {
       ? (rawOriginProvider as ProviderFamily)
       : undefined;
   const originEngineType = normalizeStoredOriginEngineType(asOptionalString(row.origin_engine_type));
+  let handoffSummary: PersistedHandoffSummary | undefined;
+  const rawHandoff = asOptionalString(row.handoff_summary_json);
+  if (rawHandoff) {
+    try {
+      const parsed = JSON.parse(rawHandoff) as Partial<PersistedHandoffSummary>;
+      if (parsed && typeof parsed.syncedTurnCount === 'number' && Number.isFinite(parsed.syncedTurnCount)) {
+        handoffSummary = parsed as PersistedHandoffSummary;
+      }
+    } catch {
+      // Ignore malformed legacy metadata
+    }
+  }
   return {
     projectId: asString(row.project_id, 'project_id'),
     agentId: asString(row.agent_id, 'agent_id'),
@@ -241,7 +254,8 @@ export function toStoredSessionMessage(row: SqlRow): StoredSessionMessage {
       createdAt: asNumber(row.created_at, 'created_at'),
       ...(originProvider !== undefined ? { originProvider } : {}),
       ...(role === 'assistant' && modelId !== undefined ? { originModelId: modelId } : {}),
-      ...(originEngineType !== undefined ? { originEngineType } : {})
+      ...(originEngineType !== undefined ? { originEngineType } : {}),
+      ...(handoffSummary !== undefined ? { handoffSummary } : {})
     }
   };
 }

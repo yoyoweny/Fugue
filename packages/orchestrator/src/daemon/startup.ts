@@ -26,8 +26,9 @@ import { SwarmEngine } from '../swarm-engine.js';
 import { GitWorktreeManager } from '../worktree-manager.js';
 import { createDaemonAcpController } from './acp-controller.js';
 import {
+  createDaemonAcpProcessPool,
+  createDefaultAcpBridgeFactory,
   createLegacyBridgeConfigurator,
-  defaultAcpBridgeFactory,
   defaultBridgeFactory,
   restorePersistedBridges
 } from './bridge-configurator.js';
@@ -122,10 +123,12 @@ export async function startLocalDaemonFromEnv(
   const trace = new JsonlTraceRecorder({ baseDir: path.join(dataDir, 'traces') });
   const defaultProviderResolver = createDefaultProviderResolver(providerVault);
   const bridgeFactory = overrides.bridgeFactory ?? defaultBridgeFactory;
-  const acpBridgeFactory = overrides.acpBridgeFactory ?? defaultAcpBridgeFactory;
 
   const mcpRuntime = createDaemonMcpRuntime(appVersion);
   const resourceGovernor = new AdaptiveResourceGovernor();
+  const acpProcessPool = createDaemonAcpProcessPool(resourceGovernor, overrides.now);
+  const acpBridgeFactory =
+    overrides.acpBridgeFactory ?? createDefaultAcpBridgeFactory(acpProcessPool);
   const checkpointManager = new WorkspaceCheckpointManager({ dataDir });
   const skillsManager = new SkillsManager({
     dataDir,
@@ -160,6 +163,7 @@ export async function startLocalDaemonFromEnv(
     trace,
     modelRegistry,
     resourceGovernor,
+    acpProcessPool,
     kernelOptions: {
       artifactDir: path.join(dataDir, 'artifacts')
     },
@@ -323,6 +327,7 @@ export async function startLocalDaemonFromEnv(
     swarmEngine.close();
     watchdog.stop();
     sessionHost.close();
+    await sessionHost.disposeBridgePool();
     kbRuntime.knowledgeStore.close();
     store.close();
     throw err;

@@ -1098,5 +1098,18 @@ describe('@fugue/protocol core invariants', () => {
         { calibratedTsMs: 100, deviceId: 'dev_same' }
       )
     ).toBe(0);
+    // R5 P2: Non-finite timestamps (NaN / Infinity) normalize deterministically to 0
+    expect(
+      compareCloudLwwTimestamps(
+        { calibratedTsMs: Number.NaN, deviceId: 'dev_a' },
+        { calibratedTsMs: 100, deviceId: 'dev_z' }
+      )
+    ).toBeLessThan(0);
+    expect(
+      compareCloudLwwTimestamps(
+        { calibratedTsMs: Number.NaN, deviceId: 'dev_a' },
+        { calibratedTsMs: Number.POSITIVE_INFINITY, deviceId: 'dev_B' }
+      )
+    ).toBeGreaterThan(0);
   });
 });

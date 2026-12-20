@@ -22,6 +22,7 @@ import {
   type InterruptedAgentClaim,
   type OrchestratorStoreOptions
 } from '../store.js';
+import type { LiveAcpHandleOverlay } from '../store/history-builder.js';
 import {
   claimInterruptedWorkspaceAgents,
   createWorkspaceAgent,
@@ -281,6 +282,7 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
       limit?: number;
       livePendingApprovals?: readonly PersistedPendingApproval[];
       livePendingChoices?: readonly UserChoiceRequest[];
+      liveAcpHandle?: LiveAcpHandleOverlay;
     }
   ): SessionGetHistoryRpcResult {
     return getOrchestratorAgentHistory(this.serviceDeps, projectId, agentId, options);

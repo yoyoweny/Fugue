@@ -1,3 +1,4 @@
+import type { AcpBridgeDiscoveredMetadata, AcpProcessPool } from '@fugue/bridges';
 import type { ApprovalRequest, DynamicTokenEstimator } from '@fugue/core';
 import type { TemporalKnowledgeEngine } from '@fugue/knowledge';
 import {
@@ -39,7 +40,7 @@ import type {
 } from '../peer-tools.js';
 import type { AdaptiveResourceGovernor } from '../resource-governor.js';
 import type { SkillsManager } from '../skills-manager.js';
-import type { InterruptedAgentClaim } from '../store.js';
+import type { InterruptedAgentClaim, LiveAcpHandleOverlay } from '../store.js';
 import type { SwarmEngine, SwarmSessionHostBridge } from '../swarm-engine.js';
 import type { GitWorktreeManager } from '../worktree-manager.js';
 import { runAutoResumeInterruptedAgents } from './auto-resume.js';
@@ -69,7 +70,11 @@ import {
 } from './peer-access.js';
 import { deliverPeerMessage } from './peer-messenger.js';
 import { syncAgentCollabSnapshotForHost } from './run-lifecycle.js';
-import { assertAgentInProject, cleanupAgentSessionState } from './session-state.js';
+import {
+  assertAgentInProject,
+  cleanupAgentSessionState,
+  resolveLiveAcpHandleOverlay
+} from './session-state.js';
 import type {
   AgentRunSummary,
   AgentSessionHostOptions,
@@ -90,6 +95,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   readonly orchestrator: LocalWorkspaceOrchestrator;
   readonly fileLease: InMemoryFileLeaseCoordinator;
   readonly resourceGovernor: AdaptiveResourceGovernor;
+  readonly acpProcessPool: AcpProcessPool;
   readonly knowledge?: TemporalKnowledgeEngine;
   readonly anchors: Tier0AnchorStore;
   readonly trace: TraceRecorder;
@@ -104,6 +110,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     this.orchestrator = this.state.orchestrator;
     this.fileLease = this.state.fileLease;
     this.resourceGovernor = this.state.resourceGovernor;
+    this.acpProcessPool = this.state.acpProcessPool;
     this.knowledge = this.state.knowledge;
     this.anchors = this.state.anchors;
     this.trace = this.state.trace;
@@ -118,7 +125,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       getCheckpointManager: () => this.state.checkpointManager,
       getOrCreateSession: (agentId) => this.coord.getOrCreateSession(agentId),
       abortAgent: (abortParams) => this.abortAgent(abortParams),
-      waitForAgentIdle: (agentId) => this.waitForAgentIdle(agentId)
+      waitForAgentIdle: (agentId) => this.waitForAgentIdle(agentId),
+      evictBridgeSessions: (agentId) => this.evictBridgeSessions(agentId)
     });
 
     this.unsubscribeWakeup = this.orchestrator.onWakeup((event) => {
@@ -135,6 +143,32 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     }
     this.state.pendingDirectoryScopes.clear();
     this.state.interactions.closeAll('Session host closed.');
+    void this.disposeBridgePool();
+  }
+
+  async disposeBridgePool(): Promise<void> {
+    await Promise.all([
+      this.state.acpProcessPool.dispose().catch(() => undefined),
+      this.state.bridgeRegistry.disposeAll().catch(() => undefined)
+    ]);
+  }
+
+  async evictBridgeSessions(agentId: string, engineType?: BridgedAgentEngineType): Promise<void> {
+    await Promise.all([
+      this.state.acpProcessPool.evict(agentId, engineType).catch(() => undefined),
+      this.state.bridgeRegistry.evictAgentSessions(agentId, engineType).catch(() => undefined)
+    ]);
+  }
+
+  getLiveAcpHandleOverlay(agentId: string): LiveAcpHandleOverlay | undefined {
+    return resolveLiveAcpHandleOverlay({
+      orchestrator: this.orchestrator, sessions: this.state.sessions,
+      bridgeRegistry: this.state.bridgeRegistry, acpProcessPool: this.state.acpProcessPool, agentId
+    });
+  }
+
+  getBridgeDiscoveredMetadata(engineType: BridgedAgentEngineType): AcpBridgeDiscoveredMetadata | undefined {
+    return this.state.bridgeRegistry.getDiscoveredMetadata(engineType);
   }
 
   attachSwarmEngine(engine: SwarmEngine): void { this.state.swarmEngine = engine; }
@@ -153,30 +187,21 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     session.pendingSteeringOptions = undefined;
   }
 
-  hasPendingHumanInteraction(agentIds: readonly string[]): boolean {
-    return this.state.interactions.hasPendingHumanInteraction(agentIds);
-  }
-
-  async deliverSwarmMessage(
-    projectId: string,
-    agentId: string,
-    messageText: string
-  ): Promise<{ launched: boolean; queued: boolean; runId?: string }> {
+  hasPendingHumanInteraction(agentIds: readonly string[]): boolean { return this.state.interactions.hasPendingHumanInteraction(agentIds); }
+  async deliverSwarmMessage(projectId: string, agentId: string, messageText: string): Promise<{ launched: boolean; queued: boolean; runId?: string }> {
     return deliverSwarmInboxMessage(this.coord.inboxDeps(), projectId, agentId, messageText);
   }
-
   registerModelProfile(profile: ModelProfile): void { this.state.modelRegistry.set(profile.id, profile); }
   getTokenEstimatorForModel(modelId: string): DynamicTokenEstimator { return this.coord.getTokenEstimatorForModel(modelId); }
   registerBridge(bridge: SessionBridge, metadata?: BridgeRegistrationMetadata): void { this.state.bridgeRegistry.registerBridge(bridge, metadata); }
-  unregisterBridge(engineType: BridgedAgentEngineType): void { this.state.bridgeRegistry.unregisterBridge(engineType); }
+  unregisterBridge(engineType: BridgedAgentEngineType): void {
+    this.state.bridgeRegistry.unregisterBridge(engineType);
+    void this.state.acpProcessPool.evictEngine(engineType).catch(() => undefined);
+  }
   setFallbackModelId(modelId: string | undefined): void { this.state.bridgeRegistry.setFallbackModelId(modelId); }
-  setBridgeFallbackModelId(engineType: BridgedAgentEngineType, modelId: string | null | undefined): void {
-    this.state.bridgeRegistry.setBridgeFallbackModelId(engineType, modelId);
-  }
+  setBridgeFallbackModelId(engineType: BridgedAgentEngineType, modelId: string | null | undefined): void { this.state.bridgeRegistry.setBridgeFallbackModelId(engineType, modelId); }
   resetBridgeFallback(engineType?: BridgedAgentEngineType): void { this.state.bridgeRegistry.resetBridgeFallback(engineType); }
-  async probeBridgeStatus(engineType: BridgedAgentEngineType, probeNow = true): Promise<BridgeStatusSummary> {
-    return this.state.bridgeRegistry.probeBridgeStatus(engineType, probeNow);
-  }
+  async probeBridgeStatus(engineType: BridgedAgentEngineType, probeNow = true): Promise<BridgeStatusSummary> { return this.state.bridgeRegistry.probeBridgeStatus(engineType, probeNow); }
   async listBridgeStatuses(): Promise<BridgeStatusSummary[]> { return this.state.bridgeRegistry.listBridgeStatuses(); }
   setAgentModelProfile(agentId: string, profile: ModelProfile): void { this.state.agentModelOverrides.set(agentId, profile); }
   clearAgentModelProfile(agentId: string): void { this.state.agentModelOverrides.delete(agentId); }
@@ -210,7 +235,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       agentClearanceOverrides: this.state.agentClearanceOverrides,
       agentReasoningEfforts: this.state.agentReasoningEfforts,
       activePeerDepthByAgent: this.state.activePeerDepthByAgent,
-      anchors: this.anchors
+      anchors: this.anchors,
+      evictBridgeSessions: (id, engine) => this.evictBridgeSessions(id, engine)
     });
   }
 
@@ -302,58 +328,30 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     return ensureCrossProjectPeerAccessForAgent(this.coord.peerAccessDeps(), req);
   }
 
-  async rewindToMessage(params: SessionRewindToMessageRpcParams): Promise<SessionRewindToMessageRpcResult> {
-    return this.forkRewind.rewindToMessage(params);
-  }
-  async forkAgent(params: AgentForkRpcParams): Promise<AgentInstanceSummary> {
-    return this.forkRewind.forkAgent(params);
-  }
-  async sendPeerMessage(params: PeerMessageDeliveryParams): Promise<PeerMessageDeliveryResult> {
-    return deliverPeerMessage(this.coord.peerMessengerDeps((id) => this.waitForAgentIdle(id)), params);
-  }
+  async rewindToMessage(params: SessionRewindToMessageRpcParams): Promise<SessionRewindToMessageRpcResult> { return this.forkRewind.rewindToMessage(params); }
+  async forkAgent(params: AgentForkRpcParams): Promise<AgentInstanceSummary> { return this.forkRewind.forkAgent(params); }
+  async sendPeerMessage(params: PeerMessageDeliveryParams): Promise<PeerMessageDeliveryResult> { return deliverPeerMessage(this.coord.peerMessengerDeps((id) => this.waitForAgentIdle(id)), params); }
 
   async waitForAgentIdle(agentId: string): Promise<void> {
     const session = this.state.sessions.get(agentId);
     if (!session) return;
     while (session.activeRun) {
-      try {
-        await session.activeRun.promise;
-      } catch {
-        // Error already reported via onRunError / caller.
-      }
+      try { await session.activeRun.promise; } catch { /* Error already reported via onRunError / caller. */ }
     }
   }
 
-  async syncAgentCollabSnapshot(projectId: string, agentId: string): Promise<SessionSyncCollabResult> {
-    return syncAgentCollabSnapshotForHost(this.orchestrator, this.anchors, projectId, agentId);
-  }
-  async sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult> {
-    return sendSessionPrompt(this.coord.inboxDeps(), params);
-  }
-  async runAgent(params: SessionSendRpcParams): Promise<AgentRunSummary> {
-    return runSessionAgent(this.coord.inboxDeps(), params);
-  }
-  async runSideChat(params: SessionSideChatRpcParams): Promise<SessionSideChatRpcResult> {
-    return runAgentSideChat(this.coord.compactionDeps(), params);
-  }
-  async resolveToolApproval(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult> {
-    return resolveSessionToolApproval(this.coord.interactionBridgeDeps(), params);
-  }
-  async approveTool(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult> {
-    return this.resolveToolApproval(params);
-  }
-  async answerUserChoice(params: SessionAnswerChoiceRpcParams): Promise<SessionAnswerChoiceRpcResult> {
-    return answerSessionUserChoice(this.coord.interactionBridgeDeps(), params);
-  }
-  async compactSession(params: SessionCompactRpcParams): Promise<SessionCompactRpcResult> {
-    return compactAgentSession(this.coord.compactionDeps(), params);
-  }
+  async syncAgentCollabSnapshot(projectId: string, agentId: string): Promise<SessionSyncCollabResult> { return syncAgentCollabSnapshotForHost(this.orchestrator, this.anchors, projectId, agentId); }
+  async sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult> { return sendSessionPrompt(this.coord.inboxDeps(), params); }
+  async runAgent(params: SessionSendRpcParams): Promise<AgentRunSummary> { return runSessionAgent(this.coord.inboxDeps(), params); }
+  async runSideChat(params: SessionSideChatRpcParams): Promise<SessionSideChatRpcResult> { return runAgentSideChat(this.coord.compactionDeps(), params); }
+  async resolveToolApproval(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult> { return resolveSessionToolApproval(this.coord.interactionBridgeDeps(), params); }
+  async approveTool(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult> { return this.resolveToolApproval(params); }
+  async answerUserChoice(params: SessionAnswerChoiceRpcParams): Promise<SessionAnswerChoiceRpcResult> { return answerSessionUserChoice(this.coord.interactionBridgeDeps(), params); }
+  async compactSession(params: SessionCompactRpcParams): Promise<SessionCompactRpcResult> { return compactAgentSession(this.coord.compactionDeps(), params); }
   async generateShortTextWithModel(
     prompt: string,
     options: { projectId: string; agentId?: string; modelId?: string }
-  ): Promise<{ message: string; modelId: string } | null> {
-    return generateShortTextCompletion(this.coord.compactionDeps(), prompt, options);
-  }
+  ): Promise<{ message: string; modelId: string } | null> { return generateShortTextCompletion(this.coord.compactionDeps(), prompt, options); }
 
   async abortAgent(params: SessionAbortRpcParams): Promise<SessionAbortRpcResult> {
     assertAgentInProject(this.orchestrator, params.projectId, params.agentId);

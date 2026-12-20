@@ -21,6 +21,7 @@ export interface ForkRewindWiringOptions {
   readonly getOrCreateSession: (agentId: string) => AgentSessionState;
   readonly abortAgent: (params: SessionAbortRpcParams) => Promise<SessionAbortRpcResult>;
   readonly waitForAgentIdle: (agentId: string) => Promise<void>;
+  readonly evictBridgeSessions?: (agentId: string) => Promise<void>;
 }
 
 /**
@@ -37,6 +38,9 @@ export function createWiredForkRewindService(options: ForkRewindWiringOptions): 
     getOrCreateSession: options.getOrCreateSession,
     abortAgent: options.abortAgent,
     waitForAgentIdle: options.waitForAgentIdle,
+    ...(options.evictBridgeSessions !== undefined
+      ? { evictBridgeSessions: options.evictBridgeSessions }
+      : {}),
     cloneMessages: (msgs) => cloneCanonicalMessages(msgs)
   });
 }

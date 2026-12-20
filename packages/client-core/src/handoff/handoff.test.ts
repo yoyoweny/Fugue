@@ -534,10 +534,13 @@ describe('@fugue/client-core cross-engine handoff & projection engine', () => {
       scrubPersonalPathsInText(`See ${SAMPLE_MAC_HOME}/repo.bak`, `${SAMPLE_MAC_HOME}/repo`)
     ).toBe('See repo.bak');
 
-    // P2-2 (Round 5): Trailing punctuation after home slash + //?/ extended prefix
+    // P2-2 (Round 5): Trailing punctuation after home slash + //?/ extended prefix + /private/Users direct normalization
     const extSlashWin = ['//?', 'C:', 'Users', 'Alice', 'repo', 'src', 'a.ts'].join('/');
     expect(scrubPersonalPathsInText(`See ${SAMPLE_MAC_HOME}/.`)).toBe('See ~.');
     expect(scrubPersonalPathsInText(`See "${extSlashWin}"`)).toBe('See "repo/src/a.ts"');
     expect(scrubPersonalPathsInText('See //?/D:/work/a.ts')).toBe('See work/a.ts');
+    expect(
+      normalizeRepoRelativePosixPath(`/private${SAMPLE_MAC_HOME}/repo/a.ts`, `${SAMPLE_MAC_HOME}/repo`)
+    ).toBe('a.ts');
   });
 });

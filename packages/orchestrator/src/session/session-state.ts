@@ -1,4 +1,5 @@
 import { rm } from 'node:fs/promises';
+import type { AcpProcessPool } from '@fugue/bridges';
 import { SessionProjectionCache } from '@fugue/core';
 import type {
   AccessClearanceTier,
@@ -22,11 +23,12 @@ import {
   OrchestratorNotFoundError,
   type LocalWorkspaceOrchestrator
 } from '../orchestrator.js';
-import { healInterruptedToolCalls } from '../store.js';
+import { healInterruptedToolCalls, type LiveAcpHandleOverlay } from '../store.js';
 import type { SwarmEngine } from '../swarm-engine.js';
+import type { SessionBridgeRegistry } from './bridge-registry.js';
 import { withStateCardLock } from './deterministic-state-card.js';
 import { cloneCanonicalMessages } from './message-helpers.js';
-import type { AgentSessionState } from './types.js';
+import type { AgentSessionState, BridgedAgentEngineType } from './types.js';
 
 export function resolveEffectiveWorkspaceRoot(
   project: ProjectWorkspace,
@@ -133,6 +135,7 @@ export function getOrCreateAgentSession(
     peerAccessGrants: new Set<string>(),
     observedDocClearance: new Map<string, AccessClearanceTier>(),
     observedLineageClearance: new Map<string, AccessClearanceTier>(),
+    liveAcpMetaByEngine: new Map(),
     projectionCache: new SessionProjectionCache()
   };
   sessions.set(agentId, session);
@@ -173,6 +176,35 @@ export function resolveCallerEffectivePermissionMode(params: {
   return DEFAULT_EXECUTION_PERMISSION_POLICY.mode;
 }
 
+export function resolveLiveAcpHandleOverlay(params: {
+  orchestrator: LocalWorkspaceOrchestrator;
+  sessions: ReadonlyMap<string, AgentSessionState>;
+  bridgeRegistry: SessionBridgeRegistry;
+  acpProcessPool: AcpProcessPool;
+  agentId: string;
+}): LiveAcpHandleOverlay | undefined {
+  const agent = params.orchestrator.store.getAgent(params.agentId);
+  if (!agent || agent.engineType === 'native') {
+    return undefined;
+  }
+  const project = params.orchestrator.store.getProject(agent.projectId);
+  const effectiveCwd = project ? resolveEffectiveWorkspaceRoot(project, agent) : undefined;
+  const bridge = params.bridgeRegistry.get(agent.engineType);
+  const warm = Boolean(
+    bridge?.hasWarmSession?.(agent.agentId, effectiveCwd) ||
+      params.acpProcessPool.hasWarm(agent.agentId, agent.engineType, effectiveCwd)
+  );
+  const liveMeta = params.sessions.get(agent.agentId)?.liveAcpMetaByEngine.get(agent.engineType);
+  const availableModels = liveMeta?.availableModels ?? bridge?.getDiscoveredMetadata?.()?.models;
+  return {
+    warm,
+    ...(availableModels !== undefined ? { availableModels } : {}),
+    ...(liveMeta?.lastHandoffMode !== undefined
+      ? { lastHandoffMode: liveMeta.lastHandoffMode }
+      : {})
+  };
+}
+
 export async function cleanupAgentSessionState(params: {
   agentId: string;
   orchestrator: LocalWorkspaceOrchestrator;
@@ -186,6 +218,7 @@ export async function cleanupAgentSessionState(params: {
   agentReasoningEfforts: Map<string, ReasoningEffortLevel>;
   activePeerDepthByAgent: Map<string, number>;
   anchors: Tier0AnchorStore;
+  evictBridgeSessions?: (agentId: string, engineType?: BridgedAgentEngineType) => Promise<void>;
 }): Promise<void> {
   const trimmed = params.agentId.trim();
   if (!trimmed) {
@@ -213,8 +246,11 @@ export async function cleanupAgentSessionState(params: {
     await activeRun.promise.catch(() => {});
   }
 
+  await params.evictBridgeSessions?.(trimmed).catch(() => {});
+
   session?.sessionAllowRules.clear();
   session?.peerAccessGrants.clear();
+  session?.liveAcpMetaByEngine.clear();
   params.sessions.delete(trimmed);
   params.peerDispatchQueues.delete(trimmed);
   params.agentModelOverrides.delete(trimmed);

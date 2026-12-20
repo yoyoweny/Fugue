@@ -2,7 +2,10 @@ import {
   isValidAgentEngineType,
   type AcpAgentCapabilities,
   type AcpSessionConfigOption,
+  type AcpSessionHandleState,
+  type AcpSessionModelInfo,
   type AgentEngineType,
+  type CrossEngineHandoffMode,
   type EngineHandleTransportKind
 } from '@fugue/protocol';
 import { asNumber, asOptionalString, asString, type DbConnection } from './db-connection.js';
@@ -64,6 +67,33 @@ function toStoredEngineHandle(row: SqlRow): StoredSessionEngineHandle {
       ? { capabilities }
       : {}),
     updatedAt: asNumber(row.updated_at, 'updated_at')
+  };
+}
+
+export interface LiveAcpHandleOverlay {
+  warm?: boolean;
+  availableModels?: AcpSessionModelInfo[];
+  lastHandoffMode?: CrossEngineHandoffMode;
+}
+
+export function toAcpSessionHandleState(
+  engineType: Exclude<AgentEngineType, 'native'>,
+  handle: StoredSessionEngineHandle,
+  live?: LiveAcpHandleOverlay
+): AcpSessionHandleState {
+  return {
+    engineType,
+    transportKind: handle.transportKind,
+    ...(handle.acpSessionId !== undefined ? { acpSessionId: handle.acpSessionId } : {}),
+    cwd: handle.cwd,
+    ...(handle.currentModelId !== undefined ? { currentModelId: handle.currentModelId } : {}),
+    ...(handle.currentModeId !== undefined ? { currentModeId: handle.currentModeId } : {}),
+    ...(live?.availableModels !== undefined ? { availableModels: live.availableModels } : {}),
+    ...(handle.configOptions !== undefined ? { configOptions: handle.configOptions } : {}),
+    warm: live?.warm ?? Boolean(handle.acpSessionId),
+    ...(live?.lastHandoffMode !== undefined ? { lastHandoffMode: live.lastHandoffMode } : {}),
+    lastSyncedTurn: handle.lastSyncedTurn,
+    updatedAt: handle.updatedAt
   };
 }
 

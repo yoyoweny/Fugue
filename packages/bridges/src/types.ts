@@ -1,8 +1,14 @@
 import type {
+  AcpAgentCapabilities,
+  AcpSessionConfigOption,
+  AcpSessionModelInfo,
   AgentEngineType,
   BridgeRuntimeCapabilities,
   CrossEngineContextHandoff,
+  CrossEngineHandoffMode,
+  EngineHandleTransportKind,
   EventEnvelope,
+  ExecutionMode,
   ExecutionPermissionMode,
   ReasoningEffortLevel
 } from '@fugue/protocol';
@@ -38,6 +44,45 @@ export type BridgeApprovalHandler = (req: {
   args: Record<string, unknown>;
 }) => Promise<BridgePermissionDecision>;
 
+export interface AcpBridgeSessionStateUpdate {
+  transportKind?: EngineHandleTransportKind;
+  acpSessionId?: string | null;
+  cwd?: string;
+  currentModelId?: string;
+  currentModeId?: string;
+  availableModels?: AcpSessionModelInfo[];
+  configOptions?: AcpSessionConfigOption[];
+  capabilities?: AcpAgentCapabilities;
+  effectiveHandoffMode?: CrossEngineHandoffMode;
+  effectiveHandoff?: CrossEngineContextHandoff;
+  warm?: boolean;
+}
+
+export interface AcpBridgeSessionDispatchHint {
+  /** Persisted ACP session ID candidate for `session/load` recovery when warm process is evicted. */
+  persistedSessionId?: string;
+  /** Persisted transport kind (non-`'acp'` forces `full_projection`). */
+  transportKind?: EngineHandleTransportKind;
+  /** Planned 3-mode handoff selected by Layer-2 scheduler (`reuse_warm` | `delta_catchup` | `full_projection`). */
+  preferredHandoffMode?: CrossEngineHandoffMode;
+  /** Persisted capabilities from prior `initialize` (e.g. `loadSession`). */
+  capabilities?: AcpAgentCapabilities;
+  /** Desired user-selected ACP config option overrides (e.g. `{ thought_level: 'high' }`). */
+  desiredConfigOptions?: Record<string, string>;
+  /** Prefix prepended to prompt ONLY when `executionMode === 'plan'` and native `session/set_mode` is unavailable. */
+  planModeFallbackPrefix?: string;
+  /** Lazy fallback builder producing a `full_projection` handoff if `session/load`, warm reuse, or ACP falls back. */
+  buildFullProjectionFallback?: () => Promise<CrossEngineContextHandoff | undefined>;
+  /** Callback notified whenever session ID, capabilities, models, modes, configOptions, or handoffMode change. */
+  onSessionStateChanged?: (update: AcpBridgeSessionStateUpdate) => void;
+}
+
+export interface AcpBridgeDiscoveredMetadata {
+  models?: AcpSessionModelInfo[];
+  configOptions?: AcpSessionConfigOption[];
+  capabilities?: AcpAgentCapabilities;
+}
+
 export interface BridgeDispatchParams {
   projectId: string;
   agentId: string;
@@ -54,10 +99,14 @@ export interface BridgeDispatchParams {
   reasoningEffort?: ReasoningEffortLevel;
   /** Optional per-turn execution permission mode mapped honestly to bridge sandbox/approval flags (`P1-17`). */
   permissionMode?: ExecutionPermissionMode;
+  /** Optional Plan -> Build execution mode (`plan` attempts native ACP `session/set_mode` first). */
+  executionMode?: ExecutionMode;
   /** Optional interactive permission callback for ACP `session/request_permission` requests. */
   approvalHandler?: BridgeApprovalHandler;
   /** Optional cross-engine context handoff prepended when switching engines mid-conversation. */
   contextHandoff?: CrossEngineContextHandoff;
+  /** Optional Phase U2 ACP persistent session pool & incremental handoff coordination hint. */
+  acpSession?: AcpBridgeSessionDispatchHint;
   signal?: AbortSignal;
 }
 
@@ -71,4 +120,12 @@ export interface ExternalRuntimeBridge {
   readonly capabilities: BridgeRuntimeCapabilities;
   isAvailable(): Promise<boolean>;
   dispatchPrompt(params: BridgeDispatchParams): AsyncIterable<EventEnvelope>;
+  /** Optional Phase U2 query returning true when a warm pooled process exists for `(agentId, cwd)`. */
+  hasWarmSession?(agentId: string, cwd?: string): boolean;
+  /** Optional Phase U2 hook to evict & terminate any warm pooled process for `agentId`. */
+  evictSession?(agentId: string): Promise<void>;
+  /** Optional Phase U2 hook to return cached models/configOptions/capabilities discovered from live sessions. */
+  getDiscoveredMetadata?(): AcpBridgeDiscoveredMetadata | undefined;
+  /** Optional Phase U2 shutdown teardown killing all pooled child processes cleanly. */
+  dispose?(): Promise<void>;
 }

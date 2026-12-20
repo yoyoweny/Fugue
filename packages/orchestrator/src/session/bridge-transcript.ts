@@ -3,6 +3,7 @@ import type {
   CanonicalMessage,
   ContentBlock,
   EventEnvelope,
+  PersistedHandoffSummary,
   ToolCallContentBlock,
   ToolResultContentBlock
 } from '@fugue/protocol';
@@ -166,6 +167,8 @@ export function finalizeBridgeSessionTranscript(params: {
   userMessage: CanonicalMessage;
   transcript: BridgeTranscriptAccumulator;
   artifactDir?: string;
+  handoffSummary?: PersistedHandoffSummary;
+  effectiveModelId?: string;
   terminalStatus: BridgeTerminalStatus;
   nativeCompleted: boolean;
   bridgeTokensDelta: number;
@@ -178,6 +181,8 @@ export function finalizeBridgeSessionTranscript(params: {
     baseTurn,
     userMessage,
     transcript,
+    handoffSummary,
+    effectiveModelId,
     terminalStatus,
     nativeCompleted,
     bridgeTokensDelta,
@@ -187,6 +192,8 @@ export function finalizeBridgeSessionTranscript(params: {
   const priorLen = context.priorCanonicalMessages.length;
   const artifactDir = params.artifactDir ?? path.join(effectiveWorkspaceRoot, '.trace', 'artifacts');
   const previousEngineType = session.lastEngineType;
+  const resolvedModelId = effectiveModelId?.trim() || agent.modelId || undefined;
+  let attachedHandoffSummary = false;
 
   const nonEmptyRounds = transcript.rounds.filter(
     (r) => r.toolOrder.length > 0 || r.thinking.length > 0 || r.text.length > 0
@@ -230,6 +237,8 @@ export function finalizeBridgeSessionTranscript(params: {
         );
       }
 
+      const includeHandoff = !attachedHandoffSummary && handoffSummary !== undefined;
+      if (includeHandoff) attachedHandoffSummary = true;
       generatedMessages.push({
         id:
           isLastRound && nonEmptyRounds.length === 1
@@ -240,7 +249,8 @@ export function finalizeBridgeSessionTranscript(params: {
         blocks: assistantBlocks,
         createdAt: timestampCursor++,
         originEngineType: engineType,
-        ...(agent.modelId ? { originModelId: agent.modelId } : {})
+        ...(resolvedModelId ? { originModelId: resolvedModelId } : {}),
+        ...(includeHandoff ? { handoffSummary } : {})
       });
       generatedMessages.push({
         id:
@@ -254,6 +264,8 @@ export function finalizeBridgeSessionTranscript(params: {
         originEngineType: engineType
       });
     } else if (assistantBlocks.length > 0) {
+      const includeHandoff = !attachedHandoffSummary && handoffSummary !== undefined;
+      if (includeHandoff) attachedHandoffSummary = true;
       generatedMessages.push({
         id: isLastRound ? `${runId}_msg_assistant_${baseTurn}` : `${runId}_msg_assistant_${baseTurn}_r${i}`,
         role: 'assistant',
@@ -261,7 +273,8 @@ export function finalizeBridgeSessionTranscript(params: {
         blocks: assistantBlocks,
         createdAt: timestampCursor++,
         originEngineType: engineType,
-        ...(agent.modelId ? { originModelId: agent.modelId } : {})
+        ...(resolvedModelId ? { originModelId: resolvedModelId } : {}),
+        ...(includeHandoff ? { handoffSummary } : {})
       });
     }
   }
@@ -279,7 +292,7 @@ export function finalizeBridgeSessionTranscript(params: {
         startIndex: priorLen,
         messages: dirtySlice,
         runId,
-        modelId: agent.modelId
+        ...(resolvedModelId ? { modelId: resolvedModelId } : {})
       });
       persisted = true;
     } catch {

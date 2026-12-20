@@ -67,6 +67,7 @@ export interface CompactionServiceDeps {
     agent: AgentInstanceSummary,
     overrideEffort?: ReasoningEffortLevel
   ) => ReasoningEffortLevel | undefined;
+  readonly evictBridgeSessions?: (agentId: string) => Promise<void>;
 }
 
 /**
@@ -179,6 +180,9 @@ export async function compactAgentSession(
     const afterSystem = formatStateCardMarkdown(compactedCard);
     const afterTokens = estimator.estimateMessages(retainedTail, afterSystem, []);
 
+    deps.orchestrator.store.invalidateEngineHandlesAfterTurn(agent.agentId, 0, deps.nowFn());
+    await deps.evictBridgeSessions?.(agent.agentId).catch(() => {});
+
     const recorded = deps.orchestrator.recordEvent({
       projectId: project.projectId,
       agentId: agent.agentId,
@@ -250,6 +254,8 @@ export async function compactAgentSession(
   );
 
   if (result.compacted) {
+    deps.orchestrator.store.invalidateEngineHandlesAfterTurn(agent.agentId, 0, deps.nowFn());
+    await deps.evictBridgeSessions?.(agent.agentId).catch(() => {});
     const recorded = deps.orchestrator.recordEvent({
       projectId: project.projectId,
       agentId: agent.agentId,
