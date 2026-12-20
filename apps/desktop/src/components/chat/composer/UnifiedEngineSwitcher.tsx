@@ -267,7 +267,7 @@ export function UnifiedEngineSwitcher({
                   onClick={() => {
                     if (agent.ready) {
                       const nextModel =
-                        (isSelected && effectiveModelId) ||
+                        (effectiveEngineType === agent.key && effectiveModelId) ||
                         agent.models[0]?.modelId ||
                         agent.defaultModel ||
                         agent.key;

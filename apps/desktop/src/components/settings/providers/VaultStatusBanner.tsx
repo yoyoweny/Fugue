@@ -25,6 +25,13 @@ export function VaultStatusBanner({
   }
 
   const isCorrupt = vaultState === 'corrupt';
+  const safeVaultDetail = vaultError
+    ? vaultError
+        .trim()
+        .replace(/\bVAULT_(?:LOCKED|CORRUPT)\s*:\s*/gi, '')
+        .replace(/\bdaemon\b/gi, 'background service')
+        .trim() || undefined
+    : undefined;
 
   return (
     <div
@@ -47,12 +54,13 @@ export function VaultStatusBanner({
           <span className="font-semibold">
             {isCorrupt ? m.settings.vaultCorruptTitle : m.settings.vaultLockedTitle}
           </span>
-          <span className="leading-relaxed opacity-95" title={vaultError ?? undefined}>
+          <span className="leading-relaxed opacity-95" title={safeVaultDetail}>
             {isCorrupt ? m.settings.vaultCorruptDesc : m.settings.vaultLockedDesc}
             {!zh &&
               vaultError &&
               !/^VAULT_(?:LOCKED|CORRUPT):/i.test(vaultError.trim()) &&
-              ` (${vaultError.trim()})`}
+              safeVaultDetail &&
+              ` (${safeVaultDetail})`}
           </span>
         </div>
       </div>

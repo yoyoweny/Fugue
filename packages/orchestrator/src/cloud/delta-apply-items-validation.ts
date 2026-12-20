@@ -1,31 +1,32 @@
 import {
   buildScopedModelKey,
   normalizeExecutionPermissionMode,
-  validateSweetSpotConfig,
   type CloudSyncItemKind,
   type EmbeddingProviderConfig,
   type ExecutionPermissionPolicy,
   type GeneralUserPreferences,
-  type ProviderDialect,
-  type ProviderFamily,
   type ProviderModelConfigItem
 } from '@fugue/protocol';
 import { sanitizeEmbeddingConfigInput } from '../runtime-config/mcp-sanitizer.js';
-import { normalizeModelConfig } from '../runtime-config/model-config.js';
-import type { ConfiguredModelLookupScope, RuntimeSettingsStore } from '../runtime-config.js';
+import type { RuntimeSettingsStore } from '../runtime-config.js';
 import { sanitizeSkillSlug, type SkillsManager } from '../skills-manager.js';
-import { normalizeProviderId, requireProvider, validateCredential } from '../vault/validators.js';
+import { requireProvider, validateCredential } from '../vault/validators.js';
+import {
+  buildPayloadModelScope,
+  parseScopedModelKey,
+  safeNormalizeProviderId,
+  validateStrictRemoteModelConfig,
+  type ResolvedModelDeletionScope
+} from './delta-model-validation.js';
 import {
   parseConversationPlanItemKey,
   parseConversationStateItemKey
 } from './delta-state-plan.js';
 import { isRecord } from './types.js';
 
-export type PreferenceSubKey = 'general' | 'permissions' | 'embedding';
+export { validateStrictRemoteModelConfig, type ResolvedModelDeletionScope };
 
-export interface ResolvedModelDeletionScope extends ConfiguredModelLookupScope {
-  modelId: string;
-}
+export type PreferenceSubKey = 'general' | 'permissions' | 'embedding';
 
 export interface NormalizedRemoteItemTarget {
   normalizedItemKey: string;
@@ -51,56 +52,6 @@ const PERMISSION_POLICY_KEYS = new Set<string>([
 const EMBEDDING_CONFIG_KEYS = new Set<string>([
   'mode', 'baseUrl', 'model', 'credentialProviderId', 'dimensions'
 ]);
-
-function safeNormalizeProviderId(rawKey: string): string | undefined {
-  try {
-    return normalizeProviderId(rawKey);
-  } catch {
-    return undefined;
-  }
-}
-
-function parseScopedModelKey(rawKey: string): {
-  scopedKey: string;
-  accountId: string;
-  baseUrl: string;
-  modelId: string;
-} | null {
-  const trimmed = rawKey.trim();
-  const firstSep = trimmed.indexOf('::');
-  if (firstSep <= 0) return null;
-  const secondSep = trimmed.indexOf('::', firstSep + 2);
-  if (secondSep < firstSep + 2) return null;
-  const accountId = trimmed.slice(0, firstSep).trim().toLowerCase();
-  const baseUrl = trimmed.slice(firstSep + 2, secondSep).trim();
-  const modelId = trimmed.slice(secondSep + 2).trim();
-  if (!accountId || !modelId) return null;
-  const scopedKey = buildScopedModelKey({ modelId, accountId, baseUrl });
-  return { scopedKey, accountId, baseUrl, modelId };
-}
-
-function buildPayloadModelScope(payload: Record<string, unknown>): {
-  scopedKey: string;
-  scope: ResolvedModelDeletionScope;
-} | null {
-  if (typeof payload.modelId !== 'string' || !payload.modelId.trim()) return null;
-  const modelId = payload.modelId.trim();
-  const providerId = typeof payload.providerId === 'string' ? payload.providerId : undefined;
-  const provider = typeof payload.provider === 'string' ? (payload.provider as ProviderFamily) : undefined;
-  const dialect = typeof payload.dialect === 'string' ? (payload.dialect as ProviderDialect) : undefined;
-  const baseUrl = typeof payload.baseUrl === 'string' ? payload.baseUrl : undefined;
-  const scopedKey = buildScopedModelKey({ modelId, providerId, provider, dialect, baseUrl });
-  return {
-    scopedKey,
-    scope: {
-      modelId,
-      ...(providerId !== undefined ? { providerId } : {}),
-      ...(provider !== undefined ? { provider } : {}),
-      ...(dialect !== undefined ? { dialect } : {}),
-      ...(baseUrl !== undefined ? { baseUrl } : {})
-    }
-  };
-}
 
 function isValidGeneralPreferenceField(key: string, value: unknown): boolean {
   switch (key) {
@@ -135,42 +86,6 @@ function isValidPermissionPolicyField(key: string, value: unknown): boolean {
     default:
       return false;
   }
-}
-
-export function validateStrictRemoteModelConfig(payload: unknown): ProviderModelConfigItem | null {
-  if (!isRecord(payload)) return null;
-  if (
-    payload.supportedReasoningEfforts !== undefined &&
-    !Array.isArray(payload.supportedReasoningEfforts)
-  ) {
-    return null;
-  }
-  const normalized = normalizeModelConfig(payload);
-  if (!normalized) return null;
-  if (
-    normalized.maxContextWindow <= 0 ||
-    normalized.effectiveContextLimit <= 0 ||
-    normalized.maxOutputTokens <= 0 ||
-    normalized.effectiveContextLimit > normalized.maxContextWindow
-  ) {
-    return null;
-  }
-  try {
-    validateSweetSpotConfig({
-      id: normalized.modelId,
-      displayName: normalized.displayName,
-      provider: normalized.provider,
-      dialect: normalized.dialect,
-      maxContextWindow: normalized.maxContextWindow,
-      effectiveContextLimit: normalized.effectiveContextLimit,
-      maxOutputTokens: normalized.maxOutputTokens,
-      capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
-      trustDomain: normalized.trustDomain
-    });
-  } catch {
-    return null;
-  }
-  return normalized;
 }
 
 export function extractStrictPreferencePatch(

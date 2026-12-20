@@ -173,9 +173,9 @@ export async function revokeAndEvictForProject(
     state.orchestrator.store.listProjectAgents(projectId).map((a) => a.agentId)
   );
   if (agentIds.size === 0) return;
-  await state.acpProcessPool
-    .evictWhere((entry) => agentIds.has(entry.agentId))
-    .catch(() => undefined);
+  await Promise.all(
+    [...agentIds].map((id) => state.acpProcessPool.evict(id).catch(() => undefined))
+  );
 }
 
 export async function revokeAndEvictOnAgentModelChange(
@@ -215,9 +215,9 @@ export async function revokeAndEvictForModel(
     state.mcpMemoryTokens.revokeForAgent(agentId);
   }
   if (affectedAgentIds.size > 0) {
-    await state.acpProcessPool
-      .evictWhere((entry) => affectedAgentIds.has(entry.agentId))
-      .catch(() => undefined);
+    await Promise.all(
+      [...affectedAgentIds].map((id) => state.acpProcessPool.evict(id).catch(() => undefined))
+    );
   }
 }
 

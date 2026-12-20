@@ -271,6 +271,23 @@ export function createKnowledgeEmbeddingRuntime(params: {
     embedder: activeEmbedder
   });
 
+  const applyResolvedConfig = (savedConfig: EmbeddingProviderConfig): void => {
+    const next = resolveConfiguredEmbeddingProvider(savedConfig, {
+      env: params.env,
+      providerVault: params.providerVault,
+      ...(params.embeddingFetchImpl ? { fetchImpl: params.embeddingFetchImpl } : {})
+    });
+    activeEmbedder = next.embedder;
+    activeStatus = next.status;
+    knowledgeEngine.setEmbedder(activeEmbedder);
+    knowledgeIngestion.setEmbedder(activeEmbedder);
+  };
+
+  params.runtimeSettings.onEmbeddingConfigChanged?.((nextConfig) => {
+    if (params.overrideEmbedder) return;
+    applyResolvedConfig(nextConfig);
+  });
+
   const kbEmbeddingController: GatewayKnowledgeEmbeddingController = {
     getConfig: (): KbGetEmbeddingConfigRpcResult => {
       const savedConfig = params.runtimeSettings.getEmbeddingConfig();
@@ -296,15 +313,7 @@ export function createKnowledgeEmbeddingRuntime(params: {
       updateParams: KbUpdateEmbeddingConfigRpcParams
     ): Promise<KbUpdateEmbeddingConfigRpcResult> => {
       const savedConfig = await params.runtimeSettings.updateEmbeddingConfig(updateParams);
-      const next = resolveConfiguredEmbeddingProvider(savedConfig, {
-        env: params.env,
-        providerVault: params.providerVault,
-        ...(params.embeddingFetchImpl ? { fetchImpl: params.embeddingFetchImpl } : {})
-      });
-      activeEmbedder = next.embedder;
-      activeStatus = next.status;
-      knowledgeEngine.setEmbedder(activeEmbedder);
-      knowledgeIngestion.setEmbedder(activeEmbedder);
+      applyResolvedConfig(savedConfig);
       return {
         config: savedConfig,
         status: { ...activeStatus }

@@ -150,7 +150,7 @@ export function createDefaultProviderResolver(providerVault: LocalProviderVault)
       });
       const accountLabel = formatProviderAccountLabel(accountId);
       throw new OrchestratorValidationError(
-        `No API key configured for ${accountLabel} (${model.id}). Open Settings → Model Providers → ${accountLabel} to save your API key.`
+        `No API key configured for ${accountLabel} (${model.id}). Open Settings → Models & Engines → ${accountLabel} to save your API key.`
       );
     }
     return createProviderAdapter(model, credential);

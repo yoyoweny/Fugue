@@ -50,7 +50,11 @@ import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domai
 import { CloudStateStore } from './cloud/state-store.js';
 import { computePayloadDigest } from './cloud/types.js';
 import { createDaemonAcpController } from './daemon/acp-controller.js';
-import { resolveConfiguredEmbeddingProvider } from './daemon/embedding-resolver.js';
+import {
+  createKnowledgeEmbeddingRuntime,
+  resolveConfiguredEmbeddingProvider
+} from './daemon/embedding-resolver.js';
+import { createDefaultProviderResolver } from './daemon/model-restorer.js';
 import { executeMcpMemoryTool } from './mcp-memory/tool-handlers.js';
 import { SkillsManager } from './skills-manager.js';
 import { AdaptiveResourceGovernor } from './resource-governor.js';
@@ -5792,6 +5796,242 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       const codexDesc = codexProbeRes.agents.find((a) => a.id === 'codex');
       expect(codexDesc?.healthStatus).toBe('ready');
       expect(p24Settings.getStoredAcpAgent('codex')?.lastKnownStatus).toBe('ready');
+
+      // 17. R12 P1-1: `revokeAndEvictForProject` & `revokeAndEvictForModel` increment `agentEpochs` via `evict(id)` so in-flight `registerActive` is intercepted!
+      const poolR12 = new AcpProcessPool({ maxWarmProcesses: 4, sweepIntervalMs: 0 });
+      const orchR12 = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      const hostR12 = new AgentSessionHost({
+        orchestrator: orchR12,
+        acpProcessPool: poolR12,
+        enableBridgeFallbackToNative: false
+      });
+      try {
+        const projR12 = await orchR12.registerProject('R12 P1-1', root);
+        const agR12 = await orchR12.createAgent({
+          projectId: projR12.projectId,
+          displayName: 'Inflight ACP',
+          engineType: 'acp:claude-code',
+          modelId: 'model-r12-downgrade',
+          isolationMode: 'shared_tree'
+        });
+        const epochBeforeProj = poolR12.captureSpawnEpoch(agR12.agentId, 'acp:claude-code');
+        hostR12.setProjectClearanceOverride(projR12.projectId, ['public']);
+        await new Promise((r) => setTimeout(r, 10));
+        expect(poolR12.isSpawnEpochStale(agR12.agentId, 'acp:claude-code', epochBeforeProj)).toBe(true);
+        let projTerminated = false;
+        const projEntry = poolR12.registerActive({
+          agentId: agR12.agentId,
+          engineType: 'acp:claude-code',
+          cwd: root,
+          launcherKey: 'claude-code',
+          expectedEpoch: epochBeforeProj,
+          transport: {
+            setIncomingHandler: () => {},
+            terminateGracefully: () => {
+              projTerminated = true;
+            }
+          } as unknown as Parameters<AcpProcessPool['registerActive']>[0]['transport']
+        });
+        expect(projEntry).toBeUndefined();
+        expect(projTerminated).toBe(true);
+
+        const epochBeforeModel = poolR12.captureSpawnEpoch(agR12.agentId, 'acp:claude-code');
+        await hostR12.invalidateModelClearance('model-r12-downgrade');
+        expect(poolR12.isSpawnEpochStale(agR12.agentId, 'acp:claude-code', epochBeforeModel)).toBe(true);
+        let modelTerminated = false;
+        const modelEntry = poolR12.registerActive({
+          agentId: agR12.agentId,
+          engineType: 'acp:claude-code',
+          cwd: root,
+          launcherKey: 'claude-code',
+          expectedEpoch: epochBeforeModel,
+          transport: {
+            setIncomingHandler: () => {},
+            terminateGracefully: () => {
+              modelTerminated = true;
+            }
+          } as unknown as Parameters<AcpProcessPool['registerActive']>[0]['transport']
+        });
+        expect(modelEntry).toBeUndefined();
+        expect(modelTerminated).toBe(true);
+      } finally {
+        hostR12.close();
+        orchR12.close();
+        await poolR12.dispose();
+      }
+
+      // 18. R12 P1-2: Concurrent `removeCustomAgent` + `configureAgent` omitting `command` leaves ZERO ghost bridge when `upsertStoredAcpAgent` throws!
+      const p12Settings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r12-p12.json' });
+      const p12Ctrl = createDaemonAcpController({
+        runtimeSettings: p12Settings,
+        sessionHost: host,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {},
+        diagnoseHealth: async (agent) => ({
+          presetId: typeof agent === 'string' ? agent : (agent.presetId ?? 'custom'),
+          displayName: typeof agent === 'string' ? agent : (agent.displayName ?? agent.command),
+          command: typeof agent === 'string' ? agent : agent.command,
+          status: 'available',
+          detail: ''
+        })
+      });
+      await p12Ctrl.configureAgent({
+        id: 'race-ghost',
+        presetId: 'custom',
+        displayName: 'Race Ghost',
+        enabled: true,
+        command: 'race-cli',
+        probeNow: false
+      });
+      expect((await host.probeBridgeStatus('acp:custom:race-ghost', false)).enabled).toBe(true);
+      // Queue `R1` (`removeCustomAgent`) first so its `mutate` deletes from disk first;
+      // synchronously queue `C1` (`configureAgent` without `command`) before `R1` finishes so `C1` passes pre-validation,
+      // bumps `probeGen` (making `R1` skip `unregisterBridge`), then throws inside `upsertStoredAcpAgent` -> `C1`'s catch MUST unregister the ghost bridge!
+      const r1Ghost = p12Ctrl.removeCustomAgent('race-ghost');
+      const c1Ghost = p12Ctrl.configureAgent({ id: 'race-ghost', enabled: false, probeNow: false });
+      await r1Ghost;
+      await expect(c1Ghost).rejects.toThrow(/non-empty executable/i);
+      expect(p12Settings.getStoredAcpAgent('race-ghost')).toBeUndefined();
+      expect((await host.probeBridgeStatus('acp:custom:race-ghost', false)).enabled).toBe(false);
+
+      // 19. R12 P1-3: Cloud Sync resetting `embeddingConfig` live-refreshes `kbEmbeddingController` status & `activeEmbedder` (while respecting `overrideEmbedder`)
+      const p13DataDir = join(root, 'r12-p13-kb');
+      await mkdir(p13DataDir, { recursive: true });
+      const p13Settings = new RuntimeSettingsStore({ dataDir: p13DataDir, filePath: 'runtime-settings.json' });
+      const p13Vault = new LocalProviderVault({ dataDir: p13DataDir });
+      await p13Vault.setCredential({
+        provider: 'openai-compat',
+        providerId: 'openai',
+        apiKey: 'sk-r12-embed-key',
+        baseUrl: 'https://embed-old.example/v1'
+      });
+      const p13Runtime = createKnowledgeEmbeddingRuntime({
+        dataDir: p13DataDir,
+        env: {},
+        runtimeSettings: p13Settings,
+        providerVault: p13Vault
+      });
+      const p13OverrideRuntime = createKnowledgeEmbeddingRuntime({
+        dataDir: join(root, 'r12-p13-kb-override'),
+        env: {},
+        runtimeSettings: p13Settings,
+        providerVault: p13Vault,
+        overrideEmbedder: {
+          modelId: 'injected-test-embedder',
+          dimensions: 64,
+          embedTexts: async (texts) => texts.map(() => new Float32Array(64))
+        }
+      });
+      try {
+        await p13Runtime.kbEmbeddingController.updateConfig({
+          mode: 'openai-compat',
+          baseUrl: 'https://embed-old.example/v1',
+          model: 'text-embedding-3-small',
+          credentialProviderId: 'openai',
+          dimensions: 1536
+        });
+        expect(p13Runtime.kbEmbeddingController.getConfig().status.activeMode).toBe('openai-compat');
+        expect(p13Runtime.getActiveEmbedder().modelId).toBe('text-embedding-3-small');
+        expect(p13OverrideRuntime.getActiveEmbedder().modelId).toBe('injected-test-embedder');
+
+        // Simulate Cloud Sync delta applying `{ mode: 'hash' }` directly to `p13Settings`
+        const p13CloudState = new CloudStateStore(join(p13DataDir, 'cloud.json'), 'https://cloud.example.test', () => 600_000);
+        await applyIncomingLwwItem(
+          {
+            ...itemsCtx,
+            runtimeSettings: p13Settings,
+            providerVault: p13Vault,
+            stateStore: p13CloudState
+          },
+          { seq: 230, itemKind: 'preference', itemKey: 'embedding', calibratedTsMs: 650_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          { mode: 'hash' }
+        );
+        const refreshed = p13Runtime.kbEmbeddingController.getConfig();
+        expect(refreshed.config).toEqual({ mode: 'hash' });
+        expect(refreshed.status.activeMode).toBe('hash');
+        expect(p13Runtime.getActiveEmbedder().modelId).not.toBe('text-embedding-3-small');
+        // Override embedder must NOT be clobbered by settings listener
+        expect(p13OverrideRuntime.getActiveEmbedder().modelId).toBe('injected-test-embedder');
+      } finally {
+        p13Runtime.knowledgeStore.close();
+        p13OverrideRuntime.knowledgeStore.close();
+      }
+
+      // 20. R12 P1-4: Strict model `providerId`, `baseUrl`, and `::` separator-injection validation pre-LWW & in legacy snapshots
+      const baseValidModel = {
+        modelId: 'gpt-r12',
+        displayName: 'GPT R12',
+        provider: 'openai-compat' as const,
+        providerId: 'openai',
+        dialect: 'openai-standard' as const,
+        trustDomain: 'public_cloud' as const,
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        enabled: true
+      };
+      const badR12Models: Array<{ key: string; payload: Record<string, unknown> }> = [
+        { key: 'a::b::::gpt-r12', payload: { ...baseValidModel, providerId: 'a::b' } },
+        { key: '../bad::::gpt-r12', payload: { ...baseValidModel, providerId: '../bad' } },
+        { key: 'openai::javascript:alert(1)::gpt-r12', payload: { ...baseValidModel, baseUrl: 'javascript:alert(1)' } },
+        { key: 'openai::file:///etc/passwd::gpt-r12', payload: { ...baseValidModel, baseUrl: 'file:///etc/passwd' } },
+        { key: 'openai::https://u:p@host.example/v1::gpt-r12', payload: { ...baseValidModel, baseUrl: 'https://u:p@host.example/v1' } },
+        { key: 'openai::https://host.example/v1::evil::gpt-r12', payload: { ...baseValidModel, baseUrl: 'https://host.example/v1::evil' } },
+        { key: 'openai::::bad::model', payload: { ...baseValidModel, modelId: 'bad::model' } }
+      ];
+      for (const bad of badR12Models) {
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 231, itemKind: 'model', itemKey: bad.key, calibratedTsMs: 660_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          bad.payload
+        );
+        expect(cloudState.current.itemVersions[`model:${bad.key}`]).toBeUndefined();
+      }
+      // Deleted tombstones with injected `::` or bad `providerId` / `baseUrl` must also be rejected pre-LWW
+      for (const badDelKey of ['../bad::::gpt-r12', 'a::b::::gpt-r12', 'openai::javascript:alert(1)::gpt-r12']) {
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 232, itemKind: 'model', itemKey: badDelKey, deleted: true, calibratedTsMs: 665_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          { modelId: 'gpt-r12' }
+        );
+        expect(cloudState.current.itemVersions[`model:${badDelKey}`]).toBeUndefined();
+      }
+      await applyDomainSnapshot(
+        { orchestrator: orch, providerVault: vault, runtimeSettings: settings },
+        'providers_and_models',
+        { configuredModels: badR12Models.map((b) => b.payload) }
+      );
+      expect(settings.listConfiguredModels().some((m) => m.modelId === 'gpt-r12' || m.modelId === 'bad::model')).toBe(false);
+
+      // 21. R12 P2-2: Missing API key hint points to `Settings → Models & Engines` (not legacy `Model Providers`)
+      const emptyVault = new LocalProviderVault({ dataDir: join(root, 'r12-empty-vault') });
+      const resolver = createDefaultProviderResolver(emptyVault);
+      expect(() =>
+        resolver(
+          {
+            agentId: 'a1',
+            projectId: 'p1',
+            displayName: 'A1',
+            engineType: 'native',
+            modelId: 'gpt-5',
+            isolationMode: 'shared_tree',
+            lifecycleState: 'IDLE',
+            createdAt: 0
+          } as unknown as AgentInstanceSummary,
+          {
+            id: 'gpt-5',
+            displayName: 'GPT-5',
+            provider: 'openai-compat',
+            providerId: 'openai',
+            dialect: 'openai-standard',
+            maxContextWindow: 128_000,
+            effectiveContextLimit: 64_000,
+            maxOutputTokens: 4_096,
+            capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+            trustDomain: 'public_cloud'
+          }
+        )
+      ).toThrow(/Open Settings → Models & Engines →/);
     } finally {
       host.close();
       orch.close();

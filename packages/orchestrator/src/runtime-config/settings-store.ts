@@ -64,9 +64,8 @@ export class RuntimeSettingsStore {
   readonly filePath: string;
   private settings: PersistedRuntimeSettings;
   private pending: Promise<void> = Promise.resolve();
-  private readonly preferencesListeners = new Set<
-    (next: GeneralUserPreferences, prev: GeneralUserPreferences) => void
-  >();
+  private readonly preferencesListeners = new Set<(next: GeneralUserPreferences, prev: GeneralUserPreferences) => void>();
+  private readonly embeddingListeners = new Set<(next: EmbeddingProviderConfig, prev: EmbeddingProviderConfig) => void>();
 
   constructor(options: RuntimeSettingsStoreOptions) {
     if (!options.dataDir.trim()) {
@@ -269,13 +268,9 @@ export class RuntimeSettingsStore {
     return cloneGeneralPreferences(this.settings.generalPreferences);
   }
 
-  onPreferencesChanged(
-    listener: (next: GeneralUserPreferences, prev: GeneralUserPreferences) => void
-  ): () => void {
+  onPreferencesChanged(listener: (next: GeneralUserPreferences, prev: GeneralUserPreferences) => void): () => void {
     this.preferencesListeners.add(listener);
-    return () => {
-      this.preferencesListeners.delete(listener);
-    };
+    return () => { this.preferencesListeners.delete(listener); };
   }
 
   async updateGeneralPreferences(
@@ -339,24 +334,30 @@ export class RuntimeSettingsStore {
     return cloneEmbeddingConfig(this.settings.embeddingConfig);
   }
 
-  async updateEmbeddingConfig(
-    patch: KbUpdateEmbeddingConfigRpcParams
-  ): Promise<EmbeddingProviderConfig> {
-    let updated: EmbeddingProviderConfig | undefined;
+  onEmbeddingConfigChanged(listener: (next: EmbeddingProviderConfig, prev: EmbeddingProviderConfig) => void): () => void {
+    this.embeddingListeners.add(listener);
+    return () => { this.embeddingListeners.delete(listener); };
+  }
+
+  async updateEmbeddingConfig(patch: KbUpdateEmbeddingConfigRpcParams): Promise<EmbeddingProviderConfig> {
+    let prev!: EmbeddingProviderConfig;
+    let next!: EmbeddingProviderConfig;
     await this.mutate((draft) => {
-      const current = draft.embeddingConfig;
+      prev = cloneEmbeddingConfig(draft.embeddingConfig);
       const merged: Record<string, unknown> = {
         mode: patch.mode,
-        baseUrl: patch.baseUrl === undefined ? current.baseUrl : patch.baseUrl,
-        model: patch.model === undefined ? current.model : patch.model,
-        credentialProviderId:
-          patch.credentialProviderId === undefined ? current.credentialProviderId : patch.credentialProviderId,
-        dimensions: patch.dimensions === undefined ? current.dimensions : patch.dimensions
+        baseUrl: patch.baseUrl === undefined ? prev.baseUrl : patch.baseUrl,
+        model: patch.model === undefined ? prev.model : patch.model,
+        credentialProviderId: patch.credentialProviderId === undefined ? prev.credentialProviderId : patch.credentialProviderId,
+        dimensions: patch.dimensions === undefined ? prev.dimensions : patch.dimensions
       };
       draft.embeddingConfig = cloneEmbeddingConfig(sanitizeEmbeddingConfigInput(merged, true));
-      updated = cloneEmbeddingConfig(draft.embeddingConfig);
+      next = cloneEmbeddingConfig(draft.embeddingConfig);
     });
-    return updated ?? this.getEmbeddingConfig();
+    for (const listener of this.embeddingListeners) {
+      try { listener(next, prev); } catch { /* Ignore embedding listener errors. */ }
+    }
+    return next;
   }
 
   getSnapshot(): PersistedRuntimeSettings {

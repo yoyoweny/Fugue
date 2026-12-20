@@ -33,6 +33,7 @@ import { EmbeddingConfigSection } from './components/knowledge/EmbeddingConfigSe
 import { AcpEngineDetail } from './components/settings/providers/AcpEngineDetail';
 import { getActionableAcpHint } from './components/settings/providers/acp-health';
 import { ProvidersSettingsPanel } from './components/settings/ProvidersSettingsPanel';
+import { VaultStatusBanner } from './components/settings/providers/VaultStatusBanner';
 import { SettingsDialog } from './components/SettingsDialog';
 import { BUILT_IN_ACP_PRESETS } from './components/settings/shared';
 import { SkillsSettingsPanel } from './components/settings/SkillsSettingsPanel';
@@ -2423,5 +2424,63 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     (findByTestId(localNativeSwitcher.renderTree(), 'unified-engine-switcher-trigger')!.props.onClick as () => void)();
     (findByTestId(localNativeSwitcher.renderTree(), 'switcher-engine-native')!.props.onClick as () => void)();
     expect(onSelectNoop).not.toHaveBeenCalled();
+
+    // Case D (R12 P2-1): Returning from `activeRemoteTarget` to the already-active local ACP agent preserves its 2nd `effectiveModelId` (NOT `agent.models[0]`)!
+    const onSelectAcpReturn = vi.fn();
+    const acpAgentsWithModels = makeAcpAgents().map((a) =>
+      a.id === 'claude-code'
+        ? {
+            ...a,
+            enabled: true,
+            available: true,
+            healthStatus: 'ready' as const,
+            discoveredModels: [
+              { modelId: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' },
+              { modelId: 'claude-opus-4-1', name: 'Claude Opus 4.1' }
+            ]
+          }
+        : a
+    );
+    const acpReturnSwitcher = mountSwitcher({
+      locale: 'en',
+      m: getMessages('en'),
+      effectiveEngineType: 'acp:claude-code',
+      effectiveModelId: 'claude-opus-4-1',
+      acpAgents: acpAgentsWithModels,
+      enabledBridges: [],
+      enabledModels: directModels,
+      models: [],
+      activeRemoteTarget: {
+        deviceId: 'dev-remote',
+        deviceName: 'Mac Studio',
+        engineType: 'acp:claude-code',
+        modelId: 'claude-opus-4-1',
+        displayName: 'Mac Studio · Claude Opus 4.1'
+      },
+      thinkingCapability: { mode: 'none', efforts: [] },
+      validEffortValue: 'default',
+      availableEffortOptions: [],
+      onSelectEngineModel: onSelectAcpReturn,
+      onOpenSettings: vi.fn()
+    });
+    (findByTestId(acpReturnSwitcher.renderTree(), 'unified-engine-switcher-trigger')!.props.onClick as () => void)();
+    const claudeBtn = findByTestId(acpReturnSwitcher.renderTree(), 'switcher-engine-claude-code');
+    expect(claudeBtn).toBeDefined();
+    (claudeBtn!.props.onClick as () => void)();
+    expect(onSelectAcpReturn).toHaveBeenCalledTimes(1);
+    expect(onSelectAcpReturn).toHaveBeenCalledWith('acp:claude-code', 'claude-opus-4-1');
+
+    // 10. R12 P2-3: `VaultStatusBanner` strips `VAULT_LOCKED:` / `VAULT_CORRUPT:` / `daemon` from `title` tooltip & visible copy
+    const bannerHtml = renderToStaticMarkup(
+      createElement(VaultStatusBanner, {
+        locale: 'en',
+        vaultState: 'locked',
+        vaultError: 'VAULT_LOCKED: Keyring unavailable while daemon starts',
+        restartingDaemon: false
+      })
+    );
+    expect(bannerHtml).not.toMatch(/VAULT_LOCKED:|VAULT_CORRUPT:/i);
+    expect(bannerHtml).not.toMatch(/\bdaemon\b/i);
+    expect(bannerHtml).toContain('title="Keyring unavailable while background service starts"');
   });
 });

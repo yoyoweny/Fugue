@@ -316,7 +316,20 @@ export function createDaemonAcpController(deps: {
       );
       let configGen = bumpProbeGen(validated.id);
       cachedDiagnostics.delete(validated.engineType);
-      const saved = await deps.runtimeSettings.upsertStoredAcpAgent(params);
+      let saved: StoredAcpAgentConfig;
+      try {
+        saved = await deps.runtimeSettings.upsertStoredAcpAgent(params);
+      } catch (err) {
+        if (
+          getProbeGen(validated.id) === configGen &&
+          !deps.runtimeSettings.getStoredAcpAgent(validated.id)
+        ) {
+          cachedDiagnostics.delete(validated.engineType);
+          await deps.sessionHost.unregisterBridge(validated.engineType).catch(() => undefined);
+          deps.onCapabilitiesChanged();
+        }
+        throw err;
+      }
       if (saved.id !== validated.id) configGen = bumpProbeGen(saved.id);
       const abortIfStale = async (): Promise<AcpAgentDescriptor | undefined> => {
         if (!isProbeStale(saved.id, configGen)) return undefined;

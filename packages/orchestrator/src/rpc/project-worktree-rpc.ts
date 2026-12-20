@@ -197,7 +197,7 @@ export async function detachAgentWorktreeForSharedTree(params: {
         );
       }
       throw new OrchestratorValidationError(
-        `Refusing to remove dirty git worktree "${agent.worktreePath}" when switching to shared_tree (${reasons.join('; ')}). Commit, merge, or stash your changes first, or retry with forceWorktreeRemoval: true to discard them.`
+        `Refusing to remove dirty isolated branch workspace "${agent.worktreePath}" when switching to shared workspace (${reasons.join('; ')}). Commit, merge, or stash your changes first, or retry with forceWorktreeRemoval: true to discard them.`
       );
     }
   }
@@ -215,7 +215,7 @@ export async function detachAgentWorktreeForSharedTree(params: {
       const detail = err instanceof Error ? err.message : String(err);
       if (!/is not registered under project repo|not a Git repository/i.test(detail)) {
         throw new OrchestratorValidationError(
-          `Failed to safely remove git worktree when switching to shared_tree: ${detail}`
+          `Failed to safely remove isolated branch workspace when switching to shared workspace: ${detail}`
         );
       }
     }
