@@ -1,6 +1,7 @@
 export {
   AUTO_RESUME_PROMPT_PREFIX,
   ATTACHED_FILE_BLOCK_REGEX,
+  EngineHandlesRepo,
   INTERRUPTED_TOOL_RESULT_CONTENT,
   OrchestratorStore,
   formatAttachedFileContentBlock,
@@ -12,8 +13,10 @@ export {
   type InterruptedHistoryHealSummary,
   type OrchestratorStoreOptions,
   type StoredMessageCheckpoint,
+  type StoredSessionEngineHandle,
   type StoredSessionMessage,
-  type TaskUpdatePatch
+  type TaskUpdatePatch,
+  type UpsertSessionEngineHandleInput
 } from './store.js';
 
 export {
@@ -64,6 +67,7 @@ export {
   MAX_AUTO_RESUME_AGE_MS,
   createRecallSessionHistoryTool,
   reconcileReasoningEffortForModel,
+  updateDeterministicStateCard,
   type AgentRunSummary,
   type AgentRuntimeFactory,
   type AgentRuntimeFactoryContext,
@@ -72,6 +76,8 @@ export {
   type AutoResumeInterruptedAgentsResult,
   type BridgeRegistrationMetadata,
   type BridgedAgentEngineType,
+  type DeterministicStateCardUpdateParams,
+  type DeterministicStateCardUpdateResult,
   type ModelProfileLookup,
   type ModelProfileResolver,
   type ProviderAuthErrorContext,

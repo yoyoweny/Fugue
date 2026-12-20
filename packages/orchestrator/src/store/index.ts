@@ -1,3 +1,4 @@
+export { EngineHandlesRepo } from './engine-handles-repo.js';
 export { OrchestratorStore } from './orchestrator-store.js';
 export {
   ATTACHED_FILE_BLOCK_REGEX,
@@ -16,6 +17,8 @@ export {
   type OrchestratorStoreOptions,
   type SqlRow,
   type StoredMessageCheckpoint,
+  type StoredSessionEngineHandle,
   type StoredSessionMessage,
-  type TaskUpdatePatch
+  type TaskUpdatePatch,
+  type UpsertSessionEngineHandleInput
 } from './types.js';

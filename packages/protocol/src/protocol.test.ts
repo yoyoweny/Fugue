@@ -21,7 +21,18 @@ import {
   resolveModelThinkingSupport,
   validateSweetSpotConfig,
   ALL_CLOUD_SYNC_DOMAINS,
+  ALL_CLOUD_SYNC_EVENT_TYPES,
+  ALL_CLOUD_SYNC_ITEM_KINDS,
   type AcpAgentDescriptor,
+  type AcpMcpServerSpec,
+  type AcpSessionConfigOption,
+  type AcpSessionHandleState,
+  type AcpSessionLoadParams,
+  type AcpSessionLoadResult,
+  type AcpSessionSetConfigOptionParams,
+  type AcpSessionSetModeParams,
+  type AcpSessionSetModelParams,
+  type AcpSessionUpdate,
   type AgentEngineType,
   type AgentInstanceSummary,
   type AgentPlanSnapshot,
@@ -41,6 +52,7 @@ import {
   type ModelProfile,
   type ModelUpdateConfigRpcParams,
   type PersistedChatItem,
+  type PersistedHandoffSummary,
   type ProviderFetchedModelItem,
   type ProviderModelConfigItem,
   type ProviderType,
@@ -60,6 +72,8 @@ import {
   type SkillsListRpcResult,
   type SkillsUpsertRpcParams,
   type SwarmSessionSnapshot,
+  type SyncedConversationMessagePayload,
+  type SyncedConversationMetaPayload,
   type ThinkingMetadataSource,
   type UiOpenUrlAction,
   type UpdateChannel,
@@ -880,6 +894,7 @@ describe('@fugue/protocol core invariants', () => {
     const handoff: CrossEngineContextHandoff = {
       fromEngine: 'acp:claude-code',
       toEngine: 'acp:codex',
+      handoffMode: 'full_projection',
       summaryMarkdown: 'Summary',
       recentTurnCount: 3
     };
@@ -919,5 +934,147 @@ describe('@fugue/protocol core invariants', () => {
     expect(handoff.toEngine).toBe('acp:codex');
     expect(relayFrame.type).toBe('relay.rpc_request');
     expect(cloudStatus.hostRelayEnabled).toBe(true);
+  });
+
+  it('locks Phase U1A ACP-First, cross-engine handoff, Cloud Sync kinds, and preferences contracts', () => {
+    const mcpSpecs: AcpMcpServerSpec[] = [
+      { type: 'stdio', name: 'memory-stdio', command: 'node', args: ['daemon.mjs', '--mcp-memory-bridge'] },
+      { type: 'http', name: 'memory-http', url: 'http://127.0.0.1:41901/mcp/memory', headers: { Authorization: 'Bearer tok' } },
+      { type: 'sse', name: 'memory-sse', url: 'http://127.0.0.1:41901/mcp/sse' }
+    ];
+    const configOpt: AcpSessionConfigOption = {
+      id: 'thought_level',
+      name: 'Reasoning',
+      category: 'thought_level',
+      currentValue: 'high',
+      options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }]
+    };
+    const loadParams: AcpSessionLoadParams = {
+      sessionId: 'sess_1',
+      cwd: '/workspace/app',
+      mcpServers: mcpSpecs
+    };
+    const loadResult: AcpSessionLoadResult = {
+      sessionId: 'sess_1',
+      configOptions: [configOpt]
+    };
+    const setMode: AcpSessionSetModeParams = { sessionId: 'sess_1', modeId: 'plan' };
+    const setModel: AcpSessionSetModelParams = { sessionId: 'sess_1', modelId: 'deepseek-reasoner' };
+    const setConfig: AcpSessionSetConfigOptionParams = {
+      sessionId: 'sess_1',
+      configId: 'thought_level',
+      value: 'high'
+    };
+    const cfgUpdate: AcpSessionUpdate = {
+      sessionUpdate: 'config_option_update',
+      configOptions: [configOpt]
+    };
+    const handoff: CrossEngineContextHandoff = {
+      fromEngine: 'acp:dsh',
+      toEngine: 'acp:claude-code',
+      handoffMode: 'delta_catchup',
+      summaryMarkdown: 'Delta turns 4..5',
+      recentTurnCount: 2,
+      fromTurn: 4,
+      toTurn: 5,
+      estimatedTokens: 420,
+      memoryMcpMounted: true,
+      stateCardRevision: 2
+    };
+    const handleState: AcpSessionHandleState = {
+      engineType: 'acp:dsh',
+      transportKind: 'acp',
+      acpSessionId: 'sess_1',
+      availableModels: [{ modelId: 'deepseek-reasoner', name: 'DeepSeek Reasoner' }],
+      configOptions: [configOpt],
+      warm: true,
+      lastHandoffMode: 'delta_catchup',
+      lastSyncedTurn: 5
+    };
+    const handoffSummary: PersistedHandoffSummary = {
+      syncedTurnCount: 2,
+      fromEngineType: 'acp:dsh',
+      fromModelId: 'deepseek-reasoner',
+      handoffMode: 'delta_catchup'
+    };
+    const canonical: CanonicalMessage = {
+      id: 'm1',
+      role: 'assistant',
+      turnIndex: 5,
+      originEngineType: 'acp:claude-code',
+      blocks: [{ type: 'text', text: 'Done' }],
+      createdAt: 100
+    };
+    const persisted: PersistedChatItem = {
+      id: 'm1',
+      projectId: 'p1',
+      agentId: 'a1',
+      runId: 'r1',
+      role: 'assistant',
+      turn: 5,
+      text: 'Done',
+      originEngineType: 'acp:claude-code',
+      handoffSummary,
+      createdAt: 100
+    };
+    const history: SessionGetHistoryRpcResult = {
+      projectId: 'p1',
+      agentId: 'a1',
+      latestSeq: 5,
+      messages: [persisted],
+      inspectorTurns: [],
+      pendingApprovals: [],
+      acpHandleState: handleState
+    };
+    const meta: SyncedConversationMetaPayload = {
+      conversationId: 'conv_1',
+      title: 'Unified thread',
+      modelId: 'deepseek-reasoner',
+      createdAtMs: 1,
+      updatedAtMs: 2,
+      boundHostId: 'host_mac_1',
+      boundProjectId: 'p1',
+      boundAgentId: 'a1'
+    };
+    const syncedMsg: SyncedConversationMessagePayload = {
+      messageId: 'm1',
+      conversationId: 'conv_1',
+      role: 'assistant',
+      text: 'Done',
+      originEngineType: 'acp:dsh',
+      originModelId: 'deepseek-reasoner',
+      handoffSummary,
+      calibratedTsMs: 100,
+      sourceDeviceId: 'host_mac_1'
+    };
+    const prefs: GeneralUserPreferences = {
+      ...DEFAULT_GENERAL_USER_PREFERENCES,
+      autoProbeLocalAcpOnBoot: false,
+      shareCrossEngineMemory: true
+    };
+    const agentPatch: AgentUpdateConfigRpcParams = {
+      agentId: 'a1',
+      acpConfigOptions: { thought_level: 'high' }
+    };
+
+    expect(ALL_CLOUD_SYNC_ITEM_KINDS).toContain('conversation_state');
+    expect(ALL_CLOUD_SYNC_ITEM_KINDS).toContain('conversation_plan');
+    expect(ALL_CLOUD_SYNC_EVENT_TYPES).toEqual([
+      'message.user',
+      'message.assistant_result',
+      'conversation.deleted'
+    ]);
+    expect(loadParams.mcpServers).toHaveLength(3);
+    expect(loadResult.configOptions?.[0]?.id).toBe('thought_level');
+    expect([setMode.modeId, setModel.modelId, setConfig.value]).toEqual(['plan', 'deepseek-reasoner', 'high']);
+    expect(cfgUpdate.sessionUpdate).toBe('config_option_update');
+    expect(handoff.handoffMode).toBe('delta_catchup');
+    expect(canonical.originEngineType).toBe('acp:claude-code');
+    expect(history.acpHandleState?.warm).toBe(true);
+    expect(meta.boundAgentId).toBe('a1');
+    expect(syncedMsg.originEngineType).toBe('acp:dsh');
+    expect(prefs.autoProbeLocalAcpOnBoot).toBe(false);
+    expect(prefs.shareCrossEngineMemory).toBe(true);
+    expect(agentPatch.acpConfigOptions?.thought_level).toBe('high');
   });
 });

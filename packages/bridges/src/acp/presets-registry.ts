@@ -177,6 +177,7 @@ export function buildCrossEngineHandoffPrompt(
     return {
       ...(options.fromEngine !== undefined ? { fromEngine: options.fromEngine } : {}),
       toEngine: targetEngine,
+      handoffMode: 'full_projection',
       summaryMarkdown: '',
       recentTurnCount: 0
     };
@@ -235,11 +236,18 @@ export function buildCrossEngineHandoffPrompt(
     markdown = `${markdown.slice(0, maxChars - 24)}\n... [handoff truncated]`;
   }
 
+  const firstTurn = recent[0]?.turnIndex;
+  const lastTurn = recent[recent.length - 1]?.turnIndex;
   return {
     ...(options.fromEngine !== undefined ? { fromEngine: options.fromEngine } : {}),
     toEngine: targetEngine,
+    handoffMode: 'full_projection',
     summaryMarkdown: markdown,
-    recentTurnCount: recent.length
+    recentTurnCount: recent.length,
+    ...(firstTurn !== undefined ? { fromTurn: firstTurn } : {}),
+    ...(lastTurn !== undefined ? { toTurn: lastTurn } : {}),
+    estimatedTokens: Math.ceil(markdown.length / 4),
+    ...(card !== undefined ? { stateCardRevision: card.compactionGeneration } : {})
   };
 }
 

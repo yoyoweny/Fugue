@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { formatStateCardMarkdown } from '@fugue/client-core';
 import {
+  cloneAnchoredStateCard,
   NativeRuntimeKernel,
   type DynamicTokenEstimator,
   type RuntimeKernelOptions
@@ -8,6 +10,7 @@ import type { TemporalKnowledgeEngine } from '@fugue/knowledge';
 import type {
   AccessClearanceTier,
   AgentInstanceSummary,
+  AnchoredStateCard,
   GeneralUserPreferences,
   ModelProfile,
   ModelProviderAdapter,
@@ -21,6 +24,7 @@ import {
   OrchestratorValidationError,
   type LocalWorkspaceOrchestrator
 } from '../orchestrator.js';
+import { updateDeterministicStateCard } from './deterministic-state-card.js';
 import { cloneCanonicalMessages } from './message-helpers.js';
 import { assertAgentInProject, resolveEffectiveWorkspaceRoot } from './session-state.js';
 import type {
@@ -81,17 +85,95 @@ export async function compactAgentSession(
       `Cannot compact session while agent "${agent.agentId}" has an active run.`
     );
   }
-  if (!deps.provider) {
-    throw new OrchestratorValidationError(
-      'Session compaction requires a configured native model provider.'
-    );
+  const effectiveWorkspaceRoot = resolveEffectiveWorkspaceRoot(project, agent);
+  const compactRunId = `compact_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+
+  let resolvedModel: ModelProfile | undefined;
+  let resolvedProvider: ModelProviderAdapter | undefined;
+  if (deps.provider) {
+    try {
+      const model = await deps.resolveModel(agent, deps.getFallbackModelId());
+      const provider =
+        typeof deps.provider === 'function' ? await deps.provider(agent, model) : deps.provider;
+      resolvedModel = model;
+      resolvedProvider = provider;
+    } catch {
+      // Zero-API-key or ACP-only configuration: gracefully fall back to deterministic Tier-0/1 compaction.
+      resolvedModel = undefined;
+      resolvedProvider = undefined;
+    }
   }
 
-  const model = await deps.resolveModel(agent, deps.getFallbackModelId());
-  const provider =
-    typeof deps.provider === 'function' ? await deps.provider(agent, model) : deps.provider;
+  if (!resolvedModel || !resolvedProvider) {
+    const estimator = deps.getTokenEstimatorForModel(agent.modelId || 'deterministic');
+    const canonicalMessages = cloneCanonicalMessages(session.messages);
+    const previousCard = await deps.anchors
+      .loadStateCard?.(project.projectId, agent.agentId)
+      .catch(() => undefined);
+    const priorCardSnapshot: AnchoredStateCard | undefined =
+      previousCard !== undefined ? cloneAnchoredStateCard(previousCard) : undefined;
+    const beforeSystem =
+      previousCard !== undefined ? formatStateCardMarkdown(previousCard) : '';
+    const beforeTokens = estimator.estimateMessages(canonicalMessages, beforeSystem, []);
+
+    if (canonicalMessages.length === 0) {
+      return {
+        ok: true,
+        compacted: false,
+        beforeTokens,
+        afterTokens: beforeTokens,
+        detail: 'No messages to compact.'
+      };
+    }
+
+    const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
+    const updated = await updateDeterministicStateCard({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      workspaceRoot: effectiveWorkspaceRoot,
+      messages: canonicalMessages,
+      anchors: deps.anchors,
+      ...(activePlan !== undefined ? { activePlan } : {}),
+      currentEngineType: agent.engineType,
+      ...(agent.modelId ? { currentModelId: agent.modelId } : {}),
+      ...(params.focus?.trim() ? { focusInstruction: params.focus.trim() } : {}),
+      incrementGeneration: true,
+      now: deps.nowFn()
+    });
+
+    session.projectionCache.clearSession(agent.agentId);
+
+    const retainedTail = canonicalMessages.slice(-Math.min(2, canonicalMessages.length));
+    const afterSystem = formatStateCardMarkdown(updated.stateCard);
+    const afterTokens = estimator.estimateMessages(retainedTail, afterSystem, []);
+
+    const recorded = deps.orchestrator.recordEvent({
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      runId: compactRunId,
+      timestamp: deps.nowFn(),
+      payload: {
+        type: 'context.compacted',
+        beforeTokens,
+        afterTokens,
+        stateCard: cloneAnchoredStateCard(updated.stateCard),
+        ...(priorCardSnapshot !== undefined ? { previousStateCard: priorCardSnapshot } : {})
+      }
+    });
+    await deps.trace.appendEvent(recorded).catch(() => {});
+
+    return {
+      ok: true,
+      compacted: true,
+      beforeTokens,
+      afterTokens,
+      detail: 'Compacted deterministically (Tier-0/1, zero LLM tokens).'
+    };
+  }
+
+  const model = resolvedModel;
+  const provider = resolvedProvider;
   const allowedTiers = deps.resolveAllowedTiers(project.projectId, agent.agentId, model);
-  const effectiveWorkspaceRoot = resolveEffectiveWorkspaceRoot(project, agent);
 
   const kernel = new NativeRuntimeKernel(
     {
@@ -109,7 +191,6 @@ export async function compactAgentSession(
       ? await deps.orchestrator.buildSplitCollabContextForAgent(agent.agentId)
       : undefined;
 
-  const compactRunId = `compact_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const customInstructions = deps.getGeneralPreferences?.().customInstructions?.trim();
   const result = await kernel.compactSessionNow({
     projectId: project.projectId,

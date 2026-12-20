@@ -1,4 +1,9 @@
 export {
+  updateDeterministicStateCard,
+  type DeterministicStateCardUpdateParams,
+  type DeterministicStateCardUpdateResult
+} from './deterministic-state-card.js';
+export {
   createRecallSessionHistoryTool,
   reconcileReasoningEffortForModel
 } from './model-helpers.js';

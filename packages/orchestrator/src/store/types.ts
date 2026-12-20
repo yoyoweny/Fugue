@@ -1,11 +1,16 @@
 import type {
+  AcpAgentCapabilities,
+  AcpSessionConfigOption,
+  AgentEngineType,
+  AgentInstanceSummary,
   CanonicalMessage,
   CollabGroup,
   CollabGroupMember,
+  EngineHandleTransportKind,
+  MessageOriginEngineType,
   MessageRole,
   ProviderFamily,
-  TaskStatus,
-  AgentInstanceSummary
+  TaskStatus
 } from '@fugue/protocol';
 
 export type SqlRow = Record<string, unknown>;
@@ -39,6 +44,7 @@ export interface StoredSessionMessage {
   agentId: string;
   runId?: string;
   modelId?: string;
+  originEngineType?: MessageOriginEngineType;
   message: CanonicalMessage;
 }
 
@@ -68,6 +74,7 @@ export interface CachedSessionMessageRow {
   runId: string | null;
   modelId: string | null;
   originProvider: ProviderFamily | null;
+  originEngineType: MessageOriginEngineType | null;
   role: MessageRole;
   turnIndex: number;
   blocksJson: string;
@@ -78,4 +85,34 @@ export interface CachedSessionMessageRow {
 export interface AgentSessionMessageCache {
   bySeq: Map<number, CachedSessionMessageRow>;
   byId: Map<string, CachedSessionMessageRow>;
+}
+
+export interface StoredSessionEngineHandle {
+  agentId: string;
+  engineType: AgentEngineType;
+  transportKind: EngineHandleTransportKind;
+  acpSessionId?: string;
+  cwd: string;
+  lastSyncedTurn: number;
+  lastInjectedCloudSeq: number;
+  currentModelId?: string;
+  currentModeId?: string;
+  configOptions?: AcpSessionConfigOption[];
+  capabilities?: AcpAgentCapabilities;
+  updatedAt: number;
+}
+
+export interface UpsertSessionEngineHandleInput {
+  agentId: string;
+  engineType: AgentEngineType;
+  transportKind?: EngineHandleTransportKind;
+  acpSessionId?: string | null;
+  cwd: string;
+  lastSyncedTurn?: number;
+  lastInjectedCloudSeq?: number;
+  currentModelId?: string | null;
+  currentModeId?: string | null;
+  configOptions?: AcpSessionConfigOption[] | null;
+  capabilities?: AcpAgentCapabilities | null;
+  updatedAt?: number;
 }

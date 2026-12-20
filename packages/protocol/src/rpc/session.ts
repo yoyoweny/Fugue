@@ -1,8 +1,10 @@
+import type { AcpSessionHandleState, CrossEngineHandoffMode } from '../acp.js';
 import type { AgentEngineType } from '../collaboration.js';
 import type { ContextProjectionTelemetry, RedactedRequestSnapshot } from '../events.js';
 import type {
   ChatFileAttachment,
   ChatImageAttachment,
+  MessageOriginEngineType,
   TokenUsage
 } from '../messages.js';
 import type { ReasoningEffortLevel } from '../models.js';
@@ -51,6 +53,13 @@ export interface PersistedToolStep {
   finishedAt?: number;
 }
 
+export interface PersistedHandoffSummary {
+  syncedTurnCount: number;
+  fromEngineType?: MessageOriginEngineType;
+  fromModelId?: string;
+  handoffMode?: CrossEngineHandoffMode;
+}
+
 export interface PersistedChatItem {
   id: string;
   projectId: string;
@@ -69,6 +78,10 @@ export interface PersistedChatItem {
   hasCheckpoint?: boolean;
   toolSteps?: PersistedToolStep[];
   modelId?: string;
+  /** Optional engine that produced this message (`native`, `direct`, `acp:*`, `bridge:*`). */
+  originEngineType?: MessageOriginEngineType;
+  /** Optional concise summary when cross-engine handoff projected context into this turn. */
+  handoffSummary?: PersistedHandoffSummary;
   errorDetail?: string;
   fallbackNotice?: {
     fromEngine: Exclude<AgentEngineType, 'native'>;
@@ -128,6 +141,8 @@ export interface SessionGetHistoryRpcResult {
   pendingChoices?: UserChoiceRequest[];
   /** Optional latest persisted execution plan snapshot for this agent session. */
   activePlan?: AgentPlanSnapshot;
+  /** Optional live/persisted ACP handle state for the agent's active external engine. */
+  acpHandleState?: AcpSessionHandleState;
 }
 
 export interface SessionSendRpcResult {

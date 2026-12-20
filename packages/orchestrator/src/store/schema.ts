@@ -103,11 +103,28 @@ CREATE TABLE IF NOT EXISTS session_messages (
   run_id              TEXT,
   model_id            TEXT,
   origin_provider     TEXT,
+  origin_engine_type  TEXT,
   role                TEXT NOT NULL,
   turn_index          INTEGER NOT NULL,
   blocks_json         TEXT NOT NULL,
   created_at          INTEGER NOT NULL,
   PRIMARY KEY (agent_id, seq_order)
+);
+
+CREATE TABLE IF NOT EXISTS session_engine_handles (
+  agent_id                TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+  engine_type             TEXT NOT NULL,
+  transport_kind          TEXT NOT NULL DEFAULT 'acp',
+  acp_session_id          TEXT,
+  cwd                     TEXT NOT NULL,
+  last_synced_turn        INTEGER NOT NULL DEFAULT 0,
+  last_injected_cloud_seq INTEGER NOT NULL DEFAULT 0,
+  current_model_id        TEXT,
+  current_mode_id         TEXT,
+  config_options_json     TEXT,
+  capabilities_json       TEXT,
+  updated_at              INTEGER NOT NULL,
+  PRIMARY KEY (agent_id, engine_type)
 );
 
 CREATE TABLE IF NOT EXISTS swarm_sessions (
@@ -171,6 +188,7 @@ CREATE INDEX IF NOT EXISTS idx_event_log_project_seq ON event_log(project_id, se
 CREATE INDEX IF NOT EXISTS idx_event_log_project_agent_seq ON event_log(project_id, agent_id, seq);
 CREATE INDEX IF NOT EXISTS idx_session_messages_project_agent ON session_messages(project_id, agent_id, seq_order);
 CREATE INDEX IF NOT EXISTS idx_session_messages_agent_turn ON session_messages(agent_id, turn_index, seq_order);
+CREATE INDEX IF NOT EXISTS idx_session_engine_handles_agent ON session_engine_handles(agent_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_swarm_sessions_project ON swarm_sessions(project_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_swarm_sessions_coordinator ON swarm_sessions(coordinator_agent_id, updated_at DESC);
 `;

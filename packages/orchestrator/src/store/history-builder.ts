@@ -1,10 +1,12 @@
 import { repairOrphanToolCalls } from '@fugue/core';
 import type {
+  AcpSessionHandleState,
   ChatFileAttachment,
   ChatImageAttachment,
   ContentBlock,
   EventEnvelope,
   ImageAttachmentMimeType,
+  MessageOriginEngineType,
   PersistedChatItem,
   PersistedPendingApproval,
   PersistedToolStep,
@@ -12,7 +14,9 @@ import type {
   UserChoiceRequest
 } from '@fugue/protocol';
 import { reconstructLegacyChatItemsFromEvents } from '../legacy-migration.js';
+import type { AgentsRepo } from './agents-repo.js';
 import type { CheckpointsRepo } from './checkpoints-repo.js';
+import type { EngineHandlesRepo } from './engine-handles-repo.js';
 import type { EventsRepo } from './events-repo.js';
 import {
   appendTrailingFailedOrAbortedRun,
@@ -33,6 +37,8 @@ export interface HistoryBuilderDeps {
   events: EventsRepo;
   messages: MessagesRepo;
   checkpoints: CheckpointsRepo;
+  agents?: AgentsRepo;
+  engineHandles?: EngineHandlesRepo;
 }
 
 interface PendingAssistantCarry {
@@ -41,6 +47,7 @@ interface PendingAssistantCarry {
   lastMessageId: string;
   lastTurn: number;
   modelId?: string;
+  originEngineType?: MessageOriginEngineType;
   createdAt: number;
 }
 
@@ -99,6 +106,9 @@ function appendChatItemsFromStoredMessages(params: {
       text: '',
       ...(pending.steps.length > 0 ? { toolSteps: pending.steps } : {}),
       ...(resolvedModelId !== undefined ? { modelId: resolvedModelId } : {}),
+      ...(pending.originEngineType !== undefined
+        ? { originEngineType: pending.originEngineType }
+        : {}),
       createdAt: pending.createdAt || pending.steps[0]?.startedAt || fallbackCreatedAt
     });
   };
@@ -178,6 +188,7 @@ function appendChatItemsFromStoredMessages(params: {
       const pending = pendingByRunId.get(runId);
       const carriedSteps = pending?.steps ?? [];
       const carriedThinking = pending?.thinkingParts ?? [];
+      const resolvedOriginEngine = msg.originEngineType ?? pending?.originEngineType;
 
       if (text.trim().length > 0) {
         pendingByRunId.delete(runId);
@@ -197,6 +208,7 @@ function appendChatItemsFromStoredMessages(params: {
           text,
           ...(combinedSteps.length > 0 ? { toolSteps: combinedSteps } : {}),
           ...(modelId !== undefined ? { modelId } : {}),
+          ...(resolvedOriginEngine !== undefined ? { originEngineType: resolvedOriginEngine } : {}),
           createdAt: pending?.createdAt ?? msg.createdAt
         });
       } else if (matchedSteps.length > 0 || thinking.length > 0) {
@@ -210,6 +222,7 @@ function appendChatItemsFromStoredMessages(params: {
             : pending?.modelId !== undefined
               ? { modelId: pending.modelId }
               : {}),
+          ...(resolvedOriginEngine !== undefined ? { originEngineType: resolvedOriginEngine } : {}),
           createdAt: pending?.createdAt ?? msg.createdAt
         });
       }
@@ -348,6 +361,28 @@ export function buildAgentHistory(
       ? chatItems.slice(chatItems.length - Math.floor(options.limit))
       : chatItems;
 
+  let acpHandleState: AcpSessionHandleState | undefined;
+  if (deps.agents && deps.engineHandles) {
+    const agent = deps.agents.getAgent(agentId);
+    if (agent && agent.engineType !== 'native') {
+      const handle = deps.engineHandles.get(agentId, agent.engineType);
+      if (handle) {
+        acpHandleState = {
+          engineType: agent.engineType,
+          transportKind: handle.transportKind,
+          ...(handle.acpSessionId !== undefined ? { acpSessionId: handle.acpSessionId } : {}),
+          cwd: handle.cwd,
+          ...(handle.currentModelId !== undefined ? { currentModelId: handle.currentModelId } : {}),
+          ...(handle.currentModeId !== undefined ? { currentModeId: handle.currentModeId } : {}),
+          ...(handle.configOptions !== undefined ? { configOptions: handle.configOptions } : {}),
+          warm: Boolean(handle.acpSessionId),
+          lastSyncedTurn: handle.lastSyncedTurn,
+          updatedAt: handle.updatedAt
+        };
+      }
+    }
+  }
+
   return {
     projectId,
     agentId,
@@ -356,6 +391,7 @@ export function buildAgentHistory(
     inspectorTurns,
     pendingApprovals,
     ...(pendingChoices.length > 0 ? { pendingChoices } : {}),
-    ...(activePlan !== undefined ? { activePlan } : {})
+    ...(activePlan !== undefined ? { activePlan } : {}),
+    ...(acpHandleState !== undefined ? { acpHandleState } : {})
   };
 }

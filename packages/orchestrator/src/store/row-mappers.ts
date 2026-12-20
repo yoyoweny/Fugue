@@ -13,6 +13,7 @@ import {
   type CollabGroupMember,
   type ContentBlock,
   type EventEnvelope,
+  type MessageOriginEngineType,
   type MessageRole,
   type ProjectWorkspace,
   type ProviderFamily,
@@ -199,6 +200,18 @@ export function toEventEnvelope(row: SqlRow): EventEnvelope {
   });
 }
 
+export function normalizeStoredOriginEngineType(
+  raw: string | undefined
+): MessageOriginEngineType | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  if (raw === 'direct' || isValidAgentEngineType(raw)) {
+    return raw;
+  }
+  return undefined;
+}
+
 export function toStoredSessionMessage(row: SqlRow): StoredSessionMessage {
   const role = asString(row.role, 'role') as MessageRole;
   if (!VALID_MESSAGE_ROLES.has(role)) {
@@ -213,11 +226,13 @@ export function toStoredSessionMessage(row: SqlRow): StoredSessionMessage {
     VALID_PROVIDER_FAMILIES.has(rawOriginProvider as ProviderFamily)
       ? (rawOriginProvider as ProviderFamily)
       : undefined;
+  const originEngineType = normalizeStoredOriginEngineType(asOptionalString(row.origin_engine_type));
   return {
     projectId: asString(row.project_id, 'project_id'),
     agentId: asString(row.agent_id, 'agent_id'),
     ...(runId !== undefined ? { runId } : {}),
     ...(modelId !== undefined ? { modelId } : {}),
+    ...(originEngineType !== undefined ? { originEngineType } : {}),
     message: {
       id: asString(row.message_id, 'message_id'),
       role,
@@ -225,7 +240,8 @@ export function toStoredSessionMessage(row: SqlRow): StoredSessionMessage {
       blocks: Array.isArray(blocks) ? blocks : [],
       createdAt: asNumber(row.created_at, 'created_at'),
       ...(originProvider !== undefined ? { originProvider } : {}),
-      ...(role === 'assistant' && modelId !== undefined ? { originModelId: modelId } : {})
+      ...(role === 'assistant' && modelId !== undefined ? { originModelId: modelId } : {}),
+      ...(originEngineType !== undefined ? { originEngineType } : {})
     }
   };
 }

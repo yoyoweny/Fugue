@@ -9,20 +9,25 @@ import type {
   ChatFileAttachment,
   ContentBlock,
   ExtractedDocumentFormat,
+  MessageOriginEngineType,
+  MessageRole,
   ProviderFamily
 } from '@fugue/protocol';
-import type { CachedSessionMessageRow } from './types.js';
+import { asNumber, asOptionalString, asString, type DbConnection } from './db-connection.js';
+import { normalizeStoredOriginEngineType, VALID_PROVIDER_FAMILIES } from './row-mappers.js';
+import type { AgentSessionMessageCache, CachedSessionMessageRow, SqlRow } from './types.js';
 
 export const UPSERT_SESSION_MESSAGE_SQL = `INSERT INTO session_messages (
   agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
-  role, turn_index, blocks_json, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  origin_engine_type, role, turn_index, blocks_json, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(agent_id, seq_order) DO UPDATE SET
   project_id = excluded.project_id,
   message_id = excluded.message_id,
   run_id = excluded.run_id,
   model_id = excluded.model_id,
   origin_provider = excluded.origin_provider,
+  origin_engine_type = excluded.origin_engine_type,
   role = excluded.role,
   turn_index = excluded.turn_index,
   blocks_json = excluded.blocks_json,
@@ -37,6 +42,7 @@ export function isRowContentIdentical(
     a.runId === b.runId &&
     a.modelId === b.modelId &&
     a.originProvider === b.originProvider &&
+    a.originEngineType === b.originEngineType &&
     a.role === b.role &&
     a.turnIndex === b.turnIndex &&
     a.blocksJson === b.blocksJson &&
@@ -49,7 +55,8 @@ export function isSameRefAndMeta(
   msg: CanonicalMessage,
   runId: string | null,
   modelId: string | null,
-  originProvider: ProviderFamily | null
+  originProvider: ProviderFamily | null,
+  originEngineType: MessageOriginEngineType | null
 ): boolean {
   return (
     prev !== undefined &&
@@ -57,7 +64,8 @@ export function isSameRefAndMeta(
     prev.messageId === msg.id &&
     prev.runId === runId &&
     prev.modelId === modelId &&
-    prev.originProvider === originProvider
+    prev.originProvider === originProvider &&
+    prev.originEngineType === originEngineType
   );
 }
 
@@ -76,11 +84,53 @@ export function runUpsertSessionRow(
     row.runId,
     row.modelId,
     row.originProvider,
+    row.originEngineType,
     row.role,
     row.turnIndex,
     row.blocksJson,
     row.createdAt
   );
+}
+
+export function hydrateAgentSessionMessageCache(
+  conn: DbConnection,
+  agentId: string
+): AgentSessionMessageCache {
+  const rows = conn
+    .prepare(
+      `SELECT seq_order, message_id, run_id, model_id, origin_provider, origin_engine_type,
+              role, turn_index, blocks_json, created_at
+         FROM session_messages
+        WHERE agent_id = ?
+        ORDER BY seq_order ASC`
+    )
+    .all(agentId) as SqlRow[];
+  const bySeq = new Map<number, CachedSessionMessageRow>();
+  const byId = new Map<string, CachedSessionMessageRow>();
+  for (const row of rows) {
+    const seqOrder = asNumber(row.seq_order, 'seq_order');
+    const rawOrigin = asOptionalString(row.origin_provider);
+    const originProvider =
+      rawOrigin !== undefined && VALID_PROVIDER_FAMILIES.has(rawOrigin as ProviderFamily)
+        ? (rawOrigin as ProviderFamily)
+        : null;
+    const originEngineType =
+      normalizeStoredOriginEngineType(asOptionalString(row.origin_engine_type)) ?? null;
+    const entry: CachedSessionMessageRow = {
+      messageId: asString(row.message_id, 'message_id'),
+      runId: asOptionalString(row.run_id) ?? null,
+      modelId: asOptionalString(row.model_id) ?? null,
+      originProvider,
+      originEngineType,
+      role: asString(row.role, 'role') as MessageRole,
+      turnIndex: asNumber(row.turn_index, 'turn_index'),
+      blocksJson: asString(row.blocks_json, 'blocks_json'),
+      createdAt: asNumber(row.created_at, 'created_at')
+    };
+    bySeq.set(seqOrder, entry);
+    byId.set(entry.messageId, entry);
+  }
+  return { bySeq, byId };
 }
 
 export const ATTACHED_FILE_BLOCK_REGEX = /^<attached_file\s+([^>]+)>\n([\s\S]*)\n<\/attached_file>$/;

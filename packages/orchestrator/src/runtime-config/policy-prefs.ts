@@ -112,6 +112,12 @@ export function cloneGeneralPreferences(prefs: GeneralUserPreferences): GeneralU
       : {}),
     ...(typeof prefs.anonymousDiagnosticsEnabled === 'boolean'
       ? { anonymousDiagnosticsEnabled: prefs.anonymousDiagnosticsEnabled }
+      : {}),
+    ...(typeof prefs.autoProbeLocalAcpOnBoot === 'boolean'
+      ? { autoProbeLocalAcpOnBoot: prefs.autoProbeLocalAcpOnBoot }
+      : {}),
+    ...(typeof prefs.shareCrossEngineMemory === 'boolean'
+      ? { shareCrossEngineMemory: prefs.shareCrossEngineMemory }
       : {})
   };
 }
@@ -153,13 +159,23 @@ export function normalizeGeneralPreferences(raw: unknown): GeneralUserPreference
     typeof obj.anonymousDiagnosticsEnabled === 'boolean'
       ? obj.anonymousDiagnosticsEnabled
       : undefined;
+  const autoProbeLocalAcpOnBoot =
+    typeof obj.autoProbeLocalAcpOnBoot === 'boolean'
+      ? obj.autoProbeLocalAcpOnBoot
+      : undefined;
+  const shareCrossEngineMemory =
+    typeof obj.shareCrossEngineMemory === 'boolean'
+      ? obj.shareCrossEngineMemory
+      : undefined;
   return {
     customInstructions,
     defaultExpandThinking,
     desktopNotifications,
     ...(swarmMaxWorkers !== undefined ? { swarmMaxWorkers } : {}),
     ...(updateChannel !== undefined ? { updateChannel } : {}),
-    ...(anonymousDiagnosticsEnabled !== undefined ? { anonymousDiagnosticsEnabled } : {})
+    ...(anonymousDiagnosticsEnabled !== undefined ? { anonymousDiagnosticsEnabled } : {}),
+    ...(autoProbeLocalAcpOnBoot !== undefined ? { autoProbeLocalAcpOnBoot } : {}),
+    ...(shareCrossEngineMemory !== undefined ? { shareCrossEngineMemory } : {})
   };
 }
 
@@ -213,6 +229,14 @@ export function applyGeneralPreferencesPatch(
     typeof patch.anonymousDiagnosticsEnabled === 'boolean'
       ? patch.anonymousDiagnosticsEnabled
       : current.anonymousDiagnosticsEnabled;
+  const nextAutoProbeLocalAcpOnBoot =
+    typeof patch.autoProbeLocalAcpOnBoot === 'boolean'
+      ? patch.autoProbeLocalAcpOnBoot
+      : current.autoProbeLocalAcpOnBoot;
+  const nextShareCrossEngineMemory =
+    typeof patch.shareCrossEngineMemory === 'boolean'
+      ? patch.shareCrossEngineMemory
+      : current.shareCrossEngineMemory;
   return {
     customInstructions:
       typeof patch.customInstructions === 'string'
@@ -230,6 +254,12 @@ export function applyGeneralPreferencesPatch(
     ...(nextUpdateChannel !== undefined ? { updateChannel: nextUpdateChannel } : {}),
     ...(nextAnonymousDiagnosticsEnabled !== undefined
       ? { anonymousDiagnosticsEnabled: nextAnonymousDiagnosticsEnabled }
+      : {}),
+    ...(nextAutoProbeLocalAcpOnBoot !== undefined
+      ? { autoProbeLocalAcpOnBoot: nextAutoProbeLocalAcpOnBoot }
+      : {}),
+    ...(nextShareCrossEngineMemory !== undefined
+      ? { shareCrossEngineMemory: nextShareCrossEngineMemory }
       : {})
   };
 }

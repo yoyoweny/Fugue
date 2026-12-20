@@ -248,6 +248,7 @@ export class AgentsRepo {
       this.conn.prepare('DELETE FROM agent_board_cursors WHERE agent_id = ?').run(agentId);
       this.conn.prepare('DELETE FROM collab_group_members WHERE agent_id = ?').run(agentId);
       this.conn.prepare('DELETE FROM swarm_sessions WHERE coordinator_agent_id = ?').run(agentId);
+      this.conn.prepare('DELETE FROM session_engine_handles WHERE agent_id = ?').run(agentId);
       this.conn.prepare('DELETE FROM session_messages WHERE agent_id = ?').run(agentId);
       this.conn.prepare('DELETE FROM event_log WHERE agent_id = ?').run(agentId);
       const res = this.conn.prepare('DELETE FROM agents WHERE agent_id = ?').run(agentId);

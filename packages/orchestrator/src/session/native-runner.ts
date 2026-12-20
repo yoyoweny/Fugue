@@ -32,6 +32,7 @@ import {
   refreshKnownDocClearances,
   sanitizeMessagesForModelClearance
 } from './clearance-guard.js';
+import { updateDeterministicStateCard } from './deterministic-state-card.js';
 import { buildUserContentBlocksForHost, cloneCanonicalMessages } from './message-helpers.js';
 import {
   detectProviderAuthHttpStatus,
@@ -328,7 +329,23 @@ export async function executeNativeRun(
       };
     }
     if (runFinalStatus === 'completed') {
+      const previousEngineType = session.lastEngineType;
       session.lastEngineType = 'native';
+      if (session.messages.length > 0) {
+        const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
+        await updateDeterministicStateCard({
+          projectId: project.projectId,
+          agentId: agent.agentId,
+          workspaceRoot: effectiveWorkspaceRoot,
+          messages: session.messages,
+          anchors: deps.anchors,
+          ...(activePlan !== undefined ? { activePlan } : {}),
+          currentEngineType: 'native',
+          ...(previousEngineType !== undefined ? { previousEngineType } : {}),
+          currentModelId: model.id,
+          now: deps.nowFn()
+        }).catch(() => {});
+      }
     }
   }
 

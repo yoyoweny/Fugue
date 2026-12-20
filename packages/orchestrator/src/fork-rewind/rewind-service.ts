@@ -153,6 +153,12 @@ export async function executeRewindToMessage(
     orchestrator.store.deleteAgentCheckpointsForMessages(agent.agentId, removedMessageIds);
   }
 
+  const maxRemainingTurn = remainingCanonical.reduce(
+    (max, msg) => (msg.turnIndex > max ? msg.turnIndex : max),
+    0
+  );
+  orchestrator.store.invalidateEngineHandlesAfterTurn(agent.agentId, maxRemainingTurn, now());
+
   session.messages = deps.cloneMessages(remainingCanonical);
   session.inbox.length = 0;
   session.pendingSteeringFollowup = false;

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type {
+  AcpSessionConfigOption,
   AgentInspectDeleteSafetyRpcResult,
   AgentInstanceSummary,
   ProjectWorkspace
@@ -215,4 +216,44 @@ export async function detachAgentWorktreeForSharedTree(params: {
       }
     }
   }
+}
+
+export function persistAgentAcpConfigOptions(
+  orchestrator: LocalWorkspaceOrchestrator,
+  agent: AgentInstanceSummary,
+  acpConfigOptions: Readonly<Record<string, string>>
+): void {
+  if (agent.engineType === 'native') {
+    return;
+  }
+  const existingHandle = orchestrator.store.getEngineHandle(agent.agentId, agent.engineType);
+  const project = orchestrator.store.getProject(agent.projectId);
+  const effectiveCwd =
+    agent.isolationMode === 'git_worktree' && agent.worktreePath
+      ? agent.worktreePath
+      : (project?.workspaceRoot ?? existingHandle?.cwd ?? '');
+  const mergedOptions: AcpSessionConfigOption[] = (existingHandle?.configOptions ?? []).map(
+    (opt) => ({
+      ...opt,
+      options: opt.options.map((choice) => ({ ...choice })),
+      ...(acpConfigOptions[opt.id] !== undefined ? { currentValue: acpConfigOptions[opt.id]! } : {})
+    })
+  );
+  const existingIds = new Set(mergedOptions.map((opt) => opt.id));
+  for (const [configId, value] of Object.entries(acpConfigOptions)) {
+    if (!existingIds.has(configId)) {
+      mergedOptions.push({
+        id: configId,
+        name: configId,
+        currentValue: value,
+        options: [{ value, name: value }]
+      });
+    }
+  }
+  orchestrator.store.upsertEngineHandle({
+    agentId: agent.agentId,
+    engineType: agent.engineType,
+    cwd: effectiveCwd,
+    configOptions: mergedOptions
+  });
 }

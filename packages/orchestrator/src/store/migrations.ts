@@ -101,8 +101,14 @@ export function applySchemaAndMigrations(conn: DbConnection): void {
   if (!sessionMsgColumns.some((col) => col.name === 'origin_provider')) {
     conn.exec('ALTER TABLE session_messages ADD COLUMN origin_provider TEXT;');
   }
+  if (!sessionMsgColumns.some((col) => col.name === 'origin_engine_type')) {
+    conn.exec('ALTER TABLE session_messages ADD COLUMN origin_engine_type TEXT;');
+  }
   conn.exec(
     'CREATE INDEX IF NOT EXISTS idx_session_messages_agent_turn ON session_messages(agent_id, turn_index, seq_order);'
+  );
+  conn.exec(
+    'CREATE INDEX IF NOT EXISTS idx_session_engine_handles_agent ON session_engine_handles(agent_id, updated_at DESC);'
   );
 
   // One-time startup invariant: ensure projects.last_event_seq >= MAX(event_log.seq) so

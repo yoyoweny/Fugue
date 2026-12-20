@@ -1,4 +1,7 @@
+import type { AgentEngineType } from './collaboration.js';
 import type { ProviderFamily } from './models.js';
+
+export type MessageOriginEngineType = AgentEngineType | 'direct';
 
 export type MessageRole = 'system' | 'user' | 'assistant' | 'tool';
 
@@ -105,6 +108,8 @@ export interface CanonicalMessage {
   originProvider?: ProviderFamily;
   /** Optional concrete model ID that produced this message. */
   originModelId?: string;
+  /** Optional engine that produced this message (`native`, `direct`, `acp:*`, `bridge:*`). */
+  originEngineType?: MessageOriginEngineType;
 }
 
 export interface TokenUsage {

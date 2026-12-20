@@ -90,6 +90,8 @@ export interface AgentUpdateConfigRpcParams {
   forceWorktreeRemoval?: boolean;
   reasoningEffort?: ReasoningEffortLevel;
   permissionMode?: ExecutionPermissionMode;
+  /** Optional persisted ACP session config option overrides (`configId -> value`). */
+  acpConfigOptions?: Record<string, string>;
   /** Archive (`true`) or unarchive (`false`) the conversation. */
   archived?: boolean;
 }

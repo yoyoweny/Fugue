@@ -45,12 +45,12 @@ export function queryAgentMessages(
   const sql =
     trimmedQuery.length > 0
       ? `SELECT agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
-                role, turn_index, blocks_json, created_at
+                origin_engine_type, role, turn_index, blocks_json, created_at
            FROM session_messages
           WHERE ${clauses.join(' AND ')}
           ORDER BY turn_index ASC, seq_order ASC`
       : `SELECT agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
-                role, turn_index, blocks_json, created_at
+                origin_engine_type, role, turn_index, blocks_json, created_at
            FROM session_messages
           WHERE ${clauses.join(' AND ')}
           ORDER BY turn_index ASC, seq_order ASC

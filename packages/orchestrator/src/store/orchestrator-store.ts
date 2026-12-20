@@ -249,7 +249,13 @@ export class OrchestratorStore extends OrchestratorStoreBase {
     }
   ): SessionGetHistoryRpcResult {
     return buildAgentHistory(
-      { events: this.eventsRepo, messages: this.messagesRepo, checkpoints: this.checkpointsRepo },
+      {
+        events: this.eventsRepo,
+        messages: this.messagesRepo,
+        checkpoints: this.checkpointsRepo,
+        agents: this.agentsRepo,
+        engineHandles: this.engineHandlesRepo
+      },
       projectId,
       agentId,
       options

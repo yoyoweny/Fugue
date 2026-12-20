@@ -168,7 +168,7 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
     });
     orchestratorsToClose.push(orch);
 
-    // Verify SQLite WAL mode and all 13 architectural tables exist
+    // Verify SQLite WAL mode and all 14 architectural tables exist
     expect(store.getJournalMode().toLowerCase()).toBe('wal');
     expect(store.listTableNames()).toEqual([
       'agent_board_cursors',
@@ -181,6 +181,7 @@ describe('@fugue/orchestrator Layer 2 engine', () => {
       'event_log',
       'message_checkpoints',
       'projects',
+      'session_engine_handles',
       'session_messages',
       'swarm_sessions',
       'swarm_workers'

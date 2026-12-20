@@ -16,6 +16,7 @@ import {
 import {
   detachAgentWorktreeForSharedTree,
   inspectAgentWorktreeDeleteSafety,
+  persistAgentAcpConfigOptions,
   provisionAgentGitWorktree,
   summarizeWorktreeUnsafety,
   type ProjectRpcRegistrationContext
@@ -26,6 +27,7 @@ import {
   readRpcOptionalPermissionMode,
   readRpcOptionalReasoningEffort,
   readRpcOptionalString,
+  readRpcOptionalStringRecord,
   readRpcOptionalWorktreeDeleteAction,
   readRpcRequiredString,
   VALID_ISOLATION_MODES
@@ -114,6 +116,7 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
     }
     const reasoningEffort = readRpcOptionalReasoningEffort(params);
     const permissionMode = readRpcOptionalPermissionMode(params);
+    const acpConfigOptions = readRpcOptionalStringRecord(params, 'acpConfigOptions');
     const archived = readRpcOptionalBoolean(params, 'archived');
     const forceWorktreeRemoval = readRpcOptionalBoolean(params, 'forceWorktreeRemoval') ?? false;
 
@@ -175,12 +178,18 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
         worktreePath: provisionedWorktree.worktreePath,
         worktreeBranch: provisionedWorktree.branchName
       });
+      ctx.orchestrator.store.invalidateEngineHandlesAfterTurn(agentId, 0);
     } else if (shouldClearWorktree) {
       updated = await ctx.orchestrator.updateAgentWorktree(agentId, {
         isolationMode: 'shared_tree',
         worktreePath: null,
         worktreeBranch: null
       });
+      ctx.orchestrator.store.invalidateEngineHandlesAfterTurn(agentId, 0);
+    }
+
+    if (acpConfigOptions && updated.engineType !== 'native') {
+      persistAgentAcpConfigOptions(ctx.orchestrator, updated, acpConfigOptions);
     }
 
     if (modelId !== undefined) {

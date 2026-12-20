@@ -2,6 +2,7 @@ export {
   ATTACHED_FILE_BLOCK_REGEX,
   AUTO_RESUME_PROMPT_PREFIX,
   DIRECTORY_SCOPE_RULE_PREFIX,
+  EngineHandlesRepo,
   INTERRUPTED_TOOL_RESULT_CONTENT,
   OrchestratorStore,
   formatAttachedFileContentBlock,
@@ -14,6 +15,8 @@ export {
   type OrchestratorStoreOptions,
   type SqlRow,
   type StoredMessageCheckpoint,
+  type StoredSessionEngineHandle,
   type StoredSessionMessage,
-  type TaskUpdatePatch
+  type TaskUpdatePatch,
+  type UpsertSessionEngineHandleInput
 } from './store/index.js';

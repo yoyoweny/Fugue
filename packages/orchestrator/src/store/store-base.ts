@@ -17,6 +17,7 @@ import { BoardRepo } from './board-repo.js';
 import { CheckpointsRepo } from './checkpoints-repo.js';
 import { CollabRepo } from './collab-repo.js';
 import { DbConnection } from './db-connection.js';
+import { EngineHandlesRepo } from './engine-handles-repo.js';
 import { EventsRepo } from './events-repo.js';
 import { MessagesRepo } from './messages-repo.js';
 import { applySchemaAndMigrations } from './migrations.js';
@@ -27,7 +28,9 @@ import type {
   AgentActiveGroupMembership,
   InterruptedAgentClaim,
   StoredMessageCheckpoint,
-  TaskUpdatePatch
+  StoredSessionEngineHandle,
+  TaskUpdatePatch,
+  UpsertSessionEngineHandleInput
 } from './types.js';
 
 /**
@@ -46,6 +49,7 @@ export class OrchestratorStoreBase {
   protected readonly swarmRepo: SwarmRepo;
   protected readonly checkpointsRepo: CheckpointsRepo;
   protected readonly messagesRepo: MessagesRepo;
+  protected readonly engineHandlesRepo: EngineHandlesRepo;
 
   constructor(dbPath: string) {
     this.conn = new DbConnection(dbPath);
@@ -62,6 +66,7 @@ export class OrchestratorStoreBase {
     this.swarmRepo = new SwarmRepo(this.conn);
     this.checkpointsRepo = new CheckpointsRepo(this.conn);
     this.messagesRepo = new MessagesRepo(this.conn);
+    this.engineHandlesRepo = new EngineHandlesRepo(this.conn);
   }
 
   // Projects
@@ -324,5 +329,42 @@ export class OrchestratorStoreBase {
 
   clearAgentPlan(agentId: string): void {
     this.checkpointsRepo.clearAgentPlan(agentId);
+  }
+
+  // Local-Only Per-(Agent, Engine) Session Handles
+  get engineHandles(): EngineHandlesRepo {
+    return this.engineHandlesRepo;
+  }
+
+  upsertEngineHandle(input: UpsertSessionEngineHandleInput): StoredSessionEngineHandle {
+    return this.engineHandlesRepo.upsert(input);
+  }
+
+  getEngineHandle(
+    agentId: string,
+    engineType: StoredSessionEngineHandle['engineType']
+  ): StoredSessionEngineHandle | undefined {
+    return this.engineHandlesRepo.get(agentId, engineType);
+  }
+
+  listAgentEngineHandles(agentId: string): StoredSessionEngineHandle[] {
+    return this.engineHandlesRepo.listByAgent(agentId);
+  }
+
+  deleteAgentEngineHandles(agentId: string): number {
+    return this.engineHandlesRepo.deleteByAgent(agentId);
+  }
+
+  invalidateEngineHandlesAfterTurn(agentId: string, maxValidTurn: number, now?: number): number {
+    return this.engineHandlesRepo.invalidateAfterTurn(agentId, maxValidTurn, now);
+  }
+
+  markEngineHandleCloudSeqInjected(
+    agentId: string,
+    engineType: StoredSessionEngineHandle['engineType'],
+    cloudSeq: number,
+    now?: number
+  ): boolean {
+    return this.engineHandlesRepo.markCloudSeqInjected(agentId, engineType, cloudSeq, now);
   }
 }

@@ -46,16 +46,63 @@ export interface AcpInitializeResult {
   }>;
 }
 
+export interface AcpHttpHeader {
+  name: string;
+  value: string;
+}
+
 export interface AcpMcpServerStdioSpec {
+  type?: 'stdio';
   name: string;
   command: string;
   args: string[];
   env?: Array<{ name: string; value: string }>;
 }
 
+export interface AcpMcpServerHttpSpec {
+  type: 'http';
+  name: string;
+  url: string;
+  headers?: AcpHttpHeader[] | Record<string, string>;
+}
+
+export interface AcpMcpServerSseSpec {
+  type: 'sse';
+  name: string;
+  url: string;
+  headers?: AcpHttpHeader[] | Record<string, string>;
+}
+
+export type AcpMcpServerSpec =
+  | AcpMcpServerStdioSpec
+  | AcpMcpServerHttpSpec
+  | AcpMcpServerSseSpec;
+
+export interface AcpSessionModelInfo {
+  modelId: string;
+  name?: string;
+  description?: string;
+}
+
+export interface AcpSessionConfigSelectOption {
+  value: string;
+  name: string;
+  description?: string;
+}
+
+export interface AcpSessionConfigOption {
+  id: string;
+  name: string;
+  description?: string;
+  category?: 'mode' | 'model' | 'thought_level' | string;
+  type?: 'select' | string;
+  currentValue: string;
+  options: AcpSessionConfigSelectOption[];
+}
+
 export interface AcpSessionNewParams {
   cwd: string;
-  mcpServers?: AcpMcpServerStdioSpec[];
+  mcpServers?: AcpMcpServerSpec[];
 }
 
 export interface AcpSessionNewResult {
@@ -66,8 +113,38 @@ export interface AcpSessionNewResult {
   };
   models?: {
     currentModelId?: string;
-    availableModels?: Array<{ modelId: string; name?: string }>;
+    availableModels?: AcpSessionModelInfo[];
   };
+  configOptions?: AcpSessionConfigOption[];
+}
+
+export interface AcpSessionLoadParams {
+  sessionId: string;
+  cwd: string;
+  mcpServers?: AcpMcpServerSpec[];
+}
+
+export interface AcpSessionLoadResult {
+  sessionId?: string;
+  modes?: AcpSessionNewResult['modes'];
+  models?: AcpSessionNewResult['models'];
+  configOptions?: AcpSessionConfigOption[];
+}
+
+export interface AcpSessionSetModeParams {
+  sessionId: string;
+  modeId: string;
+}
+
+export interface AcpSessionSetModelParams {
+  sessionId: string;
+  modelId: string;
+}
+
+export interface AcpSessionSetConfigOptionParams {
+  sessionId: string;
+  configId: string;
+  value: string;
 }
 
 export type AcpContentBlock =
@@ -169,6 +246,10 @@ export type AcpSessionUpdate =
       currentModeId: string;
     }
   | {
+      sessionUpdate: 'config_option_update';
+      configOptions: AcpSessionConfigOption[];
+    }
+  | {
       sessionUpdate: string;
       [key: string]: unknown;
     };
@@ -224,6 +305,25 @@ export interface AcpFsWriteTextFileParams {
 
 export type AcpFsWriteTextFileResult = Record<string, never>;
 
+export type CrossEngineHandoffMode = 'reuse_warm' | 'delta_catchup' | 'full_projection';
+
+export type EngineHandleTransportKind = 'acp' | 'codex_exec_fallback' | 'legacy_bridge';
+
+export interface AcpSessionHandleState {
+  engineType: Exclude<AgentEngineType, 'native'>;
+  transportKind?: EngineHandleTransportKind;
+  acpSessionId?: string;
+  cwd?: string;
+  currentModelId?: string;
+  currentModeId?: string;
+  availableModels?: AcpSessionModelInfo[];
+  configOptions?: AcpSessionConfigOption[];
+  warm: boolean;
+  lastHandoffMode?: CrossEngineHandoffMode;
+  lastSyncedTurn?: number;
+  updatedAt?: number;
+}
+
 export interface AcpAgentDescriptor {
   engineType: Exclude<AgentEngineType, 'native'>;
   presetId: AcpPresetId | 'custom';
@@ -239,14 +339,22 @@ export interface AcpAgentDescriptor {
   fallbackModelId?: string;
   quotaExhausted?: boolean;
   detail?: string;
+  discoveredModels?: AcpSessionModelInfo[];
+  discoveredConfigOptions?: AcpSessionConfigOption[];
   capabilities: BridgeRuntimeCapabilities;
 }
 
 export interface CrossEngineContextHandoff {
   fromEngine?: AgentEngineType;
   toEngine: AgentEngineType;
+  handoffMode: CrossEngineHandoffMode;
   summaryMarkdown: string;
   recentTurnCount: number;
+  fromTurn?: number;
+  toTurn?: number;
+  estimatedTokens?: number;
+  memoryMcpMounted?: boolean;
+  stateCardRevision?: number;
 }
 
 export interface AcpListAgentsRpcResult {

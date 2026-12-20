@@ -165,13 +165,39 @@ export function registerSystemAndCloudRpcMethods(ctx: SystemCloudRpcRegistration
       }
       anonymousDiagnosticsEnabled = params.anonymousDiagnosticsEnabled;
     }
+    let autoProbeLocalAcpOnBoot: boolean | undefined;
+    if (
+      params.autoProbeLocalAcpOnBoot !== undefined &&
+      params.autoProbeLocalAcpOnBoot !== null
+    ) {
+      if (typeof params.autoProbeLocalAcpOnBoot !== 'boolean') {
+        throw new OrchestratorValidationError(
+          'RPC parameter "autoProbeLocalAcpOnBoot" must be a boolean.'
+        );
+      }
+      autoProbeLocalAcpOnBoot = params.autoProbeLocalAcpOnBoot;
+    }
+    let shareCrossEngineMemory: boolean | undefined;
+    if (
+      params.shareCrossEngineMemory !== undefined &&
+      params.shareCrossEngineMemory !== null
+    ) {
+      if (typeof params.shareCrossEngineMemory !== 'boolean') {
+        throw new OrchestratorValidationError(
+          'RPC parameter "shareCrossEngineMemory" must be a boolean.'
+        );
+      }
+      shareCrossEngineMemory = params.shareCrossEngineMemory;
+    }
     const patch: PreferencesUpdateRpcParams = {
       ...(customInstructions !== undefined ? { customInstructions } : {}),
       ...(defaultExpandThinking !== undefined ? { defaultExpandThinking } : {}),
       ...(desktopNotifications !== undefined ? { desktopNotifications } : {}),
       ...(swarmMaxWorkers !== undefined ? { swarmMaxWorkers } : {}),
       ...(updateChannel !== undefined ? { updateChannel } : {}),
-      ...(anonymousDiagnosticsEnabled !== undefined ? { anonymousDiagnosticsEnabled } : {})
+      ...(anonymousDiagnosticsEnabled !== undefined ? { anonymousDiagnosticsEnabled } : {}),
+      ...(autoProbeLocalAcpOnBoot !== undefined ? { autoProbeLocalAcpOnBoot } : {}),
+      ...(shareCrossEngineMemory !== undefined ? { shareCrossEngineMemory } : {})
     };
     const preferences = await runtimeSettings.updateGeneralPreferences(patch);
     return { preferences };

@@ -48,6 +48,10 @@ export interface GeneralUserPreferences {
   updateChannel?: UpdateChannel;
   /** Enables anonymous usage & redacted crash diagnostics when a build-time overlay is attached. */
   anonymousDiagnosticsEnabled?: boolean;
+  /** When true (after explicit user consent), probes installed local ACP CLIs on boot (default: false). */
+  autoProbeLocalAcpOnBoot?: boolean;
+  /** When true, shares session state and recent history across engine switches (default: true). */
+  shareCrossEngineMemory?: boolean;
 }
 
 export const DEFAULT_GENERAL_USER_PREFERENCES: Readonly<GeneralUserPreferences> = {

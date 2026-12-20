@@ -1,20 +1,15 @@
-import {
-  buildCrossEngineHandoffPrompt,
-  classifyBridgeFailureReason,
-  type BridgeDispatchParams
-} from '@fugue/bridges';
+import { buildFullProjectionHandoff } from '@fugue/client-core';
+import { classifyBridgeFailureReason, type BridgeDispatchParams } from '@fugue/bridges';
 import {
   normalizeExecutionPermissionMode,
   type AnchoredStateCard,
-  type CanonicalMessage,
-  type ContentBlock,
   type CrossEngineContextHandoff,
   type EventEnvelope,
-  type ExecutionPermissionPolicy
+  type ExecutionPermissionPolicy,
+  type GeneralUserPreferences
 } from '@fugue/protocol';
 import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type { SessionBridgeRegistry } from './bridge-registry.js';
-import { cloneCanonicalMessages } from './message-helpers.js';
 import { resolveBridgeDispatchModel } from './model-helpers.js';
 import type {
   BridgeFailure,
@@ -23,6 +18,17 @@ import type {
   RunContext,
   SessionBridge
 } from './types.js';
+
+export {
+  BRIDGE_TOOL_ARCHIVE_BYTE_THRESHOLD,
+  createBridgeTranscriptAccumulator,
+  finalizeBridgeSessionTranscript,
+  hasSubstantiveBridgeAssistantOutput,
+  recordBridgeTranscriptEvent,
+  type BridgeTranscriptAccumulator,
+  type RecordedBridgeToolCall,
+  type RecordedBridgeToolResult
+} from './bridge-transcript.js';
 
 export const BRIDGE_PLAN_MODE_PREFIX = [
   '[Execution Mode: PLAN (Read-Only)]',
@@ -57,6 +63,7 @@ export async function buildBridgeDispatchRequest(params: {
   scope: { projectId: string; agentId: string; runId: string; groupId?: string };
   effectiveReasoningEffort?: ExtendedBridgeDispatchParams['reasoningEffort'];
   getPermissionPolicy?: () => ExecutionPermissionPolicy;
+  getGeneralPreferences?: () => GeneralUserPreferences;
   loadStateCard: (
     projectId: string,
     agentId: string
@@ -72,6 +79,7 @@ export async function buildBridgeDispatchRequest(params: {
     scope,
     effectiveReasoningEffort,
     getPermissionPolicy,
+    getGeneralPreferences,
     loadStateCard,
     approvalHandler
   } = params;
@@ -89,16 +97,21 @@ export async function buildBridgeDispatchRequest(params: {
     normalizeExecutionPermissionMode(agent.permissionMode) ??
     getPermissionPolicy?.().mode;
 
+  const shareCrossEngineMemory = getGeneralPreferences?.().shareCrossEngineMemory ?? true;
   let contextHandoff: CrossEngineContextHandoff | undefined;
   if (
+    shareCrossEngineMemory &&
     context.priorCanonicalMessages.length > 0 &&
     (session.lastEngineType !== engineType ||
       bridge.capabilities?.supportsSessionHistory !== true)
   ) {
     const stateCard = await loadStateCard(project.projectId, agent.agentId).catch(() => undefined);
-    const built = buildCrossEngineHandoffPrompt(context.priorCanonicalMessages, engineType, {
+    const built = buildFullProjectionHandoff({
+      messages: context.priorCanonicalMessages,
+      targetEngine: engineType,
       ...(session.lastEngineType !== undefined ? { fromEngine: session.lastEngineType } : {}),
-      ...(stateCard !== undefined ? { stateCard } : {})
+      ...(stateCard !== undefined ? { stateCard } : {}),
+      workspaceRoot: effectiveWorkspaceRoot
     });
     if (built.summaryMarkdown.length > 0) {
       contextHandoff = built;
@@ -125,86 +138,4 @@ export async function buildBridgeDispatchRequest(params: {
     approvalHandler,
     ...(contextHandoff !== undefined ? { contextHandoff } : {})
   };
-}
-
-export function finalizeBridgeSessionTranscript(params: {
-  orchestrator: LocalWorkspaceOrchestrator;
-  context: RunContext;
-  engineType: BridgedAgentEngineType;
-  baseTurn: number;
-  userMessage: CanonicalMessage;
-  assistantThinking: string;
-  assistantText: string;
-  finished: boolean;
-  endedPaused: boolean;
-  nativeCompleted: boolean;
-  bridgeFinalStatus: 'completed' | 'aborted' | 'failed';
-  bridgeTokensDelta: number;
-  nowFn: () => number;
-}): void {
-  const {
-    orchestrator,
-    context,
-    engineType,
-    baseTurn,
-    userMessage,
-    assistantThinking,
-    assistantText,
-    finished,
-    endedPaused,
-    nativeCompleted,
-    bridgeFinalStatus,
-    bridgeTokensDelta,
-    nowFn
-  } = params;
-  const { project, agent, session, runId, controller } = context;
-
-  const blocks: ContentBlock[] = [];
-  if (assistantThinking.length > 0) {
-    blocks.push({ type: 'thinking', thinking: assistantThinking });
-  }
-  if (assistantText.length > 0) {
-    blocks.push({ type: 'text', text: assistantText });
-  }
-  if (blocks.length > 0) {
-    session.messages.push({
-      id: `${runId}_msg_assistant_${baseTurn}`,
-      role: 'assistant',
-      turnIndex: baseTurn,
-      blocks,
-      createdAt: nowFn()
-    });
-  } else if (session.messages.at(-1) === userMessage) {
-    session.messages.pop();
-  }
-  try {
-    orchestrator.store.replaceAgentMessages({
-      projectId: project.projectId,
-      agentId: agent.agentId,
-      messages: cloneCanonicalMessages(session.messages),
-      runId,
-      modelId: agent.modelId
-    });
-  } catch {
-    // Best-effort persistence
-  }
-  if (finished && bridgeFinalStatus === 'completed') {
-    session.lastEngineType = engineType;
-  }
-  if (session.activeRun && !nativeCompleted) {
-    session.activeRun.swarmCompletion = {
-      projectId: project.projectId,
-      agentId: agent.agentId,
-      runId,
-      status: endedPaused
-        ? 'paused'
-        : finished
-          ? bridgeFinalStatus
-          : controller.signal.aborted
-            ? 'aborted'
-            : 'failed',
-      tokensDelta: bridgeTokensDelta,
-      turnsDelta: finished && bridgeFinalStatus === 'completed' ? 1 : 0
-    };
-  }
 }

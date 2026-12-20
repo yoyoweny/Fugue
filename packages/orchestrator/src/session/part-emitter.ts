@@ -62,6 +62,9 @@ export function createIncrementalMessageUpdater(params: {
       if (m) {
         dirtyTail.push({
           ...m,
+          ...(m.role === 'assistant' && m.originEngineType === undefined
+            ? { originEngineType: 'native' as const }
+            : {}),
           blocks: m.blocks.map(cloneCanonicalBlock)
         });
       }

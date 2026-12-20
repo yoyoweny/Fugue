@@ -1,8 +1,10 @@
+import type { RuntimeKernelOptions } from '@fugue/core';
 import type {
   AgentInstanceSummary,
   CanonicalMessage,
   EventEnvelope,
   ExecutionPermissionPolicy,
+  GeneralUserPreferences,
   ReasoningEffortLevel,
   Tier0AnchorStore,
   TraceRecorder
@@ -16,10 +18,14 @@ import {
 import {
   buildBridgeDispatchRequest,
   classifyBridgeFailure,
+  createBridgeTranscriptAccumulator,
   finalizeBridgeSessionTranscript,
+  hasSubstantiveBridgeAssistantOutput,
+  recordBridgeTranscriptEvent,
   streamBridgePrompt
 } from './bridge-helpers.js';
 import type { SessionBridgeRegistry } from './bridge-registry.js';
+import { updateDeterministicStateCard } from './deterministic-state-card.js';
 import { createSessionApprovalHandler } from './interaction-bridge.js';
 import { buildUserContentBlocksForHost, cloneCanonicalMessages } from './message-helpers.js';
 import type {
@@ -39,8 +45,10 @@ export interface BridgeDispatcherDeps {
   readonly interactions: InteractionRegistry;
   readonly pendingDirectoryScopes: Map<string, string>;
   readonly enableBridgeFallbackToNative: boolean;
+  readonly kernelOptions?: Omit<RuntimeKernelOptions, 'approvalHandler'>;
   readonly nowFn: () => number;
   readonly getPermissionPolicy?: () => ExecutionPermissionPolicy;
+  readonly getGeneralPreferences?: () => GeneralUserPreferences;
   readonly getOrCreateSession: (agentId: string) => AgentSessionState;
   readonly resolveEffectiveReasoningEffort: (
     agent: AgentInstanceSummary,
@@ -106,8 +114,7 @@ export async function executeBridgeRun(
   let finished = false;
   let bridgeFinalStatus: 'completed' | 'aborted' | 'failed' = 'completed';
   let bridgeTokensDelta = 0;
-  let assistantThinking = '';
-  let assistantText = '';
+  const transcript = createBridgeTranscriptAccumulator();
   let retry: { native: NativeRun; failure: BridgeFailure } | undefined;
   const emittedBridgeApprovalResolutions = new Set<string>();
   const baseTurn =
@@ -182,6 +189,7 @@ export async function executeBridgeRun(
           params.reasoningEffort
         ),
         getPermissionPolicy: deps.getPermissionPolicy,
+        getGeneralPreferences: deps.getGeneralPreferences,
         loadStateCard: (pId, aId) => deps.anchors.loadStateCard?.(pId, aId) ?? Promise.resolve(undefined),
         approvalHandler: bridgeApprovalHandler
       });
@@ -206,7 +214,7 @@ export async function executeBridgeRun(
             context,
             engineType,
             failure,
-            !!(assistantText.trim() || assistantThinking.trim())
+            hasSubstantiveBridgeAssistantOutput(transcript)
           );
           if (controller.signal.aborted) break;
           if (native) {
@@ -221,10 +229,8 @@ export async function executeBridgeRun(
           await ensureUserMessageRecorded();
         }
 
-        if (payload.type === 'message.delta') {
-          if (payload.channel === 'thinking') assistantThinking += payload.delta;
-          else if (payload.channel === 'text') assistantText += payload.delta;
-        } else if (payload.type === 'tool.approval_required') {
+        recordBridgeTranscriptEvent(transcript, payload);
+        if (payload.type === 'tool.approval_required') {
           deps.interactions.ensurePendingApprovalEntry(
             {
               projectId: env.projectId,
@@ -305,14 +311,16 @@ export async function executeBridgeRun(
       emittedBridgeApprovalResolutions
     );
     if (!retry) {
-      finalizeBridgeSessionTranscript({
+      const { previousEngineType } = finalizeBridgeSessionTranscript({
         orchestrator: deps.orchestrator,
         context,
         engineType,
         baseTurn,
         userMessage,
-        assistantThinking,
-        assistantText,
+        transcript,
+        ...(deps.kernelOptions?.artifactDir !== undefined
+          ? { artifactDir: deps.kernelOptions.artifactDir }
+          : {}),
         finished,
         endedPaused,
         nativeCompleted,
@@ -320,6 +328,21 @@ export async function executeBridgeRun(
         bridgeTokensDelta,
         nowFn: deps.nowFn
       });
+      if (finished && bridgeFinalStatus === 'completed' && session.messages.length > 0) {
+        const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
+        await updateDeterministicStateCard({
+          projectId: project.projectId,
+          agentId: agent.agentId,
+          workspaceRoot: effectiveWorkspaceRoot,
+          messages: session.messages,
+          anchors: deps.anchors,
+          ...(activePlan !== undefined ? { activePlan } : {}),
+          currentEngineType: engineType,
+          ...(previousEngineType !== undefined ? { previousEngineType } : {}),
+          ...(agent.modelId ? { currentModelId: agent.modelId } : {}),
+          now: deps.nowFn()
+        }).catch(() => {});
+      }
     }
     if (!endedPaused && !nativeCompleted) {
       await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING').catch((err) => {

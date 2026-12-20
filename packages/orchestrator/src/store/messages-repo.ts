@@ -1,12 +1,8 @@
 import type { StatementSync } from 'node:sqlite';
 import { repairOrphanToolCalls, type RepairOrphanToolCallsResult } from '@fugue/core';
-import type { CanonicalMessage, MessageRole, ProviderFamily } from '@fugue/protocol';
-import { asNumber, asOptionalString, asString, type DbConnection } from './db-connection.js';
-import {
-  inferRunIdFromMessageId,
-  toStoredSessionMessage,
-  VALID_PROVIDER_FAMILIES
-} from './row-mappers.js';
+import type { CanonicalMessage } from '@fugue/protocol';
+import { asString, type DbConnection } from './db-connection.js';
+import { inferRunIdFromMessageId, toStoredSessionMessage } from './row-mappers.js';
 import type {
   AgentSessionMessageCache,
   CachedSessionMessageRow,
@@ -26,6 +22,7 @@ export {
 } from './message-helpers.js';
 
 import {
+  hydrateAgentSessionMessageCache,
   isRowContentIdentical,
   isSameRefAndMeta,
   runUpsertSessionRow,
@@ -63,38 +60,7 @@ export class MessagesRepo {
     if (existing) {
       return existing;
     }
-    const rows = this.conn
-      .prepare(
-        `SELECT seq_order, message_id, run_id, model_id, origin_provider,
-                role, turn_index, blocks_json, created_at
-           FROM session_messages
-          WHERE agent_id = ?
-          ORDER BY seq_order ASC`
-      )
-      .all(agentId) as SqlRow[];
-    const bySeq = new Map<number, CachedSessionMessageRow>();
-    const byId = new Map<string, CachedSessionMessageRow>();
-    for (const row of rows) {
-      const seqOrder = asNumber(row.seq_order, 'seq_order');
-      const rawOrigin = asOptionalString(row.origin_provider);
-      const originProvider =
-        rawOrigin !== undefined && VALID_PROVIDER_FAMILIES.has(rawOrigin as ProviderFamily)
-          ? (rawOrigin as ProviderFamily)
-          : null;
-      const entry: CachedSessionMessageRow = {
-        messageId: asString(row.message_id, 'message_id'),
-        runId: asOptionalString(row.run_id) ?? null,
-        modelId: asOptionalString(row.model_id) ?? null,
-        originProvider,
-        role: asString(row.role, 'role') as MessageRole,
-        turnIndex: asNumber(row.turn_index, 'turn_index'),
-        blocksJson: asString(row.blocks_json, 'blocks_json'),
-        createdAt: asNumber(row.created_at, 'created_at')
-      };
-      bySeq.set(seqOrder, entry);
-      byId.set(entry.messageId, entry);
-    }
-    const cache: AgentSessionMessageCache = { bySeq, byId };
+    const cache = hydrateAgentSessionMessageCache(this.conn, agentId);
     this.persistedMessagesByAgent.set(agentId, cache);
     return cache;
   }
@@ -156,8 +122,18 @@ export class MessagesRepo {
           prevById?.runId ?? inferRunIdFromMessageId(msg.id) ?? params.runId ?? null;
         const resolvedModelId = msg.originModelId ?? prevById?.modelId ?? params.modelId ?? null;
         const resolvedOriginProvider = msg.originProvider ?? prevById?.originProvider ?? null;
+        const resolvedOriginEngineType = msg.originEngineType ?? prevById?.originEngineType ?? null;
 
-        if (isSameRefAndMeta(prevAtSlot, msg, resolvedRunId, resolvedModelId, resolvedOriginProvider)) {
+        if (
+          isSameRefAndMeta(
+            prevAtSlot,
+            msg,
+            resolvedRunId,
+            resolvedModelId,
+            resolvedOriginProvider,
+            resolvedOriginEngineType
+          )
+        ) {
           continue;
         }
 
@@ -166,6 +142,7 @@ export class MessagesRepo {
           runId: resolvedRunId,
           modelId: resolvedModelId,
           originProvider: resolvedOriginProvider,
+          originEngineType: resolvedOriginEngineType,
           role: msg.role,
           turnIndex: msg.turnIndex,
           blocksJson: JSON.stringify(msg.blocks),
@@ -268,10 +245,18 @@ export class MessagesRepo {
           prevMeta?.runId ?? inferRunIdFromMessageId(msg.id) ?? params.runId ?? null;
         const resolvedModelId = msg.originModelId ?? prevMeta?.modelId ?? params.modelId ?? null;
         const resolvedOriginProvider = msg.originProvider ?? prevMeta?.originProvider ?? null;
+        const resolvedOriginEngineType = msg.originEngineType ?? prevMeta?.originEngineType ?? null;
 
         if (
           prevAtSlot !== undefined &&
-          isSameRefAndMeta(prevAtSlot, msg, resolvedRunId, resolvedModelId, resolvedOriginProvider)
+          isSameRefAndMeta(
+            prevAtSlot,
+            msg,
+            resolvedRunId,
+            resolvedModelId,
+            resolvedOriginProvider,
+            resolvedOriginEngineType
+          )
         ) {
           nextBySeq.set(i, prevAtSlot);
           nextById.set(prevAtSlot.messageId, prevAtSlot);
@@ -283,6 +268,7 @@ export class MessagesRepo {
           runId: resolvedRunId,
           modelId: resolvedModelId,
           originProvider: resolvedOriginProvider,
+          originEngineType: resolvedOriginEngineType,
           role: msg.role,
           turnIndex: msg.turnIndex,
           blocksJson:
@@ -328,7 +314,7 @@ export class MessagesRepo {
     const rows = this.conn
       .prepare(
         `SELECT agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
-                role, turn_index, blocks_json, created_at
+                origin_engine_type, role, turn_index, blocks_json, created_at
            FROM session_messages
           WHERE agent_id = ?
           ORDER BY seq_order ASC`
