@@ -255,6 +255,7 @@ export async function* streamAcpInitializedSession(options: {
           ...(resolved.effectiveHandoff !== undefined
             ? { effectiveHandoff: resolved.effectiveHandoff }
             : {}),
+          memoryMcpMounted: resolved.memoryMcpMounted,
           warm: true
         },
         onDiscoveredMetadata

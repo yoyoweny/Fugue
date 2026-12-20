@@ -91,7 +91,7 @@ function extractArtifactIdsFromText(text: string): string[] {
   return found;
 }
 
-function detectExceedingClearanceTier(
+export function detectExceedingClearanceTier(
   text: string,
   allowedTierSet: ReadonlySet<AccessClearanceTier>,
   docClearances: ReadonlyMap<string, AccessClearanceTier>,

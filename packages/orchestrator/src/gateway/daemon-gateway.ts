@@ -2,6 +2,10 @@ import { randomBytes } from 'node:crypto';
 import type { CloudLanPairingInfo, EventEnvelope } from '@fugue/protocol';
 import { fetchProviderModels } from '@fugue/providers';
 import {
+  handleMcpMemoryHttpRequest,
+  MCP_MEMORY_HTTP_PATH
+} from '../mcp-memory/protocol-handler.js';
+import {
   OrchestratorValidationError,
   StallWatchdog,
   type LocalWorkspaceOrchestrator
@@ -70,6 +74,19 @@ export class LocalDaemonGateway {
       sseHeartbeatMs
     });
 
+    const mcpMemoryContext = options.sessionHost?.getMcpMemoryHostContext?.(options.appVersion);
+    if (options.sessionHost?.attachMcpMemoryEndpoint) {
+      options.sessionHost.attachMcpMemoryEndpoint({
+        getUrl: () =>
+          this.port !== undefined
+            ? `http://127.0.0.1:${this.port}${MCP_MEMORY_HTTP_PATH}`
+            : undefined,
+        ...(options.mcpMemoryBridgeScriptPath !== undefined
+          ? { bridgeScriptPath: options.mcpMemoryBridgeScriptPath }
+          : {})
+      });
+    }
+
     this.httpServer = new GatewayHttpServer({
       daemonToken: this.daemonToken,
       requestedPort: options.port ?? 0,
@@ -81,6 +98,12 @@ export class LocalDaemonGateway {
       requireOriginHeader: options.requireOriginHeader ?? false,
       router: this.router,
       sseHub: this.sseHub,
+      ...(mcpMemoryContext !== undefined
+        ? {
+            mcpMemoryHandler: (req, res) =>
+              handleMcpMemoryHttpRequest(req, res, mcpMemoryContext)
+          }
+        : {}),
       onBeforeStart: () => {
         this.unsubscribeOrchestratorEvents = this.orchestrator.onEvent((envelope) => {
           this.sseHub.broadcastEvent(envelope);
@@ -88,6 +111,7 @@ export class LocalDaemonGateway {
         this.sseHub.startHeartbeat();
       },
       onStop: () => {
+        mcpMemoryContext?.tokenRegistry.revokeAll();
         if (this.unsubscribeOrchestratorEvents) {
           this.unsubscribeOrchestratorEvents();
           this.unsubscribeOrchestratorEvents = undefined;

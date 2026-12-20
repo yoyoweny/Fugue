@@ -1,9 +1,5 @@
 import { totalmem } from 'node:os';
-import type {
-  AcpInitializeResult,
-  AcpSessionConfigOption,
-  AcpSessionModelInfo
-} from '@fugue/protocol';
+import type { AcpInitializeResult, AcpSessionConfigOption, AcpSessionModelInfo } from '@fugue/protocol';
 import type { ExternalBridgeEngineType } from '../types.js';
 import type { AcpTransportSession } from './jsonrpc-transport.js';
 
@@ -27,9 +23,16 @@ export interface PooledAcpProcessEntry {
   availableModels?: AcpSessionModelInfo[];
   availableModes?: Array<{ id: string; name: string; description?: string }>;
   configOptions?: AcpSessionConfigOption[];
+  memoryMcpMounted?: boolean;
   status: 'busy' | 'idle';
   lastUsedAt: number;
   readonly createdAt: number;
+}
+
+export interface AcpPoolEntryRemovedInfo {
+  readonly agentId: string;
+  readonly engineType: ExternalBridgeEngineType;
+  readonly cwd: string;
 }
 
 export interface AcpProcessPoolOptions {
@@ -38,6 +41,7 @@ export interface AcpProcessPoolOptions {
   idleTtlMs?: number;
   cancelGraceMs?: number;
   sweepIntervalMs?: number;
+  onEntryRemoved?: (info: AcpPoolEntryRemovedInfo) => void;
   now?: () => number;
 }
 
@@ -103,8 +107,10 @@ export class AcpProcessPool {
   private readonly agentEpochs = new Map<string, number>();
   private readonly engineEpochs = new Map<ExternalBridgeEngineType, number>();
   private readonly keyEpochs = new Map<string, number>();
+  private readonly entryRemovedListeners = new Set<(info: AcpPoolEntryRemovedInfo) => void>();
 
   constructor(options: AcpProcessPoolOptions = {}) {
+    if (options.onEntryRemoved) this.entryRemovedListeners.add(options.onEntryRemoved);
     this.nowFn = options.now ?? Date.now;
     const rawTtl = options.idleTtlMs ?? DEFAULT_ACP_POOL_IDLE_TTL_MS;
     this.idleTtlMs = Number.isFinite(rawTtl) && rawTtl > 0 ? Math.floor(rawTtl) : DEFAULT_ACP_POOL_IDLE_TTL_MS;
@@ -127,9 +133,7 @@ export class AcpProcessPool {
 
     const sweepMs = options.sweepIntervalMs ?? DEFAULT_ACP_POOL_SWEEP_MS;
     if (Number.isFinite(sweepMs) && sweepMs > 0) {
-      this.sweepTimer = setInterval(() => {
-        this.evictExpiredIdle();
-      }, Math.floor(sweepMs));
+      this.sweepTimer = setInterval(() => { this.evictExpiredIdle(); }, Math.floor(sweepMs));
       this.sweepTimer.unref?.();
     }
   }
@@ -137,26 +141,29 @@ export class AcpProcessPool {
   get cancelGraceMs(): number { return this.cancelGraceMsValue; }
   isDisposed(): boolean { return this.disposed; }
   getMaxWarmProcesses(): number { return this.getMaxWarmFn(); }
+  onEntryRemoved(listener: (info: AcpPoolEntryRemovedInfo) => void): () => void {
+    this.entryRemovedListeners.add(listener);
+    return () => { this.entryRemovedListeners.delete(listener); };
+  }
+  private deleteAndNotify(key: string, entry: PooledAcpProcessEntry): void {
+    this.entries.delete(key);
+    for (const fn of this.entryRemovedListeners) {
+      try { fn({ agentId: entry.agentId, engineType: entry.engineType, cwd: entry.cwd }); } catch { /* ignore */ }
+    }
+  }
 
   captureSpawnEpoch(agentId: string, engineType: ExternalBridgeEngineType): AcpPoolSpawnEpoch {
     const key = buildAcpPoolKey(agentId, engineType);
     return {
-      poolEpoch: this.poolEpoch,
-      agentEpoch: this.agentEpochs.get(agentId) ?? 0,
-      engineEpoch: this.engineEpochs.get(engineType) ?? 0,
-      keyEpoch: this.keyEpochs.get(key) ?? 0
+      poolEpoch: this.poolEpoch, agentEpoch: this.agentEpochs.get(agentId) ?? 0,
+      engineEpoch: this.engineEpochs.get(engineType) ?? 0, keyEpoch: this.keyEpochs.get(key) ?? 0
     };
   }
 
-  isSpawnEpochStale(
-    agentId: string,
-    engineType: ExternalBridgeEngineType,
-    epoch: AcpPoolSpawnEpoch
-  ): boolean {
+  isSpawnEpochStale(agentId: string, engineType: ExternalBridgeEngineType, epoch: AcpPoolSpawnEpoch): boolean {
     const key = buildAcpPoolKey(agentId, engineType);
     return (
-      this.disposed ||
-      this.poolEpoch !== epoch.poolEpoch ||
+      this.disposed || this.poolEpoch !== epoch.poolEpoch ||
       (this.agentEpochs.get(agentId) ?? 0) !== epoch.agentEpoch ||
       (this.engineEpochs.get(engineType) ?? 0) !== epoch.engineEpoch ||
       (this.keyEpochs.get(key) ?? 0) !== epoch.keyEpoch
@@ -176,7 +183,7 @@ export class AcpProcessPool {
     for (const [key, entry] of [...this.entries.entries()]) {
       if (this.entries.size <= safeLimit) break;
       if (key === protectedKey || entry.status !== 'idle') continue;
-      this.entries.delete(key);
+      this.deleteAndNotify(key, entry);
       entry.transport.setIncomingHandler(undefined);
       entry.transport.terminateGracefully(true);
       evicted += 1;
@@ -189,10 +196,10 @@ export class AcpProcessPool {
     let evicted = 0;
     for (const [key, entry] of [...this.entries.entries()]) {
       if (entry.transport.isExited()) {
-        this.entries.delete(key);
+        this.deleteAndNotify(key, entry);
         evicted += 1;
       } else if (entry.status === 'idle' && now - entry.lastUsedAt >= this.idleTtlMs) {
-        this.entries.delete(key);
+        this.deleteAndNotify(key, entry);
         entry.transport.setIncomingHandler(undefined);
         entry.transport.terminateGracefully(true);
         evicted += 1;
@@ -227,12 +234,12 @@ export class AcpProcessPool {
     const existing = this.entries.get(key);
     if (!existing) return undefined;
     if (existing.transport.isExited()) {
-      this.entries.delete(key);
+      this.deleteAndNotify(key, existing);
       return undefined;
     }
     if (existing.status === 'busy') return undefined;
     if (existing.cwd !== params.cwd || existing.launcherKey !== params.launcherKey) {
-      this.entries.delete(key);
+      this.deleteAndNotify(key, existing);
       existing.transport.setIncomingHandler(undefined);
       existing.transport.terminateGracefully(true);
       return undefined;
@@ -265,7 +272,7 @@ export class AcpProcessPool {
     this.evictExpiredIdle();
     const prev = this.entries.get(key);
     if (prev && prev.status === 'idle') {
-      this.entries.delete(key);
+      this.deleteAndNotify(key, prev);
       prev.transport.setIncomingHandler(undefined);
       prev.transport.terminateGracefully(true);
     }
@@ -275,20 +282,13 @@ export class AcpProcessPool {
     }
 
     const entry: PooledAcpProcessEntry = {
-      key,
-      agentId: params.agentId,
-      engineType: params.engineType,
-      cwd: params.cwd,
-      launcherKey: params.launcherKey,
-      transport: params.transport,
-      initializeResult: params.transport.initializeResult,
-      status: 'busy',
-      lastUsedAt: now,
-      createdAt: now
+      key, agentId: params.agentId, engineType: params.engineType, cwd: params.cwd,
+      launcherKey: params.launcherKey, transport: params.transport,
+      initializeResult: params.transport.initializeResult, status: 'busy', lastUsedAt: now, createdAt: now
     };
     this.entries.set(key, entry);
     void params.transport.waitExit.then(() => {
-      if (this.entries.get(key) === entry) this.entries.delete(key);
+      if (this.entries.get(key) === entry) this.deleteAndNotify(key, entry);
     });
     return entry;
   }
@@ -298,14 +298,8 @@ export class AcpProcessPool {
     const current = this.entries.get(entry.key);
     const cap = this.getMaxWarmFn();
 
-    if (
-      this.disposed ||
-      !options.keepAlive ||
-      cap <= 0 ||
-      entry.transport.isExited() ||
-      current !== entry
-    ) {
-      if (current === entry) this.entries.delete(entry.key);
+    if (this.disposed || !options.keepAlive || cap <= 0 || entry.transport.isExited() || current !== entry) {
+      if (current === entry) this.deleteAndNotify(entry.key, entry);
       await terminateAndWaitBounded(entry.transport);
       return false;
     }
@@ -317,7 +311,7 @@ export class AcpProcessPool {
       this.evictIdleLruToLimit(cap, entry.key);
     }
     if (this.entries.size > cap && this.entries.get(entry.key) === entry) {
-      this.entries.delete(entry.key);
+      this.deleteAndNotify(entry.key, entry);
       await terminateAndWaitBounded(entry.transport);
       return false;
     }
@@ -340,14 +334,14 @@ export class AcpProcessPool {
       this.keyEpochs.set(key, (this.keyEpochs.get(key) ?? 0) + 1);
       const entry = this.entries.get(key);
       if (entry) {
-        this.entries.delete(key);
+        this.deleteAndNotify(key, entry);
         targets.push(entry);
       }
     } else {
       this.agentEpochs.set(agentId, (this.agentEpochs.get(agentId) ?? 0) + 1);
       for (const [key, entry] of [...this.entries.entries()]) {
         if (entry.agentId === agentId) {
-          this.entries.delete(key);
+          this.deleteAndNotify(key, entry);
           targets.push(entry);
         }
       }
@@ -361,7 +355,7 @@ export class AcpProcessPool {
     const targets: PooledAcpProcessEntry[] = [];
     for (const [key, entry] of [...this.entries.entries()]) {
       if (entry.engineType === engineType) {
-        this.entries.delete(key);
+        this.deleteAndNotify(key, entry);
         targets.push(entry);
       }
     }
@@ -388,9 +382,9 @@ export class AcpProcessPool {
       clearInterval(this.sweepTimer);
       this.sweepTimer = undefined;
     }
-    const all = [...this.entries.values()];
-    this.entries.clear();
-    this.disposePromise = this.terminateEntries(all);
+    const all = [...this.entries.entries()];
+    for (const [key, entry] of all) this.deleteAndNotify(key, entry);
+    this.disposePromise = this.terminateEntries(all.map(([, entry]) => entry));
     return this.disposePromise;
   }
 }

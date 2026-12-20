@@ -2,36 +2,26 @@ import type { AcpBridgeDiscoveredMetadata, AcpProcessPool } from '@fugue/bridges
 import type { ApprovalRequest, DynamicTokenEstimator } from '@fugue/core';
 import type { TemporalKnowledgeEngine } from '@fugue/knowledge';
 import {
-  normalizeReasoningEffort,
-  type AccessClearanceTier,
-  type AgentForkRpcParams,
-  type AgentInstanceSummary,
-  type BridgeStatusSummary,
-  type CanonicalMessage,
-  type ModelProfile,
-  type ReasoningEffortLevel,
-  type SessionAbortRpcParams,
-  type SessionAbortRpcResult,
-  type SessionAnswerChoiceRpcParams,
-  type SessionAnswerChoiceRpcResult,
-  type SessionApproveToolRpcParams,
-  type SessionApproveToolRpcResult,
-  type SessionCompactRpcParams,
-  type SessionCompactRpcResult,
-  type SessionRewindToMessageRpcParams,
-  type SessionRewindToMessageRpcResult,
-  type SessionSendRpcParams,
-  type SessionSendRpcResult,
-  type SessionSideChatRpcParams,
-  type SessionSideChatRpcResult,
-  type Tier0AnchorStore,
-  type TraceRecorder,
-  type UserChoiceRequest
+  normalizeReasoningEffort, type AccessClearanceTier, type AgentForkRpcParams,
+  type AgentInstanceSummary, type BridgeStatusSummary, type CanonicalMessage, type ModelProfile,
+  type ReasoningEffortLevel, type SessionAbortRpcParams, type SessionAbortRpcResult,
+  type SessionAnswerChoiceRpcParams, type SessionAnswerChoiceRpcResult,
+  type SessionApproveToolRpcParams, type SessionApproveToolRpcResult,
+  type SessionCompactRpcParams, type SessionCompactRpcResult,
+  type SessionRewindToMessageRpcParams, type SessionRewindToMessageRpcResult,
+  type SessionSendRpcParams, type SessionSendRpcResult, type SessionSideChatRpcParams,
+  type SessionSideChatRpcResult, type Tier0AnchorStore, type TraceRecorder, type UserChoiceRequest
 } from '@fugue/protocol';
 import type { BrowserBridgeDriver } from '@fugue/tools';
 import type { WorkspaceCheckpointManager } from '../checkpoint-manager.js';
 import type { InMemoryFileLeaseCoordinator } from '../file-lease.js';
 import type { ForkRewindService } from '../fork-rewind-service.js';
+import {
+  createMcpMemoryHostContext,
+  type McpMemoryEndpointConfig,
+  type McpMemoryHttpHandlerDeps,
+  type McpMemoryTokenRegistry
+} from '../mcp-memory/index.js';
 import { OrchestratorValidationError, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type {
   CrossProjectPeerAccessRequest,
@@ -96,6 +86,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   readonly fileLease: InMemoryFileLeaseCoordinator;
   readonly resourceGovernor: AdaptiveResourceGovernor;
   readonly acpProcessPool: AcpProcessPool;
+  readonly mcpMemoryTokens: McpMemoryTokenRegistry;
   readonly knowledge?: TemporalKnowledgeEngine;
   readonly anchors: Tier0AnchorStore;
   readonly trace: TraceRecorder;
@@ -112,6 +103,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     this.fileLease = this.state.fileLease;
     this.resourceGovernor = this.state.resourceGovernor;
     this.acpProcessPool = this.state.acpProcessPool;
+    this.mcpMemoryTokens = this.state.mcpMemoryTokens;
     this.knowledge = this.state.knowledge;
     this.anchors = this.state.anchors;
     this.trace = this.state.trace;
@@ -143,6 +135,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     this.state.closed = true;
     this.unsubscribeWakeup();
     this.unsubscribeWorkspaceChanged();
+    this.state.unsubscribePoolEntryRemoved();
+    this.state.mcpMemoryTokens.revokeAll();
     for (const session of this.state.sessions.values()) {
       session.activeRun?.controller.abort(new Error('AgentSessionHost closed'));
     }
@@ -152,6 +146,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   }
 
   async disposeBridgePool(): Promise<void> {
+    this.state.mcpMemoryTokens.revokeAll();
     await Promise.all([
       this.state.acpProcessPool.dispose().catch(() => undefined),
       this.state.bridgeRegistry.disposeAll().catch(() => undefined)
@@ -159,22 +154,24 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   }
 
   async evictBridgeSessions(agentId: string, engineType?: BridgedAgentEngineType): Promise<void> {
+    this.state.mcpMemoryTokens.revokeForAgent(agentId, engineType);
     await Promise.all([
       this.state.acpProcessPool.evict(agentId, engineType).catch(() => undefined),
       this.state.bridgeRegistry.evictAgentSessions(agentId, engineType).catch(() => undefined)
     ]);
   }
 
-  async evictBridgeEngine(
-    engineType: BridgedAgentEngineType,
-    replacedBridge?: SessionBridge
-  ): Promise<void> {
+  async evictBridgeEngine(engineType: BridgedAgentEngineType, replacedBridge?: SessionBridge): Promise<void> {
+    this.state.mcpMemoryTokens.revokeForEngine(engineType);
     const targetBridge = replacedBridge ?? this.state.bridgeRegistry.get(engineType);
     await Promise.all([
       this.state.acpProcessPool.evictEngine(engineType).catch(() => undefined),
       targetBridge?.dispose?.().catch(() => undefined)
     ]);
   }
+
+  attachMcpMemoryEndpoint(endpoint: McpMemoryEndpointConfig | undefined): void { this.state.mcpMemoryEndpoint = endpoint; }
+  getMcpMemoryHostContext(serverVersion?: string): McpMemoryHttpHandlerDeps { return createMcpMemoryHostContext(this.state, serverVersion); }
 
   getLiveAcpHandleOverlay(agentId: string): LiveAcpHandleOverlay | undefined {
     return resolveLiveAcpHandleOverlay({
@@ -260,11 +257,13 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   }
 
   setProjectClearanceOverride(projectId: string, tiers: readonly AccessClearanceTier[] | undefined): void {
+    this.state.mcpMemoryTokens.revokeForProject(projectId);
     if (tiers === undefined) this.state.projectClearanceOverrides.delete(projectId);
     else this.state.projectClearanceOverrides.set(projectId, dedupeTiers(tiers));
   }
 
   setAgentClearanceOverride(agentId: string, tiers: readonly AccessClearanceTier[] | undefined): void {
+    this.state.mcpMemoryTokens.revokeForAgent(agentId);
     if (tiers === undefined) this.state.agentClearanceOverrides.delete(agentId);
     else this.state.agentClearanceOverrides.set(agentId, dedupeTiers(tiers));
   }

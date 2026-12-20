@@ -1,26 +1,17 @@
 import {
-  buildDeltaCatchupHandoff,
-  buildFullProjectionHandoff,
-  buildPersistedHandoffSummary
+  buildDeltaCatchupHandoff, buildFullProjectionHandoff, buildPersistedHandoffSummary
 } from '@fugue/client-core';
 import type {
-  AcpBridgeSessionDispatchHint,
-  AcpBridgeSessionStateUpdate,
-  BridgeDispatchParams
+  AcpBridgeSessionDispatchHint, AcpBridgeSessionStateUpdate, BridgeDispatchParams
 } from '@fugue/bridges';
 import {
-  normalizeExecutionPermissionMode,
-  type AgentEngineType,
-  type AnchoredStateCard,
-  type CanonicalMessage,
-  type CrossEngineContextHandoff,
-  type CrossEngineHandoffMode,
-  type EngineHandleTransportKind,
-  type ExecutionPermissionPolicy,
-  type GeneralUserPreferences,
+  normalizeExecutionPermissionMode, type AgentEngineType, type AnchoredStateCard,
+  type CanonicalMessage, type CrossEngineContextHandoff, type CrossEngineHandoffMode,
+  type EngineHandleTransportKind, type ExecutionPermissionPolicy, type GeneralUserPreferences,
   type PersistedHandoffSummary
 } from '@fugue/protocol';
 import { REMOTE_SYNC_EVENT_RUN_PREFIX } from '../cloud/types.js';
+import type { AcpMemoryMountPlan } from '../mcp-memory/index.js';
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type { SessionBridgeRegistry } from './bridge-registry.js';
 import type { BridgeTerminalStatus } from './bridge-transcript.js';
@@ -51,6 +42,7 @@ export interface ObservedAcpTurnState {
   effectiveHandoff?: CrossEngineContextHandoff;
   promptDispatched?: boolean;
   warm?: boolean;
+  memoryMcpMounted?: boolean;
 }
 
 export interface PlannedBridgeDispatch {
@@ -119,6 +111,7 @@ function applyObservedUpdate(
   if (update.effectiveHandoff !== undefined) observed.effectiveHandoff = update.effectiveHandoff;
   if (update.promptDispatched !== undefined) observed.promptDispatched = update.promptDispatched;
   if (update.warm !== undefined) observed.warm = update.warm;
+  if (update.memoryMcpMounted !== undefined) observed.memoryMcpMounted = update.memoryMcpMounted;
 }
 
 export async function planBridgeHandoffAndSessionHint(params: {
@@ -133,10 +126,15 @@ export async function planBridgeHandoffAndSessionHint(params: {
   getGeneralPreferences?: () => GeneralUserPreferences;
   loadStateCard: (projectId: string, agentId: string) => Promise<AnchoredStateCard | undefined>;
   approvalHandler: BridgeDispatchParams['approvalHandler'];
+  planMemoryMcpMount?: (mountParams: {
+    projectId: string; agentId: string; engineType: BridgedAgentEngineType;
+    workspaceRoot: string; shareCrossEngineMemory: boolean;
+  }) => Promise<AcpMemoryMountPlan>;
 }): Promise<PlannedBridgeDispatch> {
   const {
     orchestrator, bridges, bridge, engineType, context, scope,
-    effectiveReasoningEffort, getPermissionPolicy, getGeneralPreferences, loadStateCard, approvalHandler
+    effectiveReasoningEffort, getPermissionPolicy, getGeneralPreferences,
+    loadStateCard, approvalHandler, planMemoryMcpMount
   } = params;
   const { project, agent, session, controller, effectiveWorkspaceRoot, priorCanonicalMessages } = context;
 
@@ -157,6 +155,13 @@ export async function planBridgeHandoffAndSessionHint(params: {
   const fromModelId = lastPriorAssistant?.originModelId;
 
   const shareCrossEngineMemory = getGeneralPreferences?.().shareCrossEngineMemory ?? true;
+  const memoryMount: AcpMemoryMountPlan =
+    isAcpEngine && planMemoryMcpMount
+      ? await planMemoryMcpMount({
+          projectId: project.projectId, agentId: agent.agentId, engineType,
+          workspaceRoot: effectiveWorkspaceRoot, shareCrossEngineMemory
+        })
+      : { canMount: false };
   const latestRemoteCloudSeq =
     project.projectId === GENERAL_WORKSPACE_PROJECT_ID
       ? orchestrator.store.getLatestAgentEventSeqByRunPrefix(project.projectId, agent.agentId, REMOTE_SYNC_EVENT_RUN_PREFIX)
@@ -166,24 +171,32 @@ export async function planBridgeHandoffAndSessionHint(params: {
     ? priorCanonicalMessages
     : filterSameEngineProjectionMessages(priorCanonicalMessages, engineType);
 
-  let cachedFullProjection: Promise<CrossEngineContextHandoff | undefined> | undefined;
-  const buildFullProjectionFallback: (() => Promise<CrossEngineContextHandoff | undefined>) | undefined =
+  let cachedFullProjection: { mounted: boolean; promise: Promise<CrossEngineContextHandoff | undefined> } | undefined;
+  const buildFullProjectionFallback:
+    | ((memoryMcpMounted?: boolean) => Promise<CrossEngineContextHandoff | undefined>)
+    | undefined =
     projectionMessages.length > 0
-      ? () =>
-          (cachedFullProjection ??= (async () => {
+      ? (overrideMounted?: boolean) => {
+          const mounted = overrideMounted ?? memoryMount.canMount;
+          if (cachedFullProjection && cachedFullProjection.mounted === mounted) {
+            return cachedFullProjection.promise;
+          }
+          const promise = (async () => {
             const stateCard = shareCrossEngineMemory
               ? await loadStateCard(project.projectId, agent.agentId).catch(() => undefined)
               : undefined;
             const effectiveFromEngine = shareCrossEngineMemory ? fromEngine : engineType;
             const built = buildFullProjectionHandoff({
-              messages: projectionMessages,
-              targetEngine: engineType,
+              messages: projectionMessages, targetEngine: engineType,
               ...(effectiveFromEngine !== undefined ? { fromEngine: effectiveFromEngine } : {}),
               ...(stateCard !== undefined ? { stateCard } : {}),
-              workspaceRoot: effectiveWorkspaceRoot
+              workspaceRoot: effectiveWorkspaceRoot, memoryMcpMounted: mounted
             });
             return built.summaryMarkdown.length > 0 ? built : undefined;
-          })())
+          })();
+          cachedFullProjection = { mounted, promise };
+          return promise;
+        }
       : undefined;
 
   let plannedHandoffMode: CrossEngineHandoffMode = 'full_projection';
@@ -220,7 +233,8 @@ export async function planBridgeHandoffAndSessionHint(params: {
         lastSyncedTurn: handle.lastSyncedTurn,
         ...(fromEngine !== undefined ? { fromEngine } : {}),
         ...(stateCard !== undefined ? { stateCard } : {}),
-        workspaceRoot: effectiveWorkspaceRoot
+        workspaceRoot: effectiveWorkspaceRoot,
+        memoryMcpMounted: memoryMount.canMount
       });
       if (builtDelta.summaryMarkdown.length > 0) {
         plannedHandoffMode = 'delta_catchup';
@@ -262,6 +276,9 @@ export async function planBridgeHandoffAndSessionHint(params: {
         ...(desiredConfigOptions !== undefined ? { desiredConfigOptions } : {}),
         planModeFallbackPrefix: BRIDGE_PLAN_MODE_PREFIX,
         ...(buildFullProjectionFallback !== undefined ? { buildFullProjectionFallback } : {}),
+        ...(memoryMount.resolveMcpServers !== undefined
+          ? { resolveMcpServers: memoryMount.resolveMcpServers }
+          : {}),
         onSessionStateChanged: (update) => {
           applyObservedUpdate(observedState, update);
           const prevLive = session.liveAcpMetaByEngine.get(engineType) ?? {};
@@ -281,11 +298,8 @@ export async function planBridgeHandoffAndSessionHint(params: {
 
   return {
     dispatchParams: {
-      ...scope,
-      initialSeq: orchestrator.getLatestEventSeq(project.projectId),
-      workspaceRoot: effectiveWorkspaceRoot,
-      prompt: dispatchPromptText,
-      signal: controller.signal,
+      ...scope, initialSeq: orchestrator.getLatestEventSeq(project.projectId),
+      workspaceRoot: effectiveWorkspaceRoot, prompt: dispatchPromptText, signal: controller.signal,
       ...(dispatchModel !== undefined ? { model: dispatchModel } : {}),
       ...(effectiveReasoningEffort !== undefined ? { reasoningEffort: effectiveReasoningEffort } : {}),
       ...(resolvedBridgePermMode !== undefined ? { permissionMode: resolvedBridgePermMode } : {}),
@@ -294,10 +308,8 @@ export async function planBridgeHandoffAndSessionHint(params: {
       ...(contextHandoff !== undefined ? { contextHandoff } : {}),
       ...(acpSession !== undefined ? { acpSession } : {})
     },
-    observedState,
-    ...(fromModelId !== undefined ? { fromModelId } : {}),
-    latestRemoteCloudSeq,
-    plannedHandoffMode,
+    observedState, ...(fromModelId !== undefined ? { fromModelId } : {}),
+    latestRemoteCloudSeq, plannedHandoffMode,
     ...(contextHandoff !== undefined ? { plannedHandoff: contextHandoff } : {}),
     priorHandleSyncTurn: handle?.lastSyncedTurn ?? 0
   };
@@ -313,15 +325,9 @@ export function resolveBridgeHandoffSummary(
 }
 
 export function persistBridgeTurnHandleState(params: {
-  orchestrator: LocalWorkspaceOrchestrator;
-  context: RunContext;
-  engineType: BridgedAgentEngineType;
-  baseTurn: number;
-  planned: PlannedBridgeDispatch;
-  terminalStatus: BridgeTerminalStatus;
-  transcriptPersisted: boolean;
-  abortedCleanly?: boolean;
-  nowFn: () => number;
+  orchestrator: LocalWorkspaceOrchestrator; context: RunContext; engineType: BridgedAgentEngineType;
+  baseTurn: number; planned: PlannedBridgeDispatch; terminalStatus: BridgeTerminalStatus;
+  transcriptPersisted: boolean; abortedCleanly?: boolean; nowFn: () => number;
 }): { invalidatedHandle: boolean } {
   const {
     orchestrator, context, engineType, baseTurn, planned,
@@ -374,25 +380,19 @@ export function persistBridgeTurnHandleState(params: {
       ? baseTurn
       : effectiveTransportKind !== 'acp' ? 0 : undefined;
 
-  try {
-    orchestrator.store.upsertEngineHandle({
-      agentId: agent.agentId,
-      engineType,
-      transportKind: effectiveTransportKind,
-      acpSessionId: persistedSessionId,
-      cwd: observed.cwd ?? effectiveWorkspaceRoot,
-      ...(persistedSyncTurn !== undefined ? { lastSyncedTurn: persistedSyncTurn } : {}),
-      ...(shouldAdvanceSync
-        ? { lastInjectedCloudSeq: Math.max(existing?.lastInjectedCloudSeq ?? 0, planned.latestRemoteCloudSeq) }
-        : {}),
-      ...(observed.currentModelId !== undefined ? { currentModelId: observed.currentModelId } : {}),
-      ...(observed.currentModeId !== undefined ? { currentModeId: observed.currentModeId } : {}),
-      ...(observed.configOptions !== undefined ? { configOptions: observed.configOptions } : {}),
-      ...(observed.capabilities !== undefined ? { capabilities: observed.capabilities } : {}),
-      updatedAt: nowFn()
-    });
-  } catch {
-    // Best-effort persistence if agent was concurrently deleted.
-  }
+  const persistInput = {
+    agentId: agent.agentId, engineType, transportKind: effectiveTransportKind,
+    acpSessionId: persistedSessionId, cwd: observed.cwd ?? effectiveWorkspaceRoot,
+    ...(persistedSyncTurn !== undefined ? { lastSyncedTurn: persistedSyncTurn } : {}),
+    ...(shouldAdvanceSync
+      ? { lastInjectedCloudSeq: Math.max(existing?.lastInjectedCloudSeq ?? 0, planned.latestRemoteCloudSeq) }
+      : {}),
+    ...(observed.currentModelId !== undefined ? { currentModelId: observed.currentModelId } : {}),
+    ...(observed.currentModeId !== undefined ? { currentModeId: observed.currentModeId } : {}),
+    ...(observed.configOptions !== undefined ? { configOptions: observed.configOptions } : {}),
+    ...(observed.capabilities !== undefined ? { capabilities: observed.capabilities } : {}),
+    updatedAt: nowFn()
+  };
+  try { orchestrator.store.upsertEngineHandle(persistInput); } catch { /* concurrent delete */ }
   return { invalidatedHandle: mustInvalidateAcpHandle };
 }

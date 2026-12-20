@@ -154,6 +154,8 @@ export interface AgentSessionHostOptions {
   bridges?: Partial<Record<BridgedAgentEngineType, SessionBridge>>;
   /** Optional shared Phase U2 bounded LRU ACP process pool across all `acp:*` bridges. */
   acpProcessPool?: AcpProcessPool;
+  /** Optional explicit JS/MJS daemon script path backing `--mcp-memory-bridge` stdio fallback. */
+  mcpMemoryBridgeScriptPath?: string;
   /** Allow native recovery before any substantive assistant output. Default: true. */
   enableBridgeFallbackToNative?: boolean;
   /** Time before retrying a quota-exhausted bridge. Default: 15 minutes. */

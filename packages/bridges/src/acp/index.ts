@@ -4,6 +4,7 @@ export {
   DEFAULT_ACP_POOL_IDLE_TTL_MS,
   buildAcpPoolKey,
   computeDefaultAcpPoolMaxProcesses,
+  type AcpPoolEntryRemovedInfo,
   type AcpPoolSpawnEpoch,
   type AcpProcessPoolOptions,
   type AcpProcessPoolStats,

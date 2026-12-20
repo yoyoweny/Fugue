@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import type { CloudLanPairingInfo, DaemonHandshakeBeacon } from '@fugue/protocol';
 import { detectPrimaryLanIpv4 } from '../cloud-connector.js';
+import { MCP_MEMORY_HTTP_PATH } from '../mcp-memory/protocol-handler.js';
 import { GatewayAuthGuard, writeJson } from './auth-guard.js';
 import type { GatewayRpcRouter } from './router.js';
 import type { GatewaySseHub } from './sse-hub.js';
@@ -18,6 +19,7 @@ export interface GatewayHttpServerOptions {
   requireOriginHeader: boolean;
   router: GatewayRpcRouter;
   sseHub: GatewaySseHub;
+  mcpMemoryHandler?: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
   onBeforeStart: () => void;
   onStop: () => void;
 }
@@ -120,7 +122,7 @@ export class GatewayHttpServer {
     const tryBindPort = (portToTry: number): Promise<number> =>
       new Promise<number>((resolvePort, rejectBind) => {
         const candidate = createServer((req, res) => {
-          void this.handleRequest(req, res);
+          void this.handleRequest(req, res, true);
         });
         candidate.once('error', (err) => {
           rejectBind(err);
@@ -174,7 +176,7 @@ export class GatewayHttpServer {
     }
 
     this.server = createServer((req, res) => {
-      void this.handleRequest(req, res);
+      void this.handleRequest(req, res, false);
     });
 
     this.opts.onBeforeStart();
@@ -238,7 +240,54 @@ export class GatewayHttpServer {
     });
   }
 
-  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async handleRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    isLanListener = false
+  ): Promise<void> {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    } catch {
+      writeJson(res, 400, { error: 'BAD_REQUEST', message: 'Malformed request URL.' });
+      return;
+    }
+
+    // Phase U3: Built-in `/mcp/memory` endpoint — strictly loopback-only, NEVER accessible via LAN
+    // listener, NEVER accepts browser Origin headers, and ONLY accepts least-privilege mcpSessionToken.
+    if (parsedUrl.pathname === MCP_MEMORY_HTTP_PATH) {
+      if (isLanListener || !this.authGuard.isLoopbackRemoteSocket(req)) {
+        writeJson(res, 403, {
+          error: 'FORBIDDEN_LOOPBACK_ONLY',
+          message: '/mcp/memory is strictly restricted to loopback (127.0.0.1).'
+        });
+        return;
+      }
+      if (!this.authGuard.validateLoopbackHostHeader(req)) {
+        writeJson(res, 403, {
+          error: 'FORBIDDEN_HOST',
+          message: 'Invalid loopback Host header for /mcp/memory.'
+        });
+        return;
+      }
+      if (req.headers.origin !== undefined) {
+        writeJson(res, 403, {
+          error: 'FORBIDDEN_ORIGIN',
+          message: 'Browser cross-origin requests are not permitted on /mcp/memory.'
+        });
+        return;
+      }
+      if (!this.opts.mcpMemoryHandler) {
+        writeJson(res, 404, {
+          error: 'NOT_FOUND',
+          message: 'Built-in MCP session memory endpoint is not attached on this gateway.'
+        });
+        return;
+      }
+      await this.opts.mcpMemoryHandler(req, res);
+      return;
+    }
+
     if (!this.authGuard.isPermittedRemoteSocket(req)) {
       writeJson(res, 403, {
         error: 'FORBIDDEN_LAN_DISABLED',
@@ -287,8 +336,6 @@ export class GatewayHttpServer {
       );
       return;
     }
-
-    const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
 
     if (req.method === 'GET' && parsedUrl.pathname === '/health') {
       writeJson(

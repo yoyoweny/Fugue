@@ -39,6 +39,7 @@ export {
   type AcpHealthDiagnostic,
   type AcpHealthStatus,
   type AcpLauncherCommand,
+  type AcpPoolEntryRemovedInfo,
   type AcpPresetSpec,
   type AcpProbeResult,
   type AcpProbeRunner,

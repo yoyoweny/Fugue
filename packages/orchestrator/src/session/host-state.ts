@@ -22,6 +22,7 @@ import type { BrowserBridgeDriver } from '@fugue/tools';
 import type { WorkspaceCheckpointManager } from '../checkpoint-manager.js';
 import { InMemoryFileLeaseCoordinator } from '../file-lease.js';
 import { InteractionRegistry } from '../interaction-registry.js';
+import { McpMemoryTokenRegistry, type McpMemoryEndpointConfig } from '../mcp-memory/index.js';
 import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import { AdaptiveResourceGovernor } from '../resource-governor.js';
 import type { SkillsManager } from '../skills-manager.js';
@@ -55,6 +56,10 @@ export interface SessionHostState {
   readonly runtimeFactory?: AgentRuntimeFactory;
   readonly bridgeRegistry: SessionBridgeRegistry;
   readonly acpProcessPool: AcpProcessPool;
+  readonly mcpMemoryTokens: McpMemoryTokenRegistry;
+  readonly unsubscribePoolEntryRemoved: () => void;
+  mcpMemoryEndpoint?: McpMemoryEndpointConfig;
+  readonly mcpMemoryBridgeScriptPath?: string;
   readonly nowFn: () => number;
   readonly enableBridgeFallbackToNative: boolean;
   readonly resolveModelFn?: ModelProfileResolver;
@@ -123,6 +128,10 @@ export function createSessionHostState(options: AgentSessionHostOptions): Sessio
       maxWarmProcesses: computeDefaultAcpPoolMaxProcesses(totalMemBytes),
       now: nowFn
     });
+  const mcpMemoryTokens = new McpMemoryTokenRegistry({ now: nowFn });
+  const unsubscribePoolEntryRemoved = acpProcessPool.onEntryRemoved((info) => {
+    mcpMemoryTokens.revokeForAgent(info.agentId, info.engineType);
+  });
 
   return {
     orchestrator: options.orchestrator,
@@ -143,6 +152,11 @@ export function createSessionHostState(options: AgentSessionHostOptions): Sessio
       nowFn
     }),
     acpProcessPool,
+    mcpMemoryTokens,
+    unsubscribePoolEntryRemoved,
+    ...(options.mcpMemoryBridgeScriptPath !== undefined
+      ? { mcpMemoryBridgeScriptPath: options.mcpMemoryBridgeScriptPath }
+      : {}),
     nowFn,
     enableBridgeFallbackToNative: options.enableBridgeFallbackToNative ?? true,
     resolveModelFn: options.resolveModel,

@@ -41,6 +41,10 @@ import type {
 } from '@fugue/protocol';
 import type { fetchProviderModels, ModelRegistry } from '@fugue/providers';
 import type { CloudConnector } from '../cloud-connector.js';
+import type {
+  McpMemoryEndpointConfig,
+  McpMemoryHttpHandlerDeps
+} from '../mcp-memory/index.js';
 import {
   OrchestratorValidationError,
   type StallWatchdog
@@ -84,6 +88,8 @@ export interface GatewaySessionController {
   clearAgentModelProfile?(agentId: string): void;
   evictBridgeSessions?(agentId: string): Promise<void> | void;
   getLiveAcpHandleOverlay?(agentId: string): LiveAcpHandleOverlay | undefined;
+  attachMcpMemoryEndpoint?(endpoint: McpMemoryEndpointConfig | undefined): void;
+  getMcpMemoryHostContext?(serverVersion?: string): McpMemoryHttpHandlerDeps;
   cleanupAgentSession?(agentId: string): Promise<void> | void;
   sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult>;
   resolveToolApproval(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult>;
@@ -198,6 +204,8 @@ export interface LocalDaemonGatewayOptions {
   lanHostOverride?: string;
   /** Optional app version string reported in redacted diagnostics bundles. */
   appVersion?: string;
+  /** Optional explicit JS/MJS daemon script path backing `--mcp-memory-bridge` stdio fallback. */
+  mcpMemoryBridgeScriptPath?: string;
 }
 
 export interface StartedDaemonGateway {

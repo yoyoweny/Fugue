@@ -311,6 +311,11 @@ export function buildDeltaCatchupHandoff(
     `[Fugue Cross-Engine Delta Catch-Up | mode=delta_catchup | turns ${fromTurn}..${toTurn} | ${params.fromEngine ?? 'other'} -> ${params.targetEngine}]`,
     `While this engine was paused after turn ${lastSyncedTurn}, the following turn(s) occurred in the shared conversation:`
   ];
+  if (params.memoryMcpMounted) {
+    sections.push(
+      'Full session history, archived tool outputs, and plan snapshots are queryable on demand via the `fugue-session-memory` MCP tools.'
+    );
+  }
   if (normalizedCard && normalizedCard.slot3_modifiedFilesLedger.length > 0) {
     const recentFiles = normalizedCard.slot3_modifiedFilesLedger
       .slice(-6)

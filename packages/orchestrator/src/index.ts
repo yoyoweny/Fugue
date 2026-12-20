@@ -252,6 +252,33 @@ export {
 } from './rpc/workspace-rpc.js';
 
 export {
+  MCP_MEMORY_BRIDGE_FLAG,
+  MCP_MEMORY_DEFAULT_PROTOCOL_VERSION,
+  MCP_MEMORY_HTTP_PATH,
+  MCP_MEMORY_SERVER_NAME,
+  MCP_MEMORY_TOKEN_PREFIX,
+  MCP_MEMORY_TOOL_DEFINITIONS,
+  McpMemoryTokenRegistry,
+  buildMemoryMcpServerSpec,
+  executeMcpMemoryTool,
+  handleMcpMemoryHttpRequest,
+  handleMcpMemoryJsonRpc,
+  resolveDefaultMcpBridgeScriptPath,
+  runMcpMemoryStdioBridge,
+  type BuildMemoryMcpServerSpecParams,
+  type IssueMcpMemoryTokenParams,
+  type IssuedMcpMemoryToken,
+  type McpMemoryEndpointConfig,
+  type McpMemoryHttpHandlerDeps,
+  type McpMemoryStdioBridgeOptions,
+  type McpMemoryTokenRegistryOptions,
+  type McpMemoryTokenScope,
+  type McpMemoryToolDeps,
+  type McpToolDefinition,
+  type McpToolExecutionResult
+} from './mcp-memory/index.js';
+
+export {
   createNodeIpcBrowserBridgeDriver,
   resolveConfiguredEmbeddingProvider,
   startLocalDaemonFromEnv,

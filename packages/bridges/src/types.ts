@@ -1,5 +1,6 @@
 import type {
   AcpAgentCapabilities,
+  AcpMcpServerSpec,
   AcpSessionConfigOption,
   AcpSessionModelInfo,
   AgentEngineType,
@@ -57,6 +58,7 @@ export interface AcpBridgeSessionStateUpdate {
   effectiveHandoff?: CrossEngineContextHandoff;
   promptDispatched?: boolean;
   warm?: boolean;
+  memoryMcpMounted?: boolean;
 }
 
 export interface AcpBridgeSessionDispatchHint {
@@ -73,7 +75,13 @@ export interface AcpBridgeSessionDispatchHint {
   /** Prefix prepended to prompt ONLY when `executionMode === 'plan'` and native `session/set_mode` is unavailable. */
   planModeFallbackPrefix?: string;
   /** Lazy fallback builder producing a `full_projection` handoff if `session/load`, warm reuse, or ACP falls back. */
-  buildFullProjectionFallback?: () => Promise<CrossEngineContextHandoff | undefined>;
+  buildFullProjectionFallback?: (
+    memoryMcpMounted?: boolean
+  ) => Promise<CrossEngineContextHandoff | undefined>;
+  /** Optional Phase U3 lazy resolver minting & building `mcpServers` for `session/new` and `session/load`. */
+  resolveMcpServers?: (
+    capabilities?: AcpAgentCapabilities
+  ) => AcpMcpServerSpec[] | Promise<AcpMcpServerSpec[]>;
   /** Callback notified whenever session ID, capabilities, models, modes, configOptions, or handoffMode change. */
   onSessionStateChanged?: (update: AcpBridgeSessionStateUpdate) => void;
 }

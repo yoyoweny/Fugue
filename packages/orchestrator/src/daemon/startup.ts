@@ -299,7 +299,8 @@ export async function startLocalDaemonFromEnv(
     defaultEmbeddingDim: activeEmbedder.dimensions,
     emitBeaconToStdout: overrides.emitBeaconToStdout ?? true,
     ...(overrides.beaconWriter !== undefined ? { beaconWriter: overrides.beaconWriter } : {}),
-    ...(overrides.sseHeartbeatMs !== undefined ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {})
+    ...(overrides.sseHeartbeatMs !== undefined ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}),
+    ...(overrides.mcpMemoryBridgeScriptPath !== undefined ? { mcpMemoryBridgeScriptPath: overrides.mcpMemoryBridgeScriptPath } : {})
   });
 
   gatewayRef = gateway;

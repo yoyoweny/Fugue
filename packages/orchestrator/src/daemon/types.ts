@@ -107,6 +107,8 @@ export interface StartLocalDaemonOverrides {
   browserDriver?: BrowserBridgeDriver;
   /** Optional home directory override for deterministic offline `skills.importExternal` tests. */
   skillsHomeDir?: string;
+  /** Optional explicit JS/MJS daemon script path backing `--mcp-memory-bridge` stdio fallback. */
+  mcpMemoryBridgeScriptPath?: string;
   /** Optional clock provider for deterministic tests. */
   now?: () => number;
 }

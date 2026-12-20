@@ -1,33 +1,19 @@
 import type { RuntimeKernelOptions } from '@fugue/core';
 import type {
-  AgentEngineType,
-  AgentInstanceSummary,
-  CanonicalMessage,
-  EventEnvelope,
-  ExecutionPermissionPolicy,
-  GeneralUserPreferences,
-  ReasoningEffortLevel,
-  Tier0AnchorStore,
-  TraceRecorder
+  AgentEngineType, AgentInstanceSummary, CanonicalMessage, EventEnvelope,
+  ExecutionPermissionPolicy, GeneralUserPreferences, ReasoningEffortLevel,
+  Tier0AnchorStore, TraceRecorder
 } from '@fugue/protocol';
 import type { InteractionRegistry } from '../interaction-registry.js';
+import type { AcpMemoryMountPlan } from '../mcp-memory/index.js';
 import {
-  OrchestratorNotFoundError,
-  OrchestratorValidationError,
-  type LocalWorkspaceOrchestrator
+  OrchestratorNotFoundError, OrchestratorValidationError, type LocalWorkspaceOrchestrator
 } from '../orchestrator.js';
 import {
-  classifyBridgeFailure,
-  createBridgeTranscriptAccumulator,
-  finalizeBridgeSessionTranscript,
-  hasSubstantiveBridgeAssistantOutput,
-  persistBridgeTurnHandleState,
-  planBridgeHandoffAndSessionHint,
-  recordBridgeTranscriptEvent,
-  resolveBridgeHandoffSummary,
-  streamBridgePrompt,
-  type BridgeTerminalStatus,
-  type PlannedBridgeDispatch
+  classifyBridgeFailure, createBridgeTranscriptAccumulator, finalizeBridgeSessionTranscript,
+  hasSubstantiveBridgeAssistantOutput, persistBridgeTurnHandleState, planBridgeHandoffAndSessionHint,
+  recordBridgeTranscriptEvent, resolveBridgeHandoffSummary, streamBridgePrompt,
+  type BridgeTerminalStatus, type PlannedBridgeDispatch
 } from './bridge-helpers.js';
 import type { SessionBridgeRegistry } from './bridge-registry.js';
 import { updateDeterministicStateCard } from './deterministic-state-card.js';
@@ -67,6 +53,10 @@ export interface BridgeDispatcherDeps {
     context: RunContext,
     nativeRun: NativeRun
   ) => Promise<AgentRunSummary>;
+  readonly planMemoryMcpMount?: (params: {
+    projectId: string; agentId: string; engineType: BridgedAgentEngineType;
+    workspaceRoot: string; shareCrossEngineMemory: boolean;
+  }) => Promise<AcpMemoryMountPlan>;
   readonly evictBridgeSessions?: (
     agentId: string,
     engineType?: BridgedAgentEngineType
@@ -220,7 +210,8 @@ export async function executeBridgeRun(
         effectiveReasoningEffort: deps.resolveEffectiveReasoningEffort(agent, params.reasoningEffort),
         getPermissionPolicy: deps.getPermissionPolicy, getGeneralPreferences: deps.getGeneralPreferences,
         loadStateCard: (pId, aId) => deps.anchors.loadStateCard?.(pId, aId) ?? Promise.resolve(undefined),
-        approvalHandler: bridgeApprovalHandler
+        approvalHandler: bridgeApprovalHandler,
+        ...(deps.planMemoryMcpMount !== undefined ? { planMemoryMcpMount: deps.planMemoryMcpMount } : {})
       });
 
       for await (const env of streamBridgePrompt(bridge, plannedDispatch.dispatchParams)) {

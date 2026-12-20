@@ -178,7 +178,14 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
     return renameWorkspaceProject(this.serviceDeps, projectId, name);
   }
   deleteProject(projectId: string): boolean {
-    return deleteWorkspaceProject(this.serviceDeps, projectId);
+    const projectAgents = this.store.listProjectAgents(projectId.trim());
+    const deleted = deleteWorkspaceProject(this.serviceDeps, projectId);
+    if (deleted) {
+      for (const agent of projectAgents) {
+        void this.notifyAgentWorkspaceChanged(agent.agentId);
+      }
+    }
+    return deleted;
   }
   async inspectProjectGit(projectId: string): Promise<ProjectInspectGitRpcResult> {
     return inspectWorkspaceProjectGit(this.serviceDeps, projectId);
@@ -224,7 +231,11 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
   }
   resetStaleAgentStates(): number { return resetStaleWorkspaceAgents(this.serviceDeps); }
   claimInterruptedAgents(): InterruptedAgentClaim[] { return claimInterruptedWorkspaceAgents(this.serviceDeps); }
-  deleteAgent(agentId: string): boolean { return deleteWorkspaceAgent(this.serviceDeps, agentId); }
+  deleteAgent(agentId: string): boolean {
+    const deleted = deleteWorkspaceAgent(this.serviceDeps, agentId);
+    if (deleted) void this.notifyAgentWorkspaceChanged(agentId.trim());
+    return deleted;
+  }
 
   async formOrUpdateCollabGroup(params: FormOrUpdateCollabGroupParams): Promise<CollabGroup> {
     return formOrUpdateCollabGroupRecord(this.serviceDeps, params);

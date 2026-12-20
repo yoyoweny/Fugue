@@ -126,6 +126,28 @@ export class GatewayAuthGuard {
     return isPrivateLanIpv4(ipv4);
   }
 
+  /**
+   * Strict loopback-only Host header validator for `/mcp/memory`.
+   * Rejects LAN private IPv4 hosts, `lanBoundPort`, and arbitrary hostnames even when LAN access is enabled.
+   */
+  validateLoopbackHostHeader(req: IncomingMessage): boolean {
+    const rawHost = req.headers.host;
+    if (!rawHost) {
+      return true;
+    }
+    const { boundPort } = this.cfg.getBoundPorts();
+    const host = rawHost.trim().toLowerCase();
+    const portSuffix = boundPort !== undefined ? `:${boundPort}` : '';
+    return (
+      host === `127.0.0.1${portSuffix}` ||
+      host === `localhost${portSuffix}` ||
+      host === `[::1]${portSuffix}` ||
+      host === '127.0.0.1' ||
+      host === 'localhost' ||
+      host === '[::1]'
+    );
+  }
+
   validateHostHeader(req: IncomingMessage): boolean {
     const rawHost = req.headers.host;
     if (!rawHost) {

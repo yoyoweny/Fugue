@@ -1,0 +1,293 @@
+import type { Readable, Writable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
+
+export const MCP_MEMORY_BRIDGE_FLAG = '--mcp-memory-bridge';
+
+const MAX_STDIO_LINE_BYTES = 1024 * 1024;
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+export interface McpMemoryStdioBridgeOptions {
+  readonly stdin?: Readable;
+  readonly stdout?: Writable;
+  readonly stderr?: Writable;
+  readonly env?: Record<string, string | undefined>;
+  readonly fetchImpl?: typeof fetch;
+  readonly requestTimeoutMs?: number;
+  readonly installSignalHandlers?: boolean;
+}
+
+function validateLoopbackMemoryUrl(rawUrl: string | undefined): string {
+  const trimmed = rawUrl?.trim() ?? '';
+  if (!trimmed) {
+    throw new Error('FUGUE_MCP_MEMORY_URL environment variable is required.');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('FUGUE_MCP_MEMORY_URL is not a valid URL.');
+  }
+  if (parsed.protocol !== 'http:') {
+    throw new Error('FUGUE_MCP_MEMORY_URL must use http:// loopback transport.');
+  }
+  if (!LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase())) {
+    throw new Error('FUGUE_MCP_MEMORY_URL must target loopback (127.0.0.1/localhost/[::1]).');
+  }
+  if (parsed.pathname !== '/mcp/memory') {
+    throw new Error('FUGUE_MCP_MEMORY_URL pathname must be /mcp/memory.');
+  }
+  return parsed.toString();
+}
+
+function extractJsonRpcId(parsed: unknown): string | number | null | undefined {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return undefined;
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (!('id' in rec) || rec['id'] === undefined) {
+    return undefined;
+  }
+  const id = rec['id'];
+  if (id === null || typeof id === 'string' || typeof id === 'number') {
+    return id;
+  }
+  return undefined;
+}
+
+/**
+ * Lightweight MCP stdio-to-loopback-HTTP JSON-RPC 2.0 relay invoked via
+ * `<daemon> --mcp-memory-bridge`.
+ *
+ * Security & Framing Guarantees:
+ * - Captures and immediately scrubs `FUGUE_MCP_MEMORY_TOKEN` from `process.env`.
+ * - Strictly refuses non-loopback `FUGUE_MCP_MEMORY_URL` targets.
+ * - Keeps `stdout` 100% pure newline-delimited JSON-RPC 2.0 frames (zero logs/warnings).
+ * - Never initializes SQLite or Gateway; exits cleanly on `stdin` EOF or termination signal.
+ */
+export async function runMcpMemoryStdioBridge(
+  options: McpMemoryStdioBridgeOptions = {}
+): Promise<void> {
+  const envSource = options.env ?? process.env;
+  const endpointUrl = validateLoopbackMemoryUrl(envSource['FUGUE_MCP_MEMORY_URL']);
+  const memoryToken = envSource['FUGUE_MCP_MEMORY_TOKEN']?.trim() ?? '';
+  if (!memoryToken) {
+    throw new Error('FUGUE_MCP_MEMORY_TOKEN environment variable is required.');
+  }
+
+  // Scrub token from process.env immediately after capture.
+  if (envSource === process.env) {
+    delete process.env.FUGUE_MCP_MEMORY_TOKEN;
+  }
+
+  const stdin = options.stdin ?? process.stdin;
+  const stdout = options.stdout ?? process.stdout;
+  const stderr = options.stderr ?? process.stderr;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const timeoutMs =
+    typeof options.requestTimeoutMs === 'number' &&
+    Number.isFinite(options.requestTimeoutMs) &&
+    options.requestTimeoutMs > 0
+      ? Math.floor(options.requestTimeoutMs)
+      : DEFAULT_REQUEST_TIMEOUT_MS;
+
+  const shutdownController = new AbortController();
+  let stopped = false;
+
+  const writeFrame = (payload: unknown): void => {
+    if (stopped) return;
+    stdout.write(`${JSON.stringify(payload)}\n`);
+  };
+
+  const forwardLine = async (rawLine: string): Promise<void> => {
+    const trimmed = rawLine.trim();
+    if (!trimmed || stopped) return;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      writeFrame({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error: invalid JSON on MCP stdio.' }
+      });
+      return;
+    }
+
+    const reqId = extractJsonRpcId(parsed);
+    const reqController = new AbortController();
+    const onShutdown = (): void => reqController.abort(shutdownController.signal.reason);
+    if (shutdownController.signal.aborted) {
+      return;
+    }
+    shutdownController.signal.addEventListener('abort', onShutdown, { once: true });
+    const timer = setTimeout(() => {
+      reqController.abort(new Error(`MCP memory HTTP request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    try {
+      const response = await fetchImpl(endpointUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${memoryToken}`
+        },
+        body: trimmed,
+        signal: reqController.signal
+      });
+
+      if (response.status === 202 || response.status === 204 || reqId === undefined) {
+        return;
+      }
+
+      const bodyText = await response.text();
+      if (!response.ok) {
+        if (reqId !== undefined) {
+          let errMsg = `HTTP ${response.status}`;
+          try {
+            const errJson = JSON.parse(bodyText) as { message?: string; error?: string };
+            if (typeof errJson.message === 'string' && errJson.message.length > 0) {
+              errMsg = `${errMsg}: ${errJson.message}`;
+            } else if (typeof errJson.error === 'string' && errJson.error.length > 0) {
+              errMsg = `${errMsg}: ${errJson.error}`;
+            }
+          } catch {
+            // Keep generic status text.
+          }
+          writeFrame({
+            jsonrpc: '2.0',
+            id: reqId,
+            error: { code: -32001, message: errMsg }
+          });
+        }
+        return;
+      }
+
+      const cleanBody = bodyText.trim();
+      if (!cleanBody) return;
+      try {
+        const respObj = JSON.parse(cleanBody);
+        writeFrame(respObj);
+      } catch {
+        if (reqId !== undefined) {
+          writeFrame({
+            jsonrpc: '2.0',
+            id: reqId,
+            error: { code: -32603, message: 'Daemon returned malformed JSON-RPC response.' }
+          });
+        }
+      }
+    } catch (err) {
+      if (stopped || shutdownController.signal.aborted) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      if (reqId !== undefined) {
+        writeFrame({
+          jsonrpc: '2.0',
+          id: reqId,
+          error: { code: -32001, message: `MCP memory relay error: ${detail}` }
+        });
+      } else {
+        stderr.write(`[fugue-mcp-memory-bridge] notification relay failed: ${detail}\n`);
+      }
+    } finally {
+      clearTimeout(timer);
+      shutdownController.signal.removeEventListener('abort', onShutdown);
+    }
+  };
+
+  let chain: Promise<void> = Promise.resolve();
+  const enqueueLine = (line: string): void => {
+    chain = chain.then(() => forwardLine(line)).catch((err: unknown) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      stderr.write(`[fugue-mcp-memory-bridge] unexpected frame error: ${detail}\n`);
+    });
+  };
+
+  await new Promise<void>((resolve) => {
+    const decoder = new StringDecoder('utf8');
+    let buffer = '';
+    let droppingOversizedLine = false;
+    let finished = false;
+
+    const finish = (): void => {
+      if (finished) return;
+      finished = true;
+      detachSignals?.();
+      resolve();
+    };
+
+    let detachSignals: (() => void) | undefined;
+    if (options.installSignalHandlers) {
+      const onSignal = (): void => {
+        stopped = true;
+        shutdownController.abort(new Error('MCP memory stdio bridge terminated'));
+        stdin.pause();
+        finish();
+      };
+      process.once('SIGINT', onSignal);
+      process.once('SIGTERM', onSignal);
+      detachSignals = () => {
+        process.removeListener('SIGINT', onSignal);
+        process.removeListener('SIGTERM', onSignal);
+      };
+    }
+
+    stdin.on('data', (chunk: Buffer | string) => {
+      if (stopped) return;
+      const piece = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+      if (droppingOversizedLine) {
+        const nlPos = piece.indexOf('\n');
+        if (nlPos === -1) return;
+        droppingOversizedLine = false;
+        buffer = piece.slice(nlPos + 1);
+      } else {
+        buffer += piece;
+      }
+      let nlIdx = buffer.indexOf('\n');
+      while (nlIdx !== -1) {
+        const line = buffer.slice(0, nlIdx);
+        buffer = buffer.slice(nlIdx + 1);
+        if (Buffer.byteLength(line, 'utf8') > MAX_STDIO_LINE_BYTES) {
+          writeFrame({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'MCP stdio frame exceeded 1 MiB limit.' }
+          });
+        } else {
+          enqueueLine(line);
+        }
+        nlIdx = buffer.indexOf('\n');
+      }
+      if (Buffer.byteLength(buffer, 'utf8') > MAX_STDIO_LINE_BYTES) {
+        buffer = '';
+        droppingOversizedLine = true;
+        writeFrame({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'MCP stdio frame exceeded 1 MiB limit.' }
+        });
+      }
+    });
+
+    stdin.on('end', () => {
+      const tail = droppingOversizedLine ? '' : `${buffer}${decoder.end()}`.trim();
+      buffer = '';
+      droppingOversizedLine = false;
+      if (tail.length > 0 && !stopped) {
+        enqueueLine(tail);
+      }
+      void chain.finally(finish);
+    });
+
+    stdin.on('error', () => {
+      stopped = true;
+      shutdownController.abort();
+      finish();
+    });
+
+    stdin.resume();
+  });
+}

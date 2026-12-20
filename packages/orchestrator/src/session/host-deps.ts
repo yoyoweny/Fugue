@@ -9,6 +9,7 @@ import {
   type ReasoningEffortLevel
 } from '@fugue/protocol';
 import type { PeerToolsHostBridge } from '../peer-tools.js';
+import { planAcpMemoryMcpMount } from '../mcp-memory/index.js';
 import type { AutoResumeDeps } from './auto-resume.js';
 import { executeBridgeRun } from './bridge-dispatcher.js';
 import { resolveAllowedClearanceTiersForAgent } from './clearance-guard.js';
@@ -198,7 +199,9 @@ export function createSessionHostCoordinator(
             resolveEffectiveReasoningEffort: resolveEffort,
             prepareNativeRun: (c, fb) => prepareNativeRun(nativeDeps, c, fb),
             executeNativeRun: (c, nr) => executeNativeRun(nativeDeps, c, nr),
+            planMemoryMcpMount: (mountParams) => planAcpMemoryMcpMount(state, mountParams),
             evictBridgeSessions: async (agentId, targetEngine) => {
+              state.mcpMemoryTokens.revokeForAgent(agentId, targetEngine);
               await state.acpProcessPool.evict(agentId, targetEngine).catch(() => undefined);
               await state.bridgeRegistry.evictAgentSessions(agentId, targetEngine);
             }
@@ -263,6 +266,7 @@ export function createSessionHostCoordinator(
       resolveAllowedTiers,
       resolveEffectiveReasoningEffort: resolveEffort,
       evictBridgeSessions: async (agentId: string) => {
+        state.mcpMemoryTokens.revokeForAgent(agentId);
         await state.acpProcessPool.evict(agentId);
         await state.bridgeRegistry.evictAgentSessions(agentId);
       }
