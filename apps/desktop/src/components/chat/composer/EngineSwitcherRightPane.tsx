@@ -192,8 +192,8 @@ export function EngineSwitcherRightPane({
                           ? (activeAcpConfigOptions?.[opt.id] ?? opt.currentValue)
                           : opt.currentValue;
                       const targetModelId =
-                        previewLocalAgent.models[0]?.modelId ||
                         previewLocalAgent.defaultModel ||
+                        previewLocalAgent.models[0]?.modelId ||
                         previewLocalAgent.key;
                       return (
                         <div key={opt.id} className="flex flex-col gap-1">

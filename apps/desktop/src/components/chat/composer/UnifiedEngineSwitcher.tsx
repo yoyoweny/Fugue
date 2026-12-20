@@ -268,8 +268,8 @@ export function UnifiedEngineSwitcher({
                     if (agent.ready) {
                       const nextModel =
                         (effectiveEngineType === agent.key && effectiveModelId) ||
-                        agent.models[0]?.modelId ||
                         agent.defaultModel ||
+                        agent.models[0]?.modelId ||
                         agent.key;
                       onSelectEngineModel(agent.key, nextModel);
                       setOpen(false);

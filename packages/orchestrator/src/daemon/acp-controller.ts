@@ -139,7 +139,9 @@ export function createDaemonAcpController(deps: {
   const resolveStaleDescriptor = async (id: string): Promise<AcpAgentDescriptor | undefined> => {
     if (isRemovingAgent(id)) return undefined;
     const latest = deps.runtimeSettings.getStoredAcpAgent(id);
-    return latest ? toAcpAgentDescriptor(latest, false) : undefined;
+    if (!latest) return undefined;
+    const desc = await toAcpAgentDescriptor(latest, false);
+    return isRemovingAgent(id) || !deps.runtimeSettings.getStoredAcpAgent(id) ? undefined : desc;
   };
   const isProbeStale = (id: string, gen: number): boolean =>
     isRemovingAgent(id) || getProbeGen(id) !== gen || !deps.runtimeSettings.getStoredAcpAgent(id);
@@ -333,6 +335,7 @@ export function createDaemonAcpController(deps: {
         if (staleAfterUnreg) return staleAfterUnreg;
         throwIfRemoved();
         const descriptor = await toAcpAgentDescriptor(saved, false);
+        throwIfRemoved();
         deps.onCapabilitiesChanged();
         return descriptor;
       }
@@ -350,11 +353,13 @@ export function createDaemonAcpController(deps: {
         if (staleAfterProbe) return staleAfterProbe;
         throwIfRemoved();
         const descriptor = await toAcpAgentDescriptor(saved, false);
+        throwIfRemoved();
         deps.onCapabilitiesChanged();
         return descriptor;
       }
       throwIfRemoved();
       const descriptor = await toAcpAgentDescriptor(saved, false);
+      throwIfRemoved();
       deps.onCapabilitiesChanged();
       return descriptor;
     },

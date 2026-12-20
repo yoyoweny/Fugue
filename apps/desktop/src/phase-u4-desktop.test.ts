@@ -2687,20 +2687,37 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
         }
       ]
     }));
+    const runListAcpSpy = vi.fn(async () => runAcpPromise);
     r15Internal.client = {
-      listAcpAgents: vi.fn(async () => runAcpPromise),
+      listAcpAgents: runListAcpSpy,
       removeCustomAcpAgent: vi.fn(async () => ({ ok: true, id: 'race-del' })),
-      getSessionHistory: vi.fn(async () => ({ messages: [] })),
+      getSessionHistory: vi.fn(async () => ({
+        messages: [],
+        inspectorTurns: [],
+        pendingApprovals: [],
+        latestSeq: 50
+      })),
       getWorkspaceGitDiff: vi.fn(async () => ({ files: [], totalAdded: 0, totalDeleted: 0 }))
     };
     r15Internal.ingestEnvelope({
       seq: 50,
       projectId: 'proj-r15',
       agentId: 'ag-r15-stream',
-      type: 'run.completed',
+      runId: 'run-r15',
       timestamp: Date.now(),
-      payload: { runId: 'run-r15', status: 'completed' }
+      payload: {
+        type: 'run.finished',
+        status: 'completed',
+        totalUsage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0
+        }
+      }
     });
+    expect(runListAcpSpy).toHaveBeenCalledTimes(1);
+    expect(runListAcpSpy).toHaveBeenCalledWith({ probeNow: false });
     await r15Store.removeCustomAcpAgent('race-del');
     resolveRunAcp({ agents: [...makeAcpAgents(), r15CustomB] });
     await Promise.resolve();
@@ -2765,5 +2782,153 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       })
     );
     expect(liveDshRightHtml).toMatch(/data-testid="switcher-model-deepseek-v3\.2"[^>]*bg-\[var\(--surface-active\)\]/);
+
+    // 13. R16 P1-2 + P2-4: Convergent ACP refresh on different-agent concurrent mutations, non-swallowing real errors, canonical fallback engineType, and defaultModel priority over models[0]!
+    const r16Store = new WorkbenchStore();
+    const r16Internal = r16Store as unknown as {
+      setState: (updater: (prev: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+      client: unknown;
+    };
+    const r16AgentA: AcpAgentDescriptor = { ...freshCustomDesc, id: 'conv-a', engineType: 'acp:custom:conv-a', displayName: 'Conv A' };
+    const r16AgentB: AcpAgentDescriptor = { ...freshCustomDesc, id: 'conv-b', engineType: 'acp:custom:conv-b', displayName: 'Conv B' };
+    let resolveCfgA!: (v: { agent: AcpAgentDescriptor }) => void;
+    const cfgAPromise = new Promise<{ agent: AcpAgentDescriptor }>((res) => { resolveCfgA = res; });
+    let rejectNetErr!: (e: Error) => void;
+    const netErrPromise = new Promise<{ agent: AcpAgentDescriptor }>((_, rej) => { rejectNetErr = rej; });
+    let rejectConcRm!: (e: Error) => void;
+    const concRmPromise = new Promise<{ agent: AcpAgentDescriptor }>((_, rej) => { rejectConcRm = rej; });
+    const convListAcpSpy = vi.fn(async () => ({ agents: [...makeAcpAgents(), r16AgentA] }));
+
+    r16Internal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      acpAgents: [...makeAcpAgents(), r16AgentB]
+    }));
+    r16Internal.client = {
+      configureAcpAgent: vi.fn()
+        .mockImplementationOnce(async () => cfgAPromise)
+        .mockImplementationOnce(async () => netErrPromise)
+        .mockImplementationOnce(async () => concRmPromise),
+      removeCustomAcpAgent: vi.fn(async (id: string) => ({ ok: true, id })),
+      listAcpAgents: convListAcpSpy
+    };
+
+    // 13a. Different-agent concurrent `configureAcpAgent(conv-a)` + `removeCustomAcpAgent(conv-b)` triggers convergent refresh and converges UI to `{conv-a}` (without `conv-b`)
+    const cfgAP = r16Store.configureAcpAgent({ id: 'conv-a', presetId: 'custom', command: 'conv-a-cli', enabled: true });
+    expect(await r16Store.removeCustomAcpAgent('conv-b')).toBe(true);
+    resolveCfgA({ agent: r16AgentA });
+    await cfgAP;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(convListAcpSpy).toHaveBeenCalledWith({ probeNow: false });
+    expect(r16Store.getSnapshot().acpAgents.some((a) => a.id === 'conv-a')).toBe(true);
+    expect(r16Store.getSnapshot().acpAgents.some((a) => a.id === 'conv-b')).toBe(false);
+
+    // 13b. Real network/daemon error during concurrent mutation is NEVER swallowed
+    const netErrP = r16Store.configureAcpAgent({ id: 'net-fail', presetId: 'custom', command: 'net-cli', enabled: true });
+    await r16Store.removeCustomAcpAgent('conv-b');
+    rejectNetErr(new Error('ECONNREFUSED'));
+    await expect(netErrP).rejects.toThrow(/ECONNREFUSED/);
+
+    // 13c. Superseded `concurrently removed` catch builds canonical `engineType` (never `acp:custom:acp:custom:...`)
+    const concRmP = r16Store.configureAcpAgent({ id: 'acp:custom:dup-check', presetId: 'custom', command: 'dup-cli', enabled: true });
+    await r16Store.removeCustomAcpAgent('dup-check');
+    rejectConcRm(new Error('ACP agent "dup-check" was concurrently removed.'));
+    const fallbackDesc = await concRmP;
+    expect(fallbackDesc.engineType).toBe('acp:custom:dup-check');
+    r16Store.dispose();
+
+    // 13d. P2-4: `UnifiedEngineSwitcher` left-column click & `EngineSwitcherRightPane` config-option click prioritize `defaultModel` over `models[0]`
+    const onSelectLocalDefault = vi.fn();
+    const defaultModelAgents = makeAcpAgents({
+      'claude-code': {
+        enabled: true,
+        available: true,
+        healthStatus: 'ready',
+        defaultModel: 'claude-opus-4-1',
+        discoveredModels: [
+          { modelId: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' },
+          { modelId: 'claude-opus-4-1', name: 'Claude Opus 4.1' }
+        ]
+      }
+    });
+    const localDefaultSwitcher = mountSwitcher({
+      locale: 'en',
+      m: getMessages('en'),
+      effectiveEngineType: 'native',
+      effectiveModelId: 'gpt-5',
+      acpAgents: defaultModelAgents,
+      enabledBridges: [],
+      enabledModels: directModels,
+      models: [],
+      activeRemoteTarget: null,
+      thinkingCapability: { mode: 'none', efforts: [] },
+      validEffortValue: 'default',
+      availableEffortOptions: [],
+      onSelectEngineModel: onSelectLocalDefault,
+      onOpenSettings: vi.fn()
+    });
+    (findByTestId(localDefaultSwitcher.renderTree(), 'unified-engine-switcher-trigger')!.props.onClick as () => void)();
+    (findByTestId(localDefaultSwitcher.renderTree(), 'switcher-engine-claude-code')!.props.onClick as () => void)();
+    expect(onSelectLocalDefault).toHaveBeenCalledTimes(1);
+    expect(onSelectLocalDefault).toHaveBeenCalledWith('acp:claude-code', 'claude-opus-4-1');
+
+    const onSelectConfigDefault = vi.fn();
+    const rightPaneTree = EngineSwitcherRightPane({
+      paneRef: { current: null },
+      locale: 'en',
+      m: getMessages('en'),
+      hoveredKey: 'acp:claude-code',
+      effectiveEngineType: 'native',
+      effectiveModelId: 'gpt-5',
+      previewLocalAgent: {
+        key: 'acp:claude-code',
+        id: 'claude-code',
+        displayName: 'Claude Code',
+        command: 'claude',
+        ready: true,
+        status: 'available',
+        quotaExhausted: false,
+        defaultModel: 'claude-opus-4-1',
+        models: [
+          { modelId: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' },
+          { modelId: 'claude-opus-4-1', name: 'Claude Opus 4.1' }
+        ],
+        configOptions: [
+          {
+            id: 'reasoning_effort',
+            name: 'Reasoning',
+            category: 'thought_level',
+            currentValue: 'medium',
+            options: [
+              { value: 'medium', name: 'Medium' },
+              { value: 'high', name: 'High' }
+            ]
+          }
+        ]
+      },
+      directGroups: [],
+      remoteItems: [],
+      activeRemoteTarget: null,
+      thinkingCapability: { mode: 'none', efforts: [] },
+      validEffortValue: 'default',
+      availableEffortOptions: [],
+      onSelectEngineModel: vi.fn(),
+      onSelectAcpConfigOption: onSelectConfigDefault,
+      onOpenSettings: vi.fn(),
+      onClose: vi.fn(),
+      onKeyDown: vi.fn()
+    });
+    const configHighBtn = findByTestId(rightPaneTree, 'switcher-config-reasoning_effort-high');
+    expect(configHighBtn).toBeDefined();
+    (configHighBtn!.props.onClick as () => void)();
+    expect(onSelectConfigDefault).toHaveBeenCalledTimes(1);
+    expect(onSelectConfigDefault).toHaveBeenCalledWith(
+      'acp:claude-code',
+      'reasoning_effort',
+      'high',
+      'thought_level',
+      'claude-opus-4-1'
+    );
   });
 });

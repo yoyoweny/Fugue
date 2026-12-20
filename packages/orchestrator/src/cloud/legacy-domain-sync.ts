@@ -91,6 +91,12 @@ export async function runLegacyDomainSync(
   };
 
   for (const domain of ALL_CLOUD_SYNC_DOMAINS) {
+    if (
+      domain === 'providers_and_models' &&
+      ctx.snapshotCtx.providerVault.getVaultState() !== 'ready'
+    ) {
+      continue;
+    }
     const remoteEntry = decryptedByDomain.get(domain);
     const localRev = nextRevisions[domain] ?? 0;
     let baseRevision = localRev;

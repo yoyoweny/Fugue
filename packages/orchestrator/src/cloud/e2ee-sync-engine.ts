@@ -372,26 +372,27 @@ export class CloudE2eeSyncEngine {
       const allSeqs = [...items.map((i) => i.seq), ...events.map((e) => e.seq)].filter(
         (s): s is number => typeof s === 'number' && Number.isSafeInteger(s)
       );
-      const minIncomingSeq = allSeqs.length > 0 ? Math.min(...allSeqs) : undefined;
+      const uniqueSeqs = [...new Set(allSeqs)].sort((a, b) => a - b);
+      const minSeq = uniqueSeqs[0];
+      const maxSeq = uniqueSeqs[uniqueSeqs.length - 1];
+      const hasInternalGap = uniqueSeqs.some((seq, i) => i > 0 && seq > uniqueSeqs[i - 1]! + 1);
       const { hasRetryableFailure } = await this.applyBatch(items, events);
       if (hasRetryableFailure) {
         this.deps.setLastError('CLOUD_SYNC_RETRYABLE_PROVIDER_WRITE_FAILED');
         await this.persistDeltaSyncMetadata();
         return;
       }
-      if (
-        (minIncomingSeq !== undefined && minIncomingSeq > meta.syncCursorSeq + 1) ||
-        (allSeqs.length === 0 && frame.latestSeq > meta.syncCursorSeq)
-      ) {
-        await this.pullAndApplyDeltasInternal().catch((err) => {
-          this.deps.setLastError(err instanceof Error ? err.message : String(err));
-        });
+      const hasGap =
+        (minSeq !== undefined && minSeq > meta.syncCursorSeq + 1) ||
+        hasInternalGap ||
+        (maxSeq !== undefined && typeof frame.latestSeq === 'number' && maxSeq < frame.latestSeq) ||
+        (uniqueSeqs.length === 0 && typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq);
+      if (hasGap) {
+        await this.pullAndApplyDeltasInternal().catch((err) => { this.deps.setLastError(err instanceof Error ? err.message : String(err)); });
       } else if (typeof frame.latestSeq === 'number' && frame.latestSeq > meta.syncCursorSeq) {
         meta.syncCursorSeq = frame.latestSeq;
       }
       await this.persistDeltaSyncMetadata();
-    }).catch((err) => {
-      this.deps.setLastError(err instanceof Error ? err.message : String(err));
-    });
+    }).catch((err) => { this.deps.setLastError(err instanceof Error ? err.message : String(err)); });
   }
 }

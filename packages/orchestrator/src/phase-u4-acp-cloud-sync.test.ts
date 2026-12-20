@@ -50,6 +50,7 @@ import {
 import { CloudE2eeSyncEngine } from './cloud/e2ee-sync-engine.js';
 import type { CloudHttpClient } from './cloud/http-client.js';
 import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domain-snapshot.js';
+import { runLegacyDomainSync } from './cloud/legacy-domain-sync.js';
 import { CloudStateStore } from './cloud/state-store.js';
 import { computePayloadDigest } from './cloud/types.js';
 import { createDaemonAcpController } from './daemon/acp-controller.js';
@@ -6919,6 +6920,213 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         p24Host.close();
         p24Orch.close();
       }
+
+      // 35. R16 P1-3: `runLegacyDomainSync` skips `providers_and_models` completely when vault is locked or corrupt (prevents cloud credential wipe!)
+      for (const [label, badVault] of [['locked', lockedVault], ['corrupt', corruptVault]] as const) {
+        const legState = new CloudStateStore(join(root, `r16-leg-${label}.json`), 'https://cloud.example.test', () => 930_000);
+        const pushedDomains: string[] = [];
+        const legHttp = {
+          requestJson: async <T,>(req: { path: string; method: string; body?: unknown }): Promise<T> => {
+            if (req.path === '/v1/sync' && req.method === 'GET') {
+              return { items: {} } as unknown as T;
+            }
+            if (req.path === '/v1/sync' && req.method === 'POST') {
+              const body = req.body as { domain: string };
+              pushedDomains.push(body.domain);
+              return { ok: true, revision: 1 } as unknown as T;
+            }
+            throw new Error(`Unexpected legacy path: ${req.method} ${req.path}`);
+          }
+        } as unknown as CloudHttpClient;
+        const legRes = await runLegacyDomainSync({
+          stateStore: legState,
+          httpClient: legHttp,
+          snapshotCtx: {
+            orchestrator: orch,
+            providerVault: badVault,
+            runtimeSettings: settings,
+            skillsManager: skills
+          },
+          outbox: {
+            pendingItemOutbox: new Map(),
+            pendingEventOutbox: [],
+            pendingOutboxEventIds: new Set()
+          },
+          getUnlockedE2ee: () => ({
+            passphrase: 'r15-frame-pass',
+            key: r15Key.key,
+            kdfSaltBase64: r15Key.kdfSaltBase64,
+            keyFingerprint: r15Key.keyFingerprint
+          }),
+          setUnlockedE2ee: () => {},
+          setLastError: () => {},
+          buildStatusSnapshot: async () => ({
+            connected: true,
+            authenticated: true,
+            syncEnabled: true,
+            e2eeUnlocked: true,
+            hostRelayEnabled: false,
+            onlineDevices: []
+          }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+        });
+        expect(pushedDomains).not.toContain('providers_and_models');
+        expect(legRes.syncedDomains).not.toContain('providers_and_models');
+        expect(pushedDomains).toContain('preferences');
+      }
+
+      // 36. R16 P2-1: `handleIncomingSyncDeltaFrame` backfills BOTH trailing gaps AND internal seq gaps via `/v1/delta/pull`, while contiguous frames skip pull!
+      const mkGapItem = (seq: number, keyId: string, apiKey: string) => ({
+        seq,
+        itemKind: 'provider' as const,
+        itemKey: keyId,
+        calibratedTsMs: 940_000 + seq,
+        deviceId: 'dev-remote-r16',
+        envelope: encryptE2eeEnvelope({
+          payload: { provider: 'openai-compat', apiKey },
+          key: r15Key.key,
+          kdfSaltBase64: r15Key.kdfSaltBase64,
+          keyFingerprint: r15Key.keyFingerprint,
+          revision: 1,
+          deviceId: 'dev-remote-r16',
+          now: 940_000 + seq
+        })
+      });
+      const gapItem1 = mkGapItem(1, 'gap-p1', 'sk-r16-gap-1');
+      const gapItem2 = mkGapItem(2, 'gap-p2', 'sk-r16-gap-2');
+      const gapItem3 = mkGapItem(3, 'gap-p3', 'sk-r16-gap-3');
+      const runGapCase = async (
+        label: string,
+        frameItems: Array<ReturnType<typeof mkGapItem>>,
+        latestSeq: number
+      ) => {
+        const gDir = join(root, `r16-gap-${label}`);
+        await mkdir(gDir, { recursive: true });
+        const gVault = new LocalProviderVault({ dataDir: gDir });
+        const gState = new CloudStateStore(join(gDir, 'cloud.json'), 'https://cloud.example.test', () => 940_000);
+        let pullCalls = 0;
+        const gHttp = {
+          safeGetCloudSession: () => ({ userId: 'u1', accessToken: 'tok', email: 'u@example.test', provider: 'email' as const, expiresAt: Date.now() + 60_000 }),
+          calibrateClock: async () => 0,
+          requestJson: async <T,>(req: { path: string }): Promise<T> => {
+            if (req.path.startsWith('/v1/delta/pull')) {
+              pullCalls += 1;
+              return {
+                latestSeq: 3,
+                hasMore: false,
+                items: [gapItem1, gapItem2, gapItem3],
+                events: []
+              } as unknown as T;
+            }
+            throw new Error(`Unexpected gap path: ${req.path}`);
+          }
+        } as unknown as CloudHttpClient;
+        const gEngine = new CloudE2eeSyncEngine({
+          orchestrator: orch,
+          providerVault: gVault,
+          runtimeSettings: settings,
+          skillsManager: skills,
+          stateStore: gState,
+          httpClient: gHttp,
+          isClosed: () => false,
+          setLastError: () => {},
+          ensureRelayConnected: async () => {},
+          buildStatusSnapshot: async () => ({
+            connected: true, authenticated: true, syncEnabled: true, e2eeUnlocked: true, hostRelayEnabled: false, onlineDevices: []
+          }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+        });
+        (gEngine as unknown as { unlockedE2ee: unknown }).unlockedE2ee = {
+          passphrase: 'r15-frame-pass',
+          key: r15Key.key,
+          kdfSaltBase64: r15Key.kdfSaltBase64,
+          keyFingerprint: r15Key.keyFingerprint
+        };
+        gEngine.handleIncomingSyncDeltaFrame({
+          type: 'sync.delta',
+          sourceDeviceId: 'dev-remote-r16',
+          latestSeq,
+          serverTimeMs: 940_010,
+          items: frameItems,
+          events: []
+        });
+        await (gEngine as unknown as { syncQueue: Promise<void> }).syncQueue;
+        return { pullCalls, cursor: gState.current.syncCursorSeq, accounts: gVault.exportSyncCredentials().accounts };
+      };
+      // 36a: Trailing gap (seq 1 received, latestSeq 3) -> triggers pull & backfills seq 2 + seq 3
+      const trailRes = await runGapCase('trailing', [gapItem1], 3);
+      expect(trailRes.pullCalls).toBe(1);
+      expect(trailRes.cursor).toBe(3);
+      expect(trailRes.accounts['gap-p2']?.apiKey).toBe('sk-r16-gap-2');
+      expect(trailRes.accounts['gap-p3']?.apiKey).toBe('sk-r16-gap-3');
+      // 36b: Internal gap (seq 1 & seq 3 received, seq 2 missing) -> triggers pull & backfills seq 2
+      const internalRes = await runGapCase('internal', [gapItem1, gapItem3], 3);
+      expect(internalRes.pullCalls).toBe(1);
+      expect(internalRes.cursor).toBe(3);
+      expect(internalRes.accounts['gap-p2']?.apiKey).toBe('sk-r16-gap-2');
+      // 36c: Contiguous frame (seq 1 & seq 2, latestSeq 2) -> skips pull and advances cursor
+      const contigRes = await runGapCase('contiguous', [gapItem1, gapItem2], 2);
+      expect(contigRes.pullCalls).toBe(0);
+      expect(contigRes.cursor).toBe(2);
+
+      // 37. R16 P2-3: Disk reload rejects non-string `id` and non-string `engineType` entries in `runtime-settings.json`
+      await writeFile(
+        join(root, 'r16-non-string-fields.json'),
+        JSON.stringify({
+          version: 1,
+          acpAgents: {
+            'num-id': { id: 123, command: 'evil-num', enabled: true },
+            'bool-eng': { id: 'bool-eng', engineType: true, command: 'evil-bool', enabled: true },
+            'obj-eng': { id: 'obj-eng', engineType: { x: 1 }, command: 'evil-obj', enabled: true }
+          }
+        }),
+        'utf8'
+      );
+      const r16Reloaded = new RuntimeSettingsStore({ dataDir: root, filePath: 'r16-non-string-fields.json' });
+      expect(r16Reloaded.getStoredAcpAgent('num-id')).toBeUndefined();
+      expect(r16Reloaded.getStoredAcpAgent('123')).toBeUndefined();
+      expect(r16Reloaded.getStoredAcpAgent('bool-eng')).toBeUndefined();
+      expect(r16Reloaded.getStoredAcpAgent('obj-eng')).toBeUndefined();
+
+      // 38. R16 P2-2: Concurrent `removeCustomAgent` during `await toAcpAgentDescriptor(saved, false)` throws `/concurrently removed/i` (zero ghost return!)
+      const r16DescSettings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r16-desc-race.json' });
+      let markInDesc!: () => void;
+      const inDescPromise = new Promise<void>((r) => { markInDesc = r; });
+      let releaseDesc!: () => void;
+      const descGate = new Promise<void>((r) => { releaseDesc = r; });
+      const origProbeBridge = host.probeBridgeStatus.bind(host);
+      const r16DescHostProxy = new Proxy(host, {
+        get(target, prop, receiver) {
+          if (prop === 'probeBridgeStatus') {
+            return async (engineType: string, probeNow?: boolean) => {
+              if (engineType === 'acp:custom:mid-desc') {
+                markInDesc();
+                await descGate;
+              }
+              return origProbeBridge(engineType as Parameters<typeof origProbeBridge>[0], probeNow);
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === 'function' ? val.bind(target) : val;
+        }
+      });
+      const r16DescCtrl = createDaemonAcpController({
+        runtimeSettings: r16DescSettings,
+        sessionHost: r16DescHostProxy,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {}
+      });
+      const midDescP = r16DescCtrl.configureAgent({
+        id: 'mid-desc',
+        presetId: 'custom',
+        displayName: 'Mid Desc',
+        enabled: true,
+        command: 'mid-desc-cli',
+        probeNow: false
+      });
+      await inDescPromise;
+      await r16DescCtrl.removeCustomAgent('mid-desc');
+      releaseDesc();
+      await expect(midDescP).rejects.toThrow(/concurrently removed/i);
+      expect(r16DescSettings.getStoredAcpAgent('mid-desc')).toBeUndefined();
     } finally {
       host.close();
       orch.close();

@@ -80,11 +80,13 @@ export function normalizeStoredAcpAgent(
     return undefined;
   }
   const obj = raw as Record<string, unknown>;
+  if (obj.id !== undefined && typeof obj.id !== 'string') return undefined;
+  if (obj.engineType !== undefined && typeof obj.engineType !== 'string') return undefined;
+  if (obj.presetId !== undefined && typeof obj.presetId !== 'string') return undefined;
   const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
   const rawEngine = typeof obj.engineType === 'string' ? obj.engineType.trim() : '';
   const rawPresetId = typeof obj.presetId === 'string' ? obj.presetId.trim() : '';
   const rawKey = typeof expectedKey === 'string' ? expectedKey.trim() : '';
-  if (obj.presetId !== undefined && typeof obj.presetId !== 'string') return undefined;
   if (rawPresetId && rawPresetId !== 'custom' && !getAcpPresetSpec(rawPresetId)) return undefined;
   if (rawEngine && !isAcpEngineType(rawEngine)) return undefined;
 
