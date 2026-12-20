@@ -95,6 +95,7 @@ export class WorkbenchStoreBase {
       getState: () => this.state,
       setState: (updater) => this.setState(updater),
       setStateSilent: (next) => {
+        if (this.disposed) return;
         this.state = next;
       },
       getClient: () => this.client,
@@ -227,6 +228,8 @@ export class WorkbenchStoreBase {
     }
     this.disposed = true;
     this.acpMutationEpoch += 1;
+    this.client = undefined;
+    this.listeners.clear();
     if (this.snapshotSaveTimer !== undefined) {
       clearTimeout(this.snapshotSaveTimer);
       this.snapshotSaveTimer = undefined;
@@ -320,6 +323,9 @@ export class WorkbenchStoreBase {
   }
 
   protected setState(updater: (prev: WorkbenchState) => WorkbenchState): void {
+    if (this.disposed) {
+      return;
+    }
     const prev = this.state;
     let next = updater(prev);
     if (next === prev) {

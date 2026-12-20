@@ -315,7 +315,7 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
     let shouldHydrateAfterSwitch: AgentInstanceSummary | undefined;
     try {
       const updated = await client.updateAgentConfig(rpcParams);
-      if (updateConfigSeqByAgent.get(agentId) !== reqSeq || ctx.isDisposed()) return;
+      if (updateConfigSeqByAgent.get(agentId) !== reqSeq || ctx.isDisposed() || ctx.getClient() !== client) return;
       let syncedEffortMap: Record<string, ReasoningEffortLevel> | undefined;
       ctx.setState((prev) => {
         let nextEffort = prev.reasoningEffortByAgent;
@@ -332,7 +332,7 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
       if (syncedEffortMap !== undefined) writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(syncedEffortMap));
       if (switchedEngine && updated.engineType !== 'native') shouldHydrateAfterSwitch = updated;
     } catch (err) {
-      if (updateConfigSeqByAgent.get(agentId) === reqSeq && !ctx.isDisposed()) {
+      if (updateConfigSeqByAgent.get(agentId) === reqSeq && !ctx.isDisposed() && ctx.getClient() === client) {
         let rolledBackEffortMap: Record<string, ReasoningEffortLevel> | undefined;
         let rolledBackLastEngine = false;
         ctx.setState((prev) => {

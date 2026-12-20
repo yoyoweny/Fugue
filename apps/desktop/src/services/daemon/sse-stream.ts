@@ -134,6 +134,10 @@ export function openSseSubscription(
           headers,
           signal: controller.signal
         });
+        if (closed) {
+          void response.body?.cancel?.().catch(() => undefined);
+          return;
+        }
 
         if (!response.ok) {
           // Graceful backward-compat fallback if an older daemon does not support `scope=all`.
@@ -149,6 +153,9 @@ export function openSseSubscription(
             response,
             `Local engine event stream subscription failed for ${streamDesc}`
           );
+          if (closed) {
+            return;
+          }
           options.onStatusChange?.('error');
           options.onError?.(httpErr);
           // Non-retryable auth/client errors stop immediately.
@@ -205,6 +212,9 @@ export function openSseSubscription(
             armStaleWatchdog();
             const { value, done: streamDone } = await reader.read();
             clearStaleTimer();
+            if (closed) {
+              break;
+            }
             if (streamDone) {
               streamFinishedNormally = true;
               break;
@@ -230,9 +240,11 @@ export function openSseSubscription(
         }
 
         // Flush final decoder bytes and any complete trailing SSE frame.
-        buffer += decoder.decode();
-        if (buffer.trim().length > 0) {
-          processSseChunk(buffer, true, state, options.onEnvelope);
+        if (!closed) {
+          buffer += decoder.decode();
+          if (buffer.trim().length > 0) {
+            processSseChunk(buffer, true, state, options.onEnvelope);
+          }
         }
 
         if (closed || !autoReconnect) {

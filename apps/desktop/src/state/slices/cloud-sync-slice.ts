@@ -24,6 +24,10 @@ export {
 
 const PLACEHOLDER_CLOUD_SERVER_URL = defaultCloudConnectionStatus().serverUrl;
 
+function isStaleCloudCall(ctx: WorkbenchStoreContext, wasLive: boolean, client: unknown): boolean {
+  return ctx.isDisposed() || (wasLive && ctx.getClient() !== client);
+}
+
 export async function refreshCloudStatus(
   ctx: WorkbenchStoreContext
 ): Promise<CloudConnectionStatus> {
@@ -31,6 +35,7 @@ export async function refreshCloudStatus(
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
     const res = await client.getCloudStatus();
+    if (ctx.isDisposed() || ctx.getClient() !== client) return res.status;
     ctx.setState((prev) => ({
       ...prev,
       cloudStatus: res.status
@@ -62,8 +67,9 @@ export async function verifyCloudEmail(
 ): Promise<CloudConnectionStatus> {
   const state = ctx.getState();
   const client = ctx.getClient();
+  const isLive = state.connectionMode === 'live' && Boolean(client);
   let status: CloudConnectionStatus;
-  if (state.connectionMode === 'live' && client) {
+  if (isLive && client) {
     const res = await client.verifyCloudEmail(params);
     status = res.status;
   } else {
@@ -83,6 +89,7 @@ export async function verifyCloudEmail(
       error: undefined
     };
   }
+  if (isStaleCloudCall(ctx, isLive, client)) return status;
   ctx.setState((prev) => ({
     ...prev,
     cloudStatus: status
@@ -113,8 +120,9 @@ export async function completeCloudOAuth(
 ): Promise<CloudConnectionStatus> {
   const state = ctx.getState();
   const client = ctx.getClient();
+  const isLive = state.connectionMode === 'live' && Boolean(client);
   let status: CloudConnectionStatus;
-  if (state.connectionMode === 'live' && client) {
+  if (isLive && client) {
     const res = await client.completeCloudOAuth(params);
     status = res.status;
   } else {
@@ -133,6 +141,7 @@ export async function completeCloudOAuth(
       error: undefined
     };
   }
+  if (isStaleCloudCall(ctx, isLive, client)) return status;
   ctx.setState((prev) => ({
     ...prev,
     cloudStatus: status
@@ -143,8 +152,9 @@ export async function completeCloudOAuth(
 export async function logoutCloud(ctx: WorkbenchStoreContext): Promise<CloudConnectionStatus> {
   const state = ctx.getState();
   const client = ctx.getClient();
+  const isLive = state.connectionMode === 'live' && Boolean(client);
   let status: CloudConnectionStatus;
-  if (state.connectionMode === 'live' && client) {
+  if (isLive && client) {
     const res = await client.logoutCloud();
     status = res.status;
   } else {
@@ -155,6 +165,7 @@ export async function logoutCloud(ctx: WorkbenchStoreContext): Promise<CloudConn
       deviceName: state.cloudStatus.deviceName
     };
   }
+  if (isStaleCloudCall(ctx, isLive, client)) return status;
   ctx.remoteAgentIdByTargetKey.clear();
   ctx.setState((prev) => ({
     ...prev,
@@ -170,8 +181,9 @@ export async function unlockCloudSync(
 ): Promise<CloudUnlockSyncRpcResult> {
   const state = ctx.getState();
   const client = ctx.getClient();
+  const isLive = state.connectionMode === 'live' && Boolean(client);
   let result: CloudUnlockSyncRpcResult;
-  if (state.connectionMode === 'live' && client) {
+  if (isLive && client) {
     result = await client.unlockCloudSync({ passphrase });
   } else {
     result = {
@@ -185,6 +197,7 @@ export async function unlockCloudSync(
       syncedDomains: ['providers_and_models', 'skills_and_memory', 'preferences', 'standalone_sessions']
     };
   }
+  if (isStaleCloudCall(ctx, isLive, client)) return result;
   ctx.setState((prev) => ({
     ...prev,
     ...(result?.status ? { cloudStatus: result.status } : {})
@@ -199,8 +212,9 @@ export async function unlockCloudSync(
 export async function syncCloudNow(ctx: WorkbenchStoreContext): Promise<CloudSyncNowRpcResult> {
   const state = ctx.getState();
   const client = ctx.getClient();
+  const isLive = state.connectionMode === 'live' && Boolean(client);
   let result: CloudSyncNowRpcResult;
-  if (state.connectionMode === 'live' && client) {
+  if (isLive && client) {
     result = await client.syncCloudNow();
   } else {
     result = {
@@ -212,6 +226,7 @@ export async function syncCloudNow(ctx: WorkbenchStoreContext): Promise<CloudSyn
       syncedDomains: ['providers_and_models', 'skills_and_memory', 'preferences', 'standalone_sessions']
     };
   }
+  if (isStaleCloudCall(ctx, isLive, client)) return result;
   ctx.setState((prev) => ({
     ...prev,
     ...(result?.status ? { cloudStatus: result.status } : {})
@@ -229,8 +244,9 @@ export async function setCloudHostRelay(
 ): Promise<CloudConnectionStatus> {
   const state = ctx.getState();
   const client = ctx.getClient();
+  const isLive = state.connectionMode === 'live' && Boolean(client);
   let status: CloudConnectionStatus;
-  if (state.connectionMode === 'live' && client) {
+  if (isLive && client) {
     const res = await client.setCloudHostRelay(params);
     status = res.status;
   } else {
@@ -240,6 +256,7 @@ export async function setCloudHostRelay(
       ...(params.deviceName?.trim() ? { deviceName: params.deviceName.trim() } : {})
     };
   }
+  if (isStaleCloudCall(ctx, isLive, client)) return status;
   ctx.setState((prev) => ({
     ...prev,
     cloudStatus: status
@@ -257,8 +274,9 @@ export async function revokeCloudDevice(
     return state.cloudStatus;
   }
   const client = ctx.getClient();
+  const isLive = state.connectionMode === 'live' && Boolean(client);
   let status: CloudConnectionStatus;
-  if (state.connectionMode === 'live' && client) {
+  if (isLive && client) {
     const res = await client.revokeCloudDevice({ targetDeviceId: cleanId });
     status = res.status;
   } else {
@@ -267,6 +285,7 @@ export async function revokeCloudDevice(
       devices: state.cloudStatus.devices.filter((device) => device.deviceId !== cleanId)
     };
   }
+  if (isStaleCloudCall(ctx, isLive, client)) return status;
   ctx.setState((prev) => {
     const nextRemoteTargets = { ...prev.remoteTargetByKey };
     let remoteChanged = false;

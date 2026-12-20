@@ -1,4 +1,5 @@
 import type { EventEnvelope } from '@fugue/protocol';
+import { formatEngineLabel } from '../../i18n';
 import {
   buildInteractionScopedKey,
   resolveChoiceLabels,
@@ -47,6 +48,7 @@ export function handleInteractionAndAuxEnvelope(
           (m) => m.projectId === envelope.projectId && m.agentId === envelope.agentId
         );
       const currentTurn = agentMessages[agentMessages.length - 1]?.turn ?? 1;
+      const fromLabel = formatEngineLabel(payload.fromEngine, 'en');
       const noticeMsg: ChatTurnMessage = {
         id: `fallback-${envelope.runId}-${envelope.seq}`,
         projectId: envelope.projectId,
@@ -55,7 +57,7 @@ export function handleInteractionAndAuxEnvelope(
         role: 'system',
         kind: 'bridge_fallback',
         turn: currentTurn,
-        text: `Automatically switched from ${payload.fromEngine} to ${payload.toModelId} (${payload.reason}): ${payload.detail}`,
+        text: `Switched from ${fromLabel} to ${payload.toModelId}: ${payload.detail}`,
         fallbackNotice: {
           fromEngine: payload.fromEngine,
           toModelId: payload.toModelId,
@@ -88,7 +90,7 @@ export function handleInteractionAndAuxEnvelope(
               }
             : a
         ),
-        statusBanner: `Auto-switched (${payload.fromEngine} → ${payload.toModelId}, ${payload.reason}): ${payload.detail}`
+        statusBanner: `Switched from ${fromLabel} to ${payload.toModelId}: ${payload.detail}`
       }));
       return true;
     }
@@ -206,6 +208,7 @@ export function handleInteractionAndAuxEnvelope(
 
       if (payload.target === 'external_browser') {
         void ctx.openExternalUrlImpl(payload.url).catch((err) => {
+          if (ctx.isDisposed()) return;
           const detail = err instanceof Error ? err.message : String(err);
           ctx.setState((prev) => ({
             ...prev,

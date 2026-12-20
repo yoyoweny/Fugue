@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +18,7 @@ import {
   computeClearanceCacheScope,
   createWorkspaceFileHeaderReader,
   NativeRuntimeKernel,
+  persistContentAddressedArtifact,
   readArtifactById,
   SessionProjectionCache
 } from '@fugue/core';
@@ -61,8 +63,9 @@ import { CloudE2eeSyncEngine } from './cloud/e2ee-sync-engine.js';
 import type { CloudHttpClient } from './cloud/http-client.js';
 import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domain-snapshot.js';
 import { runLegacyDomainSync } from './cloud/legacy-domain-sync.js';
+import { handleIncomingRelayFrame } from './cloud/relay-frame-handler.js';
 import { CloudStateStore } from './cloud/state-store.js';
-import { computePayloadDigest } from './cloud/types.js';
+import { CloudHttpStatusError, computePayloadDigest } from './cloud/types.js';
 import { createDaemonAcpController } from './daemon/acp-controller.js';
 import { createDaemonCloudConnector } from './daemon/cloud-wiring.js';
 import {
@@ -9206,19 +9209,24 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         );
         const r25Recall = r25Tools.find((t) => t.definition.name === 'recall_session_history')!;
         expect(r25Recall).toBeDefined();
-        const recallR25Out = await r25Recall.execute(
-          { query: 'Summarize simply' },
-          {
-            projectId: r25Proj.projectId,
-            agentId: r25Agent.agentId,
-            runId: 'run-r25-recall',
-            workspaceRoot: generalWs,
-            artifactDir: root,
-            snapshotDir: root
-          }
+        const r25ToolCtx = {
+          projectId: r25Proj.projectId,
+          agentId: r25Agent.agentId,
+          runId: 'run-r25-recall',
+          workspaceRoot: generalWs,
+          artifactDir: root,
+          snapshotDir: root
+        };
+        const recallR25Range = await r25Recall.execute({ startTurn: 2, endTurn: 2 }, r25ToolCtx);
+        expect(recallR25Range.ok).toBe(true);
+        expect(recallR25Range.output).toContain('REDACTED');
+        expect(recallR25Range.output).not.toContain('NATIVE_TURN2_PARAPHRASED_SECRET_R25');
+        expect(recallR25Range.output).not.toContain('ACP_TURN1_INTERNAL_DIRECT');
+        const recallR25Query = await r25Recall.execute(
+          { query: 'NATIVE_TURN2_PARAPHRASED_SECRET_R25' },
+          r25ToolCtx
         );
-        expect(recallR25Out.output).not.toContain('NATIVE_TURN2_PARAPHRASED_SECRET_R25');
-        expect(recallR25Out.output).not.toContain('ACP_TURN1_INTERNAL_DIRECT');
+        expect(recallR25Query.output).toMatch(/No turns in the session ledger matched query/i);
 
         // Path 6: Reverse direction — Native Turn 1 reads `internal` KB -> ACP Turn 2 paraphrases -> `shareCrossEngineMemory: false` + `['public']` -> ACP `full_projection` MUST redact Turn 2 paraphrase!
         const r25AcpAgent = await r25Orch.createAgent({
@@ -9413,6 +9421,269 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         r25Host.close();
         r25Orch.close();
       }
+
+      // 47. R26 P0-1 + P1-4 + P1-5 + P2-3: `unlockSync` atomic rollback on transient 503 + zero wrong-key push, `E2EE_PASSPHRASE_MISMATCH` clears `unlockedE2ee` in `syncNow`/`handleIncomingSyncDeltaFrame`, unlocked relay host rejects plaintext mutating RPCs (`E2EE_REQUIRED`) & invalid non-string `method`, all 4 eviction helpers invoke `bridgeRegistry.evictAgentSessions`, and `persistContentAddressedArtifact` rejects symlink targets!
+      // 47a (R26 P0-1): `unlockSync` rollback on HTTP 503 + zero push on `notifyLocalMutation()`, and mismatch clearing in `syncNow()` & `handleIncomingSyncDeltaFrame()`
+      const r26CloudDir = join(root, 'r26-e2ee-rollback');
+      await mkdir(r26CloudDir, { recursive: true });
+      const r26Vault = new LocalProviderVault({ dataDir: r26CloudDir });
+      const r26Settings = new RuntimeSettingsStore({ dataDir: r26CloudDir, filePath: 'settings.json' });
+      const r26Skills = new SkillsManager({ dataDir: r26CloudDir, resolveProjectWorkspaceRoot: () => generalWs });
+      const r26State = new CloudStateStore(join(r26CloudDir, 'cloud.json'), 'https://cloud.example.test', () => 1_300_000);
+      const r26GoodKey = await deriveE2eeKey('r26-good-pass');
+      const r26OtherKey = await deriveE2eeKey('r26-totally-different-pass');
+      const r26WrongPassEnv = encryptE2eeEnvelope({
+        payload: { provider: 'openai-compat', apiKey: 'sk-other-pass' },
+        key: r26OtherKey.key,
+        kdfSaltBase64: r26OtherKey.kdfSaltBase64,
+        keyFingerprint: r26OtherKey.keyFingerprint,
+        revision: 1,
+        deviceId: 'dev-remote-r26',
+        now: 1_305_000
+      });
+      let r26Mode: 'fail503' | 'emptyOk' | 'mismatchPull' = 'fail503';
+      let r26PushCalls = 0;
+      let r26MidUnlockWasUnlocked: boolean | undefined;
+      const r26Http = {
+        safeGetCloudSession: () => ({
+          userId: 'u-r26', accessToken: 'tok-r26', email: 'r26@example.test',
+          provider: 'email' as const, expiresAt: Date.now() + 60_000
+        }),
+        calibrateClock: async () => 0,
+        requestJson: async <T,>(req: { path: string; method: string }): Promise<T> => {
+          if (req.path === '/v1/delta/push') {
+            r26PushCalls += 1;
+            return { latestSeq: 1, itemAcks: [], eventAcks: [] } as unknown as T;
+          }
+          if (req.path.startsWith('/v1/delta/pull')) {
+            if (r26Mode === 'fail503') {
+              r26MidUnlockWasUnlocked = r26SyncEngine.isUnlocked();
+              throw new CloudHttpStatusError(503, 'Service temporarily unavailable');
+            }
+            if (r26Mode === 'mismatchPull') {
+              return {
+                latestSeq: 2,
+                hasMore: false,
+                items: [{ seq: 2, itemKind: 'provider', itemKey: 'openai', calibratedTsMs: 1_305_000, deviceId: 'dev-remote-r26', envelope: r26WrongPassEnv }],
+                events: []
+              } as unknown as T;
+            }
+            return { latestSeq: 1, hasMore: false, items: [], events: [] } as unknown as T;
+          }
+          throw new Error(`Unexpected path: ${req.path}`);
+        }
+      } as unknown as CloudHttpClient;
+      const r26SyncEngine: CloudE2eeSyncEngine = new CloudE2eeSyncEngine({
+        orchestrator: orch,
+        providerVault: r26Vault,
+        runtimeSettings: r26Settings,
+        skillsManager: r26Skills,
+        stateStore: r26State,
+        httpClient: r26Http,
+        isClosed: () => false,
+        setLastError: () => {},
+        ensureRelayConnected: async () => {},
+        buildStatusSnapshot: async (): Promise<import('@fugue/protocol').CloudConnectionStatus> =>
+          ({ connected: true, authenticated: true, syncEnabled: true, e2eeUnlocked: r26SyncEngine.isUnlocked(), hostRelayEnabled: false, onlineDevices: [] }) as unknown as import('@fugue/protocol').CloudConnectionStatus
+      });
+      await expect(r26SyncEngine.unlockSync({ passphrase: 'wrong-passphrase-during-503' })).rejects.toThrow(/503|unavailable/i);
+      expect(r26MidUnlockWasUnlocked).toBe(false);
+      expect(r26SyncEngine.isUnlocked()).toBe(false);
+      expect(r26SyncEngine.getUnlockedE2ee()).toBeUndefined();
+      // Local mutation after failed unlock MUST push 0 dirty ciphertexts!
+      await r26Vault.setCredential({ provider: 'openai-compat', providerId: 'openai', apiKey: 'sk-r26-must-not-brick' });
+      r26SyncEngine.notifyLocalMutation();
+      await (r26SyncEngine as unknown as { syncQueue: Promise<void> }).syncQueue;
+      expect(r26PushCalls).toBe(0);
+
+      // Valid unlock succeeds -> then `syncNow()` hitting `E2EE_PASSPHRASE_MISMATCH` clears `unlockedE2ee`
+      r26Mode = 'emptyOk';
+      const unlockedRes = await r26SyncEngine.unlockSync({ passphrase: 'r26-good-pass' });
+      expect(unlockedRes.status.e2eeUnlocked).toBe(true);
+      expect(r26SyncEngine.isUnlocked()).toBe(true);
+      r26Mode = 'mismatchPull';
+      await expect(r26SyncEngine.syncNow()).rejects.toThrow(/E2EE_PASSPHRASE_MISMATCH/);
+      expect(r26SyncEngine.isUnlocked()).toBe(false);
+
+      // Re-unlock -> `handleIncomingSyncDeltaFrame()` hitting `E2EE_PASSPHRASE_MISMATCH` also clears `unlockedE2ee`
+      r26Mode = 'emptyOk';
+      await r26SyncEngine.unlockSync({ passphrase: 'r26-good-pass' });
+      expect(r26SyncEngine.isUnlocked()).toBe(true);
+      r26SyncEngine.handleIncomingSyncDeltaFrame({
+        type: 'sync.delta',
+        sourceDeviceId: 'dev-remote-r26',
+        latestSeq: 2,
+        serverTimeMs: 1_305_000,
+        items: [{ seq: 2, itemKind: 'provider', itemKey: 'openai', calibratedTsMs: 1_305_000, deviceId: 'dev-remote-r26', envelope: r26WrongPassEnv }],
+        events: []
+      });
+      await (r26SyncEngine as unknown as { syncQueue: Promise<void> }).syncQueue;
+      expect(r26SyncEngine.isUnlocked()).toBe(false);
+
+      // 47b (R26 P1-4): Unlocked relay host blocks plaintext `session.send`/`acp.configureAgent`/`mcp.upsertServer` with `E2EE_REQUIRED`, allows plaintext `project.list`, and handles non-string `method` cleanly
+      const r26RelayDir = join(root, 'r26-relay-guard');
+      await mkdir(r26RelayDir, { recursive: true });
+      const r26RelayState = new CloudStateStore(join(r26RelayDir, 'cloud.json'), 'https://cloud.example.test', () => 1_310_000);
+      await r26RelayState.persistMetadata((draft) => { draft.hostRelayEnabled = true; });
+      const relayHostId = r26RelayState.getDeviceId();
+      const sentRelayFrames: Array<import('@fugue/protocol').CloudRelayFrame> = [];
+      const dispatchedRelayMethods: string[] = [];
+      const r26RelayCtx = {
+        stateStore: r26RelayState,
+        nowFn: () => 1_310_000,
+        getUnlockedE2ee: () => ({
+          passphrase: 'r26-good-pass',
+          key: r26GoodKey.key,
+          kdfSaltBase64: r26GoodKey.kdfSaltBase64,
+          keyFingerprint: r26GoodKey.keyFingerprint
+        }),
+        sendRelayFrame: (f: import('@fugue/protocol').CloudRelayFrame) => { sentRelayFrames.push(f); },
+        setRemoteDevices: () => {},
+        handleSyncDeltaFrame: () => {},
+        pendingRemoteRpcs: new Map(),
+        getDispatchLocalRpc: () => async (method: string) => {
+          dispatchedRelayMethods.push(method);
+          return { ok: true, method };
+        }
+      };
+      for (const blockedPlainMethod of ['session.send', 'acp.configureAgent', 'mcp.upsertServer']) {
+        sentRelayFrames.length = 0;
+        await handleIncomingRelayFrame(
+          r26RelayCtx,
+          JSON.stringify({
+            type: 'relay.rpc_request',
+            requestId: `req-${blockedPlainMethod}`,
+            sourceDeviceId: 'untrusted-relay',
+            targetDeviceId: relayHostId,
+            method: blockedPlainMethod,
+            params: {}
+          })
+        );
+        expect(sentRelayFrames).toHaveLength(1);
+        expect(sentRelayFrames[0]).toMatchObject({
+          type: 'relay.rpc_response',
+          requestId: `req-${blockedPlainMethod}`,
+          ok: false,
+          e2eeEnabled: true,
+          error: { code: -32004, message: expect.stringContaining('E2EE_REQUIRED') }
+        });
+      }
+      expect(dispatchedRelayMethods).toHaveLength(0);
+
+      // Plaintext `project.list` discovery remains allowed
+      sentRelayFrames.length = 0;
+      await handleIncomingRelayFrame(
+        r26RelayCtx,
+        JSON.stringify({
+          type: 'relay.rpc_request',
+          requestId: 'req-discovery-ok',
+          sourceDeviceId: 'mobile-peer',
+          targetDeviceId: relayHostId,
+          method: 'project.list',
+          params: {}
+        })
+      );
+      expect(sentRelayFrames[0]).toMatchObject({ type: 'relay.rpc_response', requestId: 'req-discovery-ok', ok: true, e2eeEnabled: true });
+      expect(dispatchedRelayMethods).toEqual(['project.list']);
+
+      // Non-string `method` safely replies with -32600 error frame instead of crashing
+      for (const badMethod of [123, null, {}]) {
+        sentRelayFrames.length = 0;
+        await expect(
+          handleIncomingRelayFrame(
+            r26RelayCtx,
+            JSON.stringify({
+              type: 'relay.rpc_request',
+              requestId: 'req-bad-method',
+              sourceDeviceId: 'bad-peer',
+              targetDeviceId: relayHostId,
+              method: badMethod,
+              params: {}
+            })
+          )
+        ).resolves.toBeUndefined();
+        expect(sentRelayFrames[0]).toMatchObject({
+          type: 'relay.rpc_response',
+          requestId: 'req-bad-method',
+          ok: false,
+          error: { code: -32600 }
+        });
+      }
+
+      // 47c (R26 P1-5): All 4 revocation helpers invoke `bridgeRegistry.evictAgentSessions` for private-pool bridges registered via `registerBridge`
+      const r26PrivOrch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+      const r26PrivModel: ModelProfile = {
+        id: 'priv-pool-model-r26',
+        displayName: 'Priv Pool R26',
+        provider: 'openai-compat',
+        providerId: 'custom',
+        dialect: 'openai-standard',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        maxContextWindow: 128_000,
+        effectiveContextLimit: 64_000,
+        maxOutputTokens: 4_096,
+        capabilities: { tools: true, thinking: false, vision: false, promptCaching: false },
+        trustDomain: 'private_local'
+      };
+      const r26PrivHost = new AgentSessionHost({
+        orchestrator: r26PrivOrch,
+        modelRegistry: new ModelRegistry([r26PrivModel]),
+        enableBridgeFallbackToNative: false
+      });
+      try {
+        const privProj = await r26PrivOrch.registerProject('R26 Priv Pool', generalWs);
+        const privAgent = await r26PrivOrch.createAgent({
+          projectId: privProj.projectId,
+          displayName: 'Private Pool ACP Agent',
+          engineType: 'acp:claude-code',
+          modelId: 'priv-pool-model-r26'
+        });
+        const evictedAgentIds: string[] = [];
+        const privatePoolBridge = {
+          ...createFakeAcpBridge('acp:claude-code', () => {}),
+          evictSession: async (agentId: string) => {
+            evictedAgentIds.push(agentId);
+          }
+        };
+        r26PrivHost.registerBridge(privatePoolBridge);
+
+        await r26PrivHost.invalidateShareCrossEngineMemory();
+        expect(evictedAgentIds).toEqual([privAgent.agentId]);
+
+        evictedAgentIds.length = 0;
+        r26PrivHost.setProjectClearanceOverride(privProj.projectId, ['public']);
+        await new Promise((r) => setTimeout(r, 15));
+        expect(evictedAgentIds).toEqual([privAgent.agentId]);
+
+        evictedAgentIds.length = 0;
+        await r26PrivHost.invalidateModelClearance('priv-pool-model-r26');
+        expect(evictedAgentIds).toEqual([privAgent.agentId]);
+
+        evictedAgentIds.length = 0;
+        await r26PrivHost.onAgentModelChanged(privAgent.agentId, 'priv-pool-model-r26', 'gpt-4.1');
+        expect(evictedAgentIds).toEqual([privAgent.agentId]);
+      } finally {
+        r26PrivHost.close();
+        r26PrivOrch.close();
+      }
+
+      // 47d (R26 P2-3): `persistContentAddressedArtifact` rejects pre-planted symlink targets without touching outside files
+      const r26ArtDir = join(root, 'r26-art-dir');
+      const r26ArtOutDir = join(root, 'r26-art-out');
+      await mkdir(r26ArtDir, { recursive: true });
+      await mkdir(r26ArtOutDir, { recursive: true });
+      const r26ArtPayload = 'SENSITIVE_TOOL_OUTPUT_R26_SYMLINK_TEST';
+      const r26ArtId = createHash('sha256').update(r26ArtPayload, 'utf8').digest('hex').slice(0, 16);
+      const r26OutsideTarget = join(r26ArtOutDir, 'victim.txt');
+      await writeFile(r26OutsideTarget, 'OUTSIDE_VICTIM_UNTOUCHED', 'utf8');
+      await symlink(r26OutsideTarget, join(r26ArtDir, `${r26ArtId}.txt`));
+      const symlinkPersistRes = persistContentAddressedArtifact({
+        artifactDir: r26ArtDir,
+        content: r26ArtPayload
+      });
+      expect(symlinkPersistRes.persisted).toBe(false);
+      expect(symlinkPersistRes.reason).toContain('symlink');
+      expect(await readFile(r26OutsideTarget, 'utf8')).toBe('OUTSIDE_VICTIM_UNTOUCHED');
     } finally {
       host.close();
       orch.close();

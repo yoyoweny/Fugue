@@ -66,6 +66,7 @@ export async function updatePermissionPolicy(
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
     const res = await client.updatePermissionPolicy(patch);
+    if (ctx.isDisposed() || ctx.getClient() !== client) return;
     ctx.setState((prev) => ({
       ...prev,
       permissionPolicy: clonePermissionPolicy(res.policy)
@@ -95,6 +96,7 @@ export async function updateGeneralPreferences(
   if (state.connectionMode === 'live' && client) {
     try {
       const res = await client.updateGeneralPreferences(patch);
+      if (ctx.isDisposed() || ctx.getClient() !== client) return;
       const persisted = cloneGeneralPreferences(res.preferences);
       ctx.setState((prev) => ({
         ...prev,
@@ -104,6 +106,7 @@ export async function updateGeneralPreferences(
         syncDesktopDiagnosticsEnabled(persisted.anonymousDiagnosticsEnabled);
       }
     } catch (err) {
+      if (ctx.isDisposed() || ctx.getClient() !== client) throw err;
       ctx.setState((prev) => ({
         ...prev,
         generalPreferences: previous
@@ -181,6 +184,7 @@ export async function upsertMcpServer(
   if (state.connectionMode === 'live' && client) {
     const res = await client.upsertMcpServer(server);
     const saved = res.server;
+    if (ctx.isDisposed() || ctx.getClient() !== client) return saved;
     ctx.setState((prev) => {
       const exists = prev.mcpServers.some((item) => item.id === saved.id);
       const nextServers = exists
@@ -230,6 +234,7 @@ export async function removeMcpServer(ctx: WorkbenchStoreContext, id: string): P
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
     await client.removeMcpServer({ id: cleanId });
+    if (ctx.isDisposed() || ctx.getClient() !== client) return;
   }
   ctx.setState((prev) => ({
     ...prev,
@@ -249,6 +254,7 @@ export async function testMcpServer(
   const client = ctx.getClient();
   if (state.connectionMode === 'live' && client) {
     const res = await client.testMcpServer(params);
+    if (ctx.isDisposed() || ctx.getClient() !== client) return res;
     ctx.setState((prev) => ({
       ...prev,
       mcpStatuses: [...prev.mcpStatuses.filter((st) => st.id !== res.status.id), res.status]

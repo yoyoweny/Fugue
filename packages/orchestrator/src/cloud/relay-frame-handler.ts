@@ -10,6 +10,8 @@ import {
   type UnlockedE2eeState
 } from './types.js';
 
+const PLAINTEXT_DISCOVERY_RELAY_METHODS = new Set<string>(['project.list']);
+
 export interface PendingRemoteRpcEntry {
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
@@ -267,7 +269,7 @@ export async function handleIncomingRelayFrame(
       return;
     }
 
-    let method = frame.method;
+    let method: unknown = frame.method;
     let rpcParams: Record<string, unknown> = isRecord(frame.params) ? frame.params : {};
 
     if (frame.encryptedPayload) {
@@ -283,7 +285,7 @@ export async function handleIncomingRelayFrame(
       }
       try {
         const decrypted = await decryptE2eeEnvelope<{
-          method: string;
+          method?: unknown;
           params?: unknown;
         }>({
           envelope: frame.encryptedPayload,
@@ -293,8 +295,8 @@ export async function handleIncomingRelayFrame(
             kdfSaltBase64: unlocked.kdfSaltBase64
           }
         });
-        method = decrypted.payload.method;
-        rpcParams = isRecord(decrypted.payload.params) ? decrypted.payload.params : {};
+        method = decrypted.payload?.method;
+        rpcParams = isRecord(decrypted.payload?.params) ? decrypted.payload.params : {};
       } catch (err) {
         sendResponse({
           ok: false,
@@ -307,22 +309,45 @@ export async function handleIncomingRelayFrame(
       }
     }
 
+    if (typeof method !== 'string' || method.trim().length === 0) {
+      sendResponse({
+        ok: false,
+        error: {
+          code: -32600,
+          message: 'Invalid relay RPC method: expected a non-empty string.'
+        }
+      });
+      return;
+    }
+    const cleanMethod = method.trim();
+
+    if (!frame.encryptedPayload && unlocked && !PLAINTEXT_DISCOVERY_RELAY_METHODS.has(cleanMethod)) {
+      sendResponse({
+        ok: false,
+        error: {
+          code: -32004,
+          message: 'E2EE_REQUIRED: Target Host Node requires end-to-end encrypted relay requests.'
+        }
+      });
+      return;
+    }
+
     if (
-      BLOCKED_RELAY_RPC_METHODS.has(method) ||
-      BLOCKED_RELAY_RPC_PREFIXES.some((prefix) => method.startsWith(prefix))
+      BLOCKED_RELAY_RPC_METHODS.has(cleanMethod) ||
+      BLOCKED_RELAY_RPC_PREFIXES.some((prefix) => cleanMethod.startsWith(prefix))
     ) {
       sendResponse({
         ok: false,
         error: {
           code: -32601,
-          message: `RPC method "${method}" is restricted from remote relay execution.`
+          message: `RPC method "${cleanMethod}" is restricted from remote relay execution.`
         }
       });
       return;
     }
 
     try {
-      const result = await dispatchLocalRpc(method, rpcParams);
+      const result = await dispatchLocalRpc(cleanMethod, rpcParams);
       sendResponse({ ok: true, result });
     } catch (err) {
       sendResponse({

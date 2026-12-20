@@ -167,19 +167,26 @@ export function connectProjectStream(ctx: WorkbenchStoreContext, projectId: stri
   ctx.getActiveSubscription()?.close();
   ctx.setActiveStreamProjectId(GLOBAL_SSE_SCOPE);
 
+  const isStale = () => ctx.isDisposed() || ctx.getClient() !== client;
   const sub = client.subscribeAllEvents({
     fallbackProjectId: projectId || GENERAL_PROJECT_ID,
     lastSeenSeqByProject: ctx.getProjectCursors(),
     getProjectCursors: () => ctx.getProjectCursors(),
     maxReconnectAttempts: Number.POSITIVE_INFINITY,
-    onEnvelope: (envelope) => ctx.ingestEnvelope(envelope),
+    onEnvelope: (envelope) => {
+      if (isStale()) return;
+      ctx.ingestEnvelope(envelope);
+    },
     onReconnect: () => {
+      if (isStale()) return;
       void reconcileAfterReconnect(ctx);
     },
     onStatusChange: (streamStatus) => {
+      if (isStale()) return;
       ctx.setState((prev) => ({ ...prev, streamStatus }));
     },
     onError: (err) => {
+      if (isStale()) return;
       ctx.setState((prev) => ({
         ...prev,
         statusBanner: `Local engine event stream warning: ${err.message}`

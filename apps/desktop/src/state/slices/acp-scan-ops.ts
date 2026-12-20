@@ -212,15 +212,10 @@ export async function scanLocalAcpAgents(
   ctx: WorkbenchStoreContext,
   params?: AcpProbeAgentsRpcParams
 ): Promise<AcpScanSummary> {
+  if (ctx.isDisposed()) return { probedAt: Date.now(), readyCount: 0, authRequiredAgents: [] };
   const prevState = ctx.getState();
   if (prevState.acpScanning) {
-    return (
-      prevState.acpScanSummary ?? {
-        probedAt: Date.now(),
-        readyCount: 0,
-        authRequiredAgents: []
-      }
-    );
+    return prevState.acpScanSummary ?? { probedAt: Date.now(), readyCount: 0, authRequiredAgents: [] };
   }
 
   const myEpoch = ctx.bumpAcpMutationEpoch();

@@ -45,9 +45,10 @@ export async function dispatchPromptViaRemoteHost(
   input: RemoteHostDispatchInput
 ): Promise<void> {
   const client = ctx.getClient();
-  if (!client) {
+  if (!client || ctx.isDisposed()) {
     return;
   }
+  const isStale = () => ctx.isDisposed() || ctx.getClient() !== client;
   const { target, localProjectId, localAgentId, prompt, runId, nextTurn } = input;
   const cacheKey = `${localAgentId}::${target.deviceId}::${target.engineType}::${target.modelId}`;
   try {
@@ -62,6 +63,7 @@ export async function dispatchPromptViaRemoteHost(
           modelId: target.modelId
         }
       });
+      if (isStale()) return;
       const rec = createdRes.result as { agentId?: string } | undefined;
       if (rec && typeof rec.agentId === 'string' && rec.agentId.trim().length > 0) {
         remoteAgentId = rec.agentId.trim();
@@ -82,6 +84,7 @@ export async function dispatchPromptViaRemoteHost(
         prompt
       }
     });
+    if (isStale()) return;
 
     ctx.setState((prev) => ({
       ...prev,
@@ -100,14 +103,15 @@ export async function dispatchPromptViaRemoteHost(
           kind: 'chat',
           turn: nextTurn,
           modelId: target.modelId,
-          text: `Dispatched over E2EE Relay to **${target.deviceName} · ${target.displayName}** (\`${remoteAgentId}\`).`,
+          text: `Sent securely to **${target.deviceName} · ${target.displayName}**.`,
           streaming: false,
           createdAt: Date.now()
         }
       ],
-      statusBanner: `Dispatched prompt to ${target.deviceName} · ${target.displayName}.`
+      statusBanner: `Sent prompt to ${target.deviceName} · ${target.displayName}.`
     }));
   } catch (err) {
+    if (isStale()) return;
     const detail = err instanceof Error ? err.message : String(err);
     ctx.setState((prev) => ({
       ...prev,
@@ -131,7 +135,7 @@ export async function dispatchPromptViaRemoteHost(
           createdAt: Date.now()
         }
       ],
-      statusBanner: `Remote host relay failed (${target.deviceName}): ${detail}`
+      statusBanner: `Remote device request failed (${target.deviceName}): ${detail}`
     }));
   }
 }

@@ -214,19 +214,24 @@ export function persistContentAddressedArtifact(
   }
 
   try {
+    const readLstat = (target: string): fs.Stats | undefined => {
+      try { return fs.lstatSync(target); } catch { return undefined; }
+    };
+    if (readLstat(params.artifactDir)?.isSymbolicLink()) {
+      return { artifactId, artifactPath, persisted: false, reason: 'symlink_artifact_dir_rejected' };
+    }
     fs.mkdirSync(params.artifactDir, { recursive: true });
+    const existingLstat = readLstat(artifactPath);
+    if (existingLstat?.isSymbolicLink()) {
+      return { artifactId, artifactPath, persisted: false, reason: 'symlink_artifact_rejected' };
+    }
     let alreadyMatches = false;
-    if (fs.existsSync(artifactPath)) {
+    if (existingLstat?.isFile()) {
       try {
-        const existing = fs.readFileSync(artifactPath, 'utf8');
-        if (existing === params.content) {
+        if (fs.readFileSync(artifactPath, 'utf8') === params.content) {
           alreadyMatches = true;
           const now = new Date();
-          try {
-            fs.utimesSync(artifactPath, now, now);
-          } catch {
-            // Ignore mtime refresh errors.
-          }
+          try { fs.utimesSync(artifactPath, now, now); } catch { /* Ignore mtime refresh errors. */ }
         }
       } catch {
         alreadyMatches = false;
@@ -236,15 +241,16 @@ export function persistContentAddressedArtifact(
     if (!alreadyMatches) {
       const tmpPath = `${artifactPath}.tmp.${process.pid}.${Date.now()}`;
       try {
-        fs.writeFileSync(tmpPath, params.content, 'utf8');
+        fs.writeFileSync(tmpPath, params.content, { encoding: 'utf8', flag: 'wx' });
+        if (readLstat(artifactPath)?.isSymbolicLink()) {
+          try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+          return { artifactId, artifactPath, persisted: false, reason: 'symlink_artifact_rejected' };
+        }
         fs.renameSync(tmpPath, artifactPath);
       } catch {
-        try {
-          if (fs.existsSync(tmpPath)) {
-            fs.unlinkSync(tmpPath);
-          }
-        } catch {
-          // Ignore temp cleanup errors.
+        try { if (readLstat(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+        if (readLstat(artifactPath)?.isSymbolicLink()) {
+          return { artifactId, artifactPath, persisted: false, reason: 'symlink_artifact_rejected' };
         }
         fs.writeFileSync(artifactPath, params.content, 'utf8');
       }
@@ -252,23 +258,18 @@ export function persistContentAddressedArtifact(
 
     enforceArtifactDirBounds(params.artifactDir, safeMaxBytes, safeMaxFiles, artifactPath);
 
-    // Mandatory readback verification: guarantee the persisted file still exists and matches verbatim.
-    if (!fs.existsSync(artifactPath)) {
+    // Mandatory readback verification: guarantee the persisted file still exists, is not a symlink, and matches verbatim.
+    const postLstat = readLstat(artifactPath);
+    if (!postLstat || postLstat.isSymbolicLink() || !postLstat.isFile()) {
       return {
         artifactId,
         artifactPath,
         persisted: false,
-        reason: 'readback_missing_after_eviction'
+        reason: postLstat?.isSymbolicLink() ? 'symlink_artifact_rejected' : 'readback_missing_after_eviction'
       };
     }
-    const readback = fs.readFileSync(artifactPath, 'utf8');
-    if (readback !== params.content) {
-      return {
-        artifactId,
-        artifactPath,
-        persisted: false,
-        reason: 'readback_content_mismatch'
-      };
+    if (fs.readFileSync(artifactPath, 'utf8') !== params.content) {
+      return { artifactId, artifactPath, persisted: false, reason: 'readback_content_mismatch' };
     }
 
     return { artifactId, artifactPath, persisted: true };

@@ -92,6 +92,7 @@ export async function setProviderCredential(
       apiKey: cleanKey,
       ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) return;
     await refreshRuntimeSettings(ctx);
     if (ctx.isDisposed() || ctx.getClient() !== client) return;
     ctx.setState((prev) => ({
@@ -155,6 +156,7 @@ export async function updateProviderBaseUrl(
       ...(cleanProviderId ? { providerId: cleanProviderId } : {}),
       baseUrl: cleanBaseUrl ?? ''
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) return;
     await refreshRuntimeSettings(ctx);
     if (ctx.isDisposed() || ctx.getClient() !== client) return;
     ctx.setState((prev) => ({
@@ -203,6 +205,7 @@ export async function clearProviderCredential(
       provider,
       ...(cleanProviderId ? { providerId: cleanProviderId } : {})
     });
+    if (ctx.isDisposed() || ctx.getClient() !== client) return;
     await refreshRuntimeSettings(ctx);
     if (ctx.isDisposed() || ctx.getClient() !== client) return;
     ctx.setState((prev) => ({
@@ -254,6 +257,7 @@ export async function clearProviderCredential(
 }
 
 export async function refreshRuntimeSettings(ctx: WorkbenchStoreContext): Promise<void> {
+  if (ctx.isDisposed()) return;
   const state = ctx.getState();
   const client = ctx.getClient();
   if (state.connectionMode !== 'live' || !client) {

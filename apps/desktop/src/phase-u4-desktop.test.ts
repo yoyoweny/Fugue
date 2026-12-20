@@ -73,6 +73,8 @@ import {
   mergeOptimisticAcpConfigOptions,
   runPostBootstrapConvergence
 } from './state/slices/acp-scan-ops';
+import { dispatchPromptViaRemoteHost } from './state/slices/cloud-remote-relay';
+import { connectProjectStream } from './state/slices/live-sync-slice';
 import { deriveAcpAgentHealth, deriveAcpHealthMap } from './state/slices/acp-slice';
 import { applyStreamBatches } from './state/slices/stream-events-slice';
 import { resolveRestoredSessionTarget } from './state/snapshot/reconcile';
@@ -4329,9 +4331,15 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     await inFlightConv;
     expect(scanStore.getSnapshot().agents.some((a) => a.agentId === 'stale-cloud-standalone')).toBe(false);
 
-    // 22c. P2-2 + P2-3 + P2-4: `restartDaemon()` no-ops when disposed; `Object.hasOwn` / `cursorPayload` prototype-key safety; `buildOrderedLocalAgentItems` prefers warm `liveMatch.currentModelId` over static `desc.defaultModel`
+    // 22c. P2-2 + P2-3 + P2-4: `restartDaemon()` no-ops when disposed; `Object.hasOwn` / `cursorPayload` prototype-key safety (strict 0 listener notifications & same state ref); `buildOrderedLocalAgentItems` prefers warm `liveMatch.currentModelId` over static `desc.defaultModel`
+    let protoNoOpListenerCalls = 0;
+    const unsubProto = scanStore.subscribe(() => { protoNoOpListenerCalls += 1; });
+    const stateBeforeProtoNoOps = scanStore.getSnapshot();
     scanStore.setRemoteExecutionTarget('toString', null);
     scanStore.dismissPreviousDraft('constructor');
+    expect(protoNoOpListenerCalls).toBe(0);
+    expect(scanStore.getSnapshot()).toBe(stateBeforeProtoNoOps);
+    unsubProto();
     const sseSpec = buildSseRequestSpec(
       { baseUrl: 'http://127.0.0.1:4199', daemonToken: 'tok', defaultClientId: 'c1' },
       { useGlobalScope: true, cursor: 5, cursorByProject: new Map([['__proto__', 7], ['proj-1', 3]]) }
@@ -4363,9 +4371,169 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     });
     expect(orderedWarmPrecedence.find((i) => i.key === 'acp:dsh')?.defaultModel).toBe('live-runtime-model');
 
+    // R26 P2-1: whitespace-only `liveMatch.currentModelId` falls back cleanly to static `desc.defaultModel`
+    const orderedWhitespaceFallback = buildOrderedLocalAgentItems({
+      locale: 'en',
+      acpAgents: makeAcpAgents().map((a) =>
+        a.id === 'dsh'
+          ? { ...a, enabled: true, available: true, healthStatus: 'ready' as const, defaultModel: 'static-default-model' }
+          : a
+      ),
+      enabledBridges: [],
+      acpHandleState: {
+        engineType: 'acp:dsh',
+        warm: true,
+        currentModelId: '   ',
+        availableModels: [{ modelId: 'static-default-model', name: 'Static Default' }],
+        configOptions: []
+      },
+      activeEngineType: 'acp:dsh',
+      activeModelId: 'acp:dsh'
+    });
+    expect(orderedWhitespaceFallback.find((i) => i.key === 'acp:dsh')?.defaultModel).toBe('static-default-model');
+
     scanStore.dispose();
     const bannerBeforeDisposedRestart = scanStore.getSnapshot().connectionNote;
     await scanStore.restartDaemon();
     expect(scanStore.getSnapshot().connectionNote).toBe(bannerBeforeDisposedRestart);
+
+    // 23. R26 P1-1 + P1-2 + P1-3 + P2-2 + P2-4: Systemic `dispose()` + `setState` guard, SSE callbacks, `scanLocalAcpAgents`, `syncCloudNow`, `updateGeneralPreferences`, `updateAgentConfig`, `dispatchPromptViaRemoteHost`, `ui.open_url`, and natural `bridge.fallback` copy!
+    let resolveDispScan!: (v: { agents: AcpAgentDescriptor[]; probedAt: number }) => void;
+    const dispScanP = new Promise<{ agents: AcpAgentDescriptor[]; probedAt: number }>((res) => { resolveDispScan = res; });
+    let resolveDispCloud!: (v: { status: CloudConnectionStatus; syncedDomains: string[] }) => void;
+    const dispCloudP = new Promise<{ status: CloudConnectionStatus; syncedDomains: string[] }>((res) => { resolveDispCloud = res; });
+    let rejectDispPrefs!: (e: Error) => void;
+    const dispPrefsP = new Promise<never>((_res, rej) => { rejectDispPrefs = rej; });
+    let resolveDispRelayCreate!: (v: { result: { agentId: string } }) => void;
+    const dispRelayCreateP = new Promise<{ result: { agentId: string } }>((res) => { resolveDispRelayCreate = res; });
+    let rejectDispExtUrl!: (e: Error) => void;
+    const dispExtUrlP = new Promise<void>((_res, rej) => { rejectDispExtUrl = rej; });
+
+    let capturedSseOpts: {
+      onEnvelope?: (e: unknown) => void;
+      onStatusChange?: (s: string) => void;
+      onReconnect?: () => void;
+      onError?: (err: Error) => void;
+    } | undefined;
+    const dispProxySpy = vi.fn(() => dispRelayCreateP);
+    const dispRefreshSpy = vi.fn(async () => ({ credentials: [], accounts: [] }));
+    const dispListAgentsSpy = vi.fn(async () => []);
+    const dispStore = new WorkbenchStore(undefined, {
+      openExternalUrl: () => dispExtUrlP
+    });
+    const dispInternal = dispStore as unknown as {
+      setState: (u: (p: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+      client: unknown;
+      ctx: Parameters<typeof connectProjectStream>[0];
+    };
+    dispInternal.setState((prev) => ({
+      ...prev,
+      connectionMode: 'live',
+      agents: [p23StandaloneAgent],
+      acpAgents: [postRestartDesc],
+      statusBanner: 'pre-dispose-banner'
+    }));
+    dispInternal.client = {
+      probeAcpAgents: vi.fn(() => dispScanP),
+      syncCloudNow: vi.fn(() => dispCloudP),
+      listProviderCredentials: dispRefreshSpy,
+      listAgents: dispListAgentsSpy,
+      updateGeneralPreferences: vi.fn(() => dispPrefsP),
+      proxyRemoteRpc: dispProxySpy,
+      subscribeAllEvents: vi.fn((opts: typeof capturedSseOpts) => {
+        capturedSseOpts = opts;
+        return { close: vi.fn() };
+      })
+    };
+
+    // P2-2: `bridge.fallback` renders friendly engine display label (`Codex`), not raw `acp:codex`
+    dispStore.ingestEnvelope({
+      seq: 1,
+      timestamp: Date.now(),
+      projectId: GENERAL_PROJECT_ID,
+      agentId: p23StandaloneAgent.agentId,
+      runId: 'run-r26-fb',
+      payload: {
+        type: 'bridge.fallback',
+        fromEngine: 'acp:codex',
+        toModelId: 'gpt-4.1',
+        reason: 'rate_limited',
+        detail: 'Rate limit reached'
+      }
+    });
+    const fbNoticeMsg = dispStore.getSnapshot().messages.find((m) => m.kind === 'bridge_fallback');
+    expect(fbNoticeMsg?.text).toContain('Codex');
+    expect(fbNoticeMsg?.text).not.toContain('acp:codex');
+    expect(dispStore.getSnapshot().statusBanner).toContain('Codex');
+    expect(dispStore.getSnapshot().statusBanner).not.toContain('acp:codex');
+
+    connectProjectStream(dispInternal.ctx, GENERAL_PROJECT_ID);
+    dispStore.ingestEnvelope({
+      seq: 2,
+      timestamp: Date.now(),
+      projectId: GENERAL_PROJECT_ID,
+      agentId: p23StandaloneAgent.agentId,
+      runId: 'run-r26-url',
+      payload: { type: 'ui.open_url', target: 'external_browser', url: 'https://example.com' }
+    });
+
+    const pDispScan = dispStore.scanLocalAcpAgents();
+    const pDispCloud = dispStore.syncCloudNow();
+    const pDispPrefs = dispStore.updateGeneralPreferences({ customInstructions: 'TEMP_PRE_DISPOSE' });
+    const pDispRelay = dispatchPromptViaRemoteHost(dispInternal.ctx, {
+      target: { deviceId: 'dev-r26', deviceName: 'Mac Studio', engineType: 'native', modelId: 'gpt-4.1', displayName: 'GPT-4.1' },
+      localProjectId: GENERAL_PROJECT_ID,
+      localAgentId: p23StandaloneAgent.agentId,
+      prompt: 'remote hello',
+      runId: 'run-r26-remote',
+      nextTurn: 2
+    });
+
+    const dispListener = vi.fn();
+    dispStore.subscribe(dispListener);
+    dispStore.dispose();
+    const frozenSnapshot = dispStore.getSnapshot();
+
+    // Resolve/reject EVERY in-flight operation & SSE callback AFTER `dispose()` -> ZERO mutations, ZERO listeners, ZERO follow-up RPCs!
+    capturedSseOpts?.onStatusChange?.('error');
+    capturedSseOpts?.onError?.(new Error('late-sse-error'));
+    capturedSseOpts?.onReconnect?.();
+    resolveDispScan({ agents: [stalePreRestartDesc], probedAt: 123 });
+    resolveDispCloud({
+      status: { ...frozenSnapshot.cloudStatus, loggedIn: true, lastSyncedAt: 999 },
+      syncedDomains: ['preferences']
+    });
+    rejectDispPrefs(new Error('prefs-failed-after-dispose'));
+    resolveDispRelayCreate({ result: { agentId: 'remote-ag-1' } });
+    rejectDispExtUrl(new Error('open-url-failed-after-dispose'));
+    await Promise.allSettled([pDispScan, pDispCloud, pDispPrefs, pDispRelay]);
+    await Promise.resolve();
+
+    expect(dispListener).not.toHaveBeenCalled();
+    expect(dispStore.getSnapshot()).toBe(frozenSnapshot);
+    expect(dispRefreshSpy).not.toHaveBeenCalled();
+    expect(dispListAgentsSpy).not.toHaveBeenCalled();
+    expect(dispProxySpy).toHaveBeenCalledTimes(1); // NEVER dispatched second `session.send` after dispose!
+
+    // P1-3 (`updateAgentConfig`): mid-flight client swap prevents stale success & stale error rollback from mutating new session
+    let resolveAgentCfg1!: (v: AgentInstanceSummary) => void;
+    const agentCfg1P = new Promise<AgentInstanceSummary>((res) => { resolveAgentCfg1 = res; });
+    const cfgStore = new WorkbenchStore();
+    const cfgInternal = cfgStore as unknown as {
+      setState: (u: (p: ReturnType<WorkbenchStore['getSnapshot']>) => ReturnType<WorkbenchStore['getSnapshot']>) => void;
+      client: unknown;
+    };
+    cfgInternal.setState((prev) => ({ ...prev, connectionMode: 'live', agents: [p23StandaloneAgent] }));
+    cfgInternal.client = { updateAgentConfig: vi.fn(() => agentCfg1P) };
+    const inFlightCfg1 = cfgStore.updateAgentConfig(p23StandaloneAgent.agentId, { displayName: 'Temp Name' });
+    cfgInternal.client = { updateAgentConfig: vi.fn() };
+    cfgInternal.setState((prev) => ({
+      ...prev,
+      agents: [{ ...p23StandaloneAgent, displayName: 'Fresh Daemon 2 Name' }]
+    }));
+    resolveAgentCfg1({ ...p23StandaloneAgent, displayName: 'Stale Daemon 1 Name' });
+    await inFlightCfg1;
+    expect(cfgStore.getSnapshot().agents[0]?.displayName).toBe('Fresh Daemon 2 Name');
+    cfgStore.dispose();
   });
 });

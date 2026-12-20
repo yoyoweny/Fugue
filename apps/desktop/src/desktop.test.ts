@@ -976,7 +976,8 @@ describe('Demo Workbench Snapshot & WorkbenchStore', () => {
       reason: 'quota_exhausted',
       detail: 'ChatGPT.app Codex weekly quota reached; continuing seamlessly on claude-sonnet-4-5.'
     });
-    expect(state.statusBanner).toContain('bridge:codex');
+    expect(state.statusBanner).toContain('Codex CLI');
+    expect(state.statusBanner).not.toContain('bridge:codex');
     expect(state.statusBanner).toContain('claude-sonnet-4-5');
     expect(
       state.bridgeStatuses.find((b) => b.engineType === 'bridge:codex')?.quotaExhausted

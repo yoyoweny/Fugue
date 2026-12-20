@@ -173,9 +173,25 @@ function invalidateAgentEngineHandles(state: SessionHostState, agentId: string):
   } catch { /* deleted */ }
 }
 
+async function evictAgentFromPoolAndBridges(state: SessionHostState, agentId: string): Promise<void> {
+  await Promise.all([
+    state.acpProcessPool.evict(agentId).catch(() => undefined),
+    state.bridgeRegistry.evictAgentSessions(agentId).catch(() => undefined)
+  ]);
+}
+
 export async function revokeAndEvictForShareMemoryDisabled(state: SessionHostState): Promise<void> {
   state.mcpMemoryTokens.revokeAll();
-  await state.acpProcessPool.evictAll().catch(() => undefined);
+  const agentIds = new Set<string>(state.sessions.keys());
+  for (const project of state.orchestrator.store.listProjects()) {
+    for (const agent of state.orchestrator.store.listProjectAgents(project.projectId)) {
+      agentIds.add(agent.agentId);
+    }
+  }
+  await Promise.all([
+    state.acpProcessPool.evictAll().catch(() => undefined),
+    ...[...agentIds].map((id) => state.bridgeRegistry.evictAgentSessions(id).catch(() => undefined))
+  ]);
 }
 
 export async function revokeAndEvictForProject(state: SessionHostState, projectId: string): Promise<void> {
@@ -183,7 +199,7 @@ export async function revokeAndEvictForProject(state: SessionHostState, projectI
   const agentIds = new Set(state.orchestrator.store.listProjectAgents(projectId).map((a) => a.agentId));
   if (agentIds.size === 0) return;
   for (const id of agentIds) invalidateAgentEngineHandles(state, id);
-  await Promise.all([...agentIds].map((id) => state.acpProcessPool.evict(id).catch(() => undefined)));
+  await Promise.all([...agentIds].map((id) => evictAgentFromPoolAndBridges(state, id)));
 }
 
 export async function revokeAndEvictOnAgentModelChange(
@@ -194,7 +210,7 @@ export async function revokeAndEvictOnAgentModelChange(
   if (resolveLowestTrustDomainForModelId(state, prevModelId) === resolveLowestTrustDomainForModelId(state, nextModelId)) return;
   state.mcpMemoryTokens.revokeForAgent(agentId);
   invalidateAgentEngineHandles(state, agentId);
-  await state.acpProcessPool.evict(agentId).catch(() => undefined);
+  await evictAgentFromPoolAndBridges(state, agentId);
 }
 
 export async function revokeAndEvictForModel(state: SessionHostState, modelId: string): Promise<void> {
@@ -212,7 +228,7 @@ export async function revokeAndEvictForModel(state: SessionHostState, modelId: s
     invalidateAgentEngineHandles(state, agentId);
   }
   if (affectedAgentIds.size > 0) {
-    await Promise.all([...affectedAgentIds].map((id) => state.acpProcessPool.evict(id).catch(() => undefined)));
+    await Promise.all([...affectedAgentIds].map((id) => evictAgentFromPoolAndBridges(state, id)));
   }
 }
 

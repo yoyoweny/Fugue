@@ -202,7 +202,7 @@ export function buildOrderedLocalAgentItems(params: {
           ]
         : discoveredOpts;
 
-    const effectiveDefaultModel = liveMatch?.currentModelId ?? desc?.defaultModel;
+    const effectiveDefaultModel = liveMatch?.currentModelId?.trim() || desc?.defaultModel;
     items.push({
       key: engineType,
       id,
