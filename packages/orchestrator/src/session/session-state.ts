@@ -218,12 +218,16 @@ export async function cleanupAgentSessionState(params: {
   agentReasoningEfforts: Map<string, ReasoningEffortLevel>;
   activePeerDepthByAgent: Map<string, number>;
   anchors: Tier0AnchorStore;
+  revokeMcpMemoryTokens?: (agentId: string) => void;
   evictBridgeSessions?: (agentId: string, engineType?: BridgedAgentEngineType) => Promise<void>;
 }): Promise<void> {
   const trimmed = params.agentId.trim();
   if (!trimmed) {
     return;
   }
+
+  // P2-3: Immediately revoke MCP memory tokens BEFORE awaiting activeRun teardown.
+  params.revokeMcpMemoryTokens?.(trimmed);
 
   const agent = params.orchestrator.store.getAgent(trimmed);
   const session = params.sessions.get(trimmed);

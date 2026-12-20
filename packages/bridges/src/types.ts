@@ -82,6 +82,8 @@ export interface AcpBridgeSessionDispatchHint {
   resolveMcpServers?: (
     capabilities?: AcpAgentCapabilities
   ) => AcpMcpServerSpec[] | Promise<AcpMcpServerSpec[]>;
+  /** Optional Phase U3 rollback hook revoking any newly minted memory token if session creation fails. */
+  onMcpMountFailed?: () => void;
   /** Callback notified whenever session ID, capabilities, models, modes, configOptions, or handoffMode change. */
   onSessionStateChanged?: (update: AcpBridgeSessionStateUpdate) => void;
 }

@@ -159,16 +159,29 @@ export async function* streamCodexExecFallback(
   codexFallback: ExternalRuntimeBridge,
   params: BridgeDispatchParams
 ): AsyncIterable<EventEnvelope> {
-  const fullHandoff =
-    params.contextHandoff?.handoffMode === 'full_projection'
-      ? params.contextHandoff
-      : await params.acpSession?.buildFullProjectionFallback?.();
+  // P1-5: codex exec fallback has NO MCP memory mounted — always build/strip with memoryMcpMounted=false.
+  let fullHandoff = params.acpSession?.buildFullProjectionFallback
+    ? await params.acpSession.buildFullProjectionFallback(false)
+    : params.contextHandoff?.handoffMode === 'full_projection'
+      ? {
+          ...params.contextHandoff,
+          summaryMarkdown: params.contextHandoff.summaryMarkdown.replace(
+            /\n\nFull session history, archived tool outputs[^\n]+/g,
+            ''
+          ),
+          memoryMcpMounted: false
+        }
+      : undefined;
+  if (fullHandoff && fullHandoff.memoryMcpMounted !== false) {
+    fullHandoff = { ...fullHandoff, memoryMcpMounted: false };
+  }
   params.acpSession?.onSessionStateChanged?.({
     transportKind: 'codex_exec_fallback',
     acpSessionId: null,
     cwd: params.workspaceRoot,
     effectiveHandoffMode: 'full_projection',
     ...(fullHandoff !== undefined ? { effectiveHandoff: fullHandoff } : {}),
+    memoryMcpMounted: false,
     warm: false
   });
   const promptWithPlan =

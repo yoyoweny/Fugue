@@ -9,9 +9,14 @@ const desktopDir = path.resolve(scriptDir, '..');
 const repoRoot = path.resolve(desktopDir, '..', '..');
 
 const entryPoint = path.resolve(repoRoot, 'packages/orchestrator/src/daemon-main.ts');
+const bridgeEntryPoint = path.resolve(
+  repoRoot,
+  'packages/orchestrator/src/mcp-memory/bridge-cli.ts'
+);
 const noopOverlayEntry = path.resolve(repoRoot, 'packages/orchestrator/src/noop-overlay.ts');
 const outDir = path.resolve(desktopDir, 'resources');
 const outFile = path.resolve(outDir, 'daemon.mjs');
+const bridgeOutFile = path.resolve(outDir, 'mcp-memory-bridge.mjs');
 
 function resolveDaemonOverlay() {
   const rawDir = process.env.FUGUE_BUILD_OVERLAY_DIR?.trim();
@@ -90,3 +95,27 @@ await esbuild.build({
 const info = await stat(outFile);
 const kib = (info.size / 1024).toFixed(1);
 console.log(`[bundle:daemon] Wrote ${path.relative(repoRoot, outFile)} (${kib} KiB)`);
+
+if (!existsSync(bridgeEntryPoint)) {
+  throw new Error(`MCP memory bridge entrypoint not found: ${bridgeEntryPoint}`);
+}
+await esbuild.build({
+  entryPoints: [bridgeEntryPoint],
+  outfile: bridgeOutFile,
+  bundle: true,
+  platform: 'node',
+  target: 'node22',
+  format: 'esm',
+  external: ['node:*'],
+  treeShaking: true,
+  sourcemap: false,
+  logLevel: 'info',
+  banner: {
+    js: '// Fugue standalone lightweight MCP memory stdio bridge (ESM, Node >=22, zero SQLite).'
+  }
+});
+const bridgeInfo = await stat(bridgeOutFile);
+const bridgeKib = (bridgeInfo.size / 1024).toFixed(1);
+console.log(
+  `[bundle:daemon] Wrote ${path.relative(repoRoot, bridgeOutFile)} (${bridgeKib} KiB)`
+);

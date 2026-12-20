@@ -24,7 +24,7 @@ import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
 import { registerCloudRpcMethods } from './cloud-rpc.js';
 import { registerSkillsAndMemoryRpcMethods } from './skills-memory-rpc.js';
-import type { RpcMethodHandler } from './types.js';
+import type { GatewaySessionController, RpcMethodHandler } from './types.js';
 
 export interface SystemCloudRpcRegistrationContext {
   registerMethod: (method: string, handler: RpcMethodHandler) => void;
@@ -32,6 +32,7 @@ export interface SystemCloudRpcRegistrationContext {
   runtimeSettings?: RuntimeSettingsStore;
   skillsManager?: SkillsManager;
   cloudConnector?: CloudConnector;
+  sessionHost?: GatewaySessionController;
   syncLanListener: () => Promise<void>;
 }
 
@@ -200,6 +201,9 @@ export function registerSystemAndCloudRpcMethods(ctx: SystemCloudRpcRegistration
       ...(shareCrossEngineMemory !== undefined ? { shareCrossEngineMemory } : {})
     };
     const preferences = await runtimeSettings.updateGeneralPreferences(patch);
+    if (preferences.shareCrossEngineMemory === false) {
+      await ctx.sessionHost?.invalidateShareCrossEngineMemory?.();
+    }
     return { preferences };
   });
 

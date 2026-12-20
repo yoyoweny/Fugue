@@ -288,4 +288,4 @@ export {
   type ResolvedEmbeddingRuntime,
   type RunningLocalDaemon,
   type StartLocalDaemonOverrides
-} from './daemon-main.js';
+} from './daemon/index.js';

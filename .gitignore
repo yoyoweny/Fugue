@@ -53,6 +53,7 @@ build/
 out/
 target/
 apps/desktop/resources/daemon.mjs
+apps/desktop/resources/mcp-memory-bridge.mjs
 apps/desktop/release/
 .turbo/
 coverage/

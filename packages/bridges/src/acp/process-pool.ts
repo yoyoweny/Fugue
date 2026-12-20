@@ -352,9 +352,14 @@ export class AcpProcessPool {
 
   async evictEngine(engineType: ExternalBridgeEngineType): Promise<number> {
     this.engineEpochs.set(engineType, (this.engineEpochs.get(engineType) ?? 0) + 1);
+    return this.evictWhere((entry) => entry.engineType === engineType);
+  }
+
+  async evictWhere(predicate: (entry: PooledAcpProcessEntry) => boolean): Promise<number> {
     const targets: PooledAcpProcessEntry[] = [];
     for (const [key, entry] of [...this.entries.entries()]) {
-      if (entry.engineType === engineType) {
+      if (predicate(entry)) {
+        this.keyEpochs.set(key, (this.keyEpochs.get(key) ?? 0) + 1);
         this.deleteAndNotify(key, entry);
         targets.push(entry);
       }

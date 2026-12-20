@@ -25,6 +25,7 @@ import {
   formatCanonicalTurnMessage,
   MCP_MEMORY_MAX_OUTPUT_CHARS,
   normalizeEngineLabel,
+  sanitizeAgentPlanForMcp,
   sanitizeStateCardForClearance
 } from './session-extractors.js';
 import type { McpMemoryTokenScope } from './token-registry.js';
@@ -117,9 +118,9 @@ async function loadScopedSessionData(deps: McpMemoryToolDeps, scope: McpMemoryTo
     docClearances,
     lineageClearances
   });
-  const referencedArtifactIds = collectSessionArtifactIds(rawMessages);
+  // P0-1: Collect trusted artifact IDs ONLY from sanitized tool_result blocks (never user/assistant text).
+  const referencedArtifactIds = collectSessionArtifactIds(sanitized.messages);
   return {
-    rawMessages,
     sanitizedMessages: sanitized.messages,
     blockedArtifactIds: sanitized.blockedArtifactIds,
     referencedArtifactIds,
@@ -142,6 +143,7 @@ export async function executeMcpMemoryTool(
       ? serializeStateCardJson(
           sanitizeStateCardForClearance(
             rawCard,
+            scope.workspaceRoot,
             ctx.allowedTiers,
             ctx.docClearances,
             ctx.lineageClearances
@@ -149,7 +151,14 @@ export async function executeMcpMemoryTool(
           { workspaceRoot: scope.workspaceRoot, maxBytes: MAX_STATE_CARD_UTF8_BYTES }
         )
       : undefined;
-    const activePlan = deps.orchestrator.store.getAgentPlan(scope.agentId) ?? null;
+    const rawPlan = deps.orchestrator.store.getAgentPlan(scope.agentId);
+    const activePlan = sanitizeAgentPlanForMcp(
+      rawPlan,
+      scope.workspaceRoot,
+      ctx.allowedTiers,
+      ctx.docClearances,
+      ctx.lineageClearances
+    );
     const engineSwitchHistory = extractEngineSwitchHistory(
       ctx.sanitizedMessages,
       serializedCard?.card
@@ -202,7 +211,11 @@ export async function executeMcpMemoryTool(
       candidates = candidates.filter(
         (msg) =>
           matchingTurns.has(msg.turnIndex) &&
-          (msg.role === 'user' || normalizeEngineLabel(msg.originEngineType) === engineFilter)
+          (msg.role === 'user' ||
+            (msg.role === 'tool' &&
+              (msg.originEngineType === undefined ||
+                normalizeEngineLabel(msg.originEngineType) === engineFilter)) ||
+            normalizeEngineLabel(msg.originEngineType) === engineFilter)
       );
     }
 
@@ -292,13 +305,6 @@ export async function executeMcpMemoryTool(
     const stem = rawId.replace(/\.(txt|log)$/i, '');
     const ctx = await loadScopedSessionData(deps, scope);
 
-    if (!ctx.referencedArtifactIds.has(rawId) && !ctx.referencedArtifactIds.has(stem)) {
-      return {
-        isError: true,
-        text: `Archived artifact "${rawId}" is not referenced by this session.`
-      };
-    }
-
     const blockedTier = ctx.blockedArtifactIds.get(rawId) ?? ctx.blockedArtifactIds.get(stem);
     if (blockedTier) {
       return {
@@ -307,9 +313,17 @@ export async function executeMcpMemoryTool(
       };
     }
 
+    if (!ctx.referencedArtifactIds.has(rawId) && !ctx.referencedArtifactIds.has(stem)) {
+      return {
+        isError: true,
+        text: `Archived artifact "${rawId}" is not referenced by this session.`
+      };
+    }
+
     const dirs: string[] = [path.join(scope.workspaceRoot, '.trace', 'artifacts')];
     if (deps.artifactDir) dirs.unshift(deps.artifactDir);
-    const artifact = readArtifactById(dirs, rawId, MCP_MEMORY_MAX_OUTPUT_CHARS - 200);
+    // P0-1: Read FULL untruncated content first so clearance markers past 12,000 chars cannot evade detection.
+    const artifact = readArtifactById(dirs, rawId, Number.POSITIVE_INFINITY);
     if (!artifact) {
       return {
         isError: true,
@@ -331,8 +345,7 @@ export async function executeMcpMemoryTool(
     }
 
     const scrubbed = scrubPersonalPathsInText(artifact.content, scope.workspaceRoot);
-    const suffix = artifact.truncated ? '\n... [artifact output truncated]' : '';
-    return { text: clipMcpOutput(`[Artifact ${rawId}]\n${scrubbed}${suffix}`) };
+    return { text: clipMcpOutput(`[Artifact ${rawId}]\n${scrubbed}`) };
   }
 
   if (toolName === 'fugue_list_workspace_changes') {
@@ -341,15 +354,41 @@ export async function executeMcpMemoryTool(
     const safeCard = rawCard
       ? sanitizeStateCardForClearance(
           rawCard,
+          scope.workspaceRoot,
           ctx.allowedTiers,
           ctx.docClearances,
           ctx.lineageClearances
         )
       : undefined;
-    const changes = extractWorkspaceChanges(ctx.sanitizedMessages, scope.workspaceRoot, safeCard);
+    const allChanges = extractWorkspaceChanges(ctx.sanitizedMessages, scope.workspaceRoot, safeCard);
+    const boundedChanges = [];
+    let truncated = false;
+    for (const change of allChanges) {
+      const candidate = JSON.stringify(
+        {
+          totalFiles: allChanges.length,
+          returnedFiles: boundedChanges.length + 1,
+          truncated: boundedChanges.length + 1 < allChanges.length,
+          changes: [...boundedChanges, change]
+        },
+        null,
+        2
+      );
+      if (candidate.length > MCP_MEMORY_MAX_OUTPUT_CHARS) {
+        truncated = true;
+        break;
+      }
+      boundedChanges.push(change);
+    }
     return {
-      text: clipMcpOutput(
-        JSON.stringify({ totalFiles: changes.length, changes }, null, 2)
+      text: JSON.stringify(
+        {
+          totalFiles: allChanges.length,
+          ...(truncated ? { returnedFiles: boundedChanges.length, truncated: true } : {}),
+          changes: boundedChanges
+        },
+        null,
+        2
       )
     };
   }

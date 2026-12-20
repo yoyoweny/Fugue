@@ -276,9 +276,8 @@ export async function planBridgeHandoffAndSessionHint(params: {
         ...(desiredConfigOptions !== undefined ? { desiredConfigOptions } : {}),
         planModeFallbackPrefix: BRIDGE_PLAN_MODE_PREFIX,
         ...(buildFullProjectionFallback !== undefined ? { buildFullProjectionFallback } : {}),
-        ...(memoryMount.resolveMcpServers !== undefined
-          ? { resolveMcpServers: memoryMount.resolveMcpServers }
-          : {}),
+        ...(memoryMount.resolveMcpServers !== undefined ? { resolveMcpServers: memoryMount.resolveMcpServers } : {}),
+        ...(memoryMount.onMcpMountFailed !== undefined ? { onMcpMountFailed: memoryMount.onMcpMountFailed } : {}),
         onSessionStateChanged: (update) => {
           applyObservedUpdate(observedState, update);
           const prevLive = session.liveAcpMetaByEngine.get(engineType) ?? {};

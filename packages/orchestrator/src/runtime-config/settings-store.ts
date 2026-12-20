@@ -64,6 +64,9 @@ export class RuntimeSettingsStore {
   readonly filePath: string;
   private settings: PersistedRuntimeSettings;
   private pending: Promise<void> = Promise.resolve();
+  private readonly preferencesListeners = new Set<
+    (next: GeneralUserPreferences, prev: GeneralUserPreferences) => void
+  >();
 
   constructor(options: RuntimeSettingsStoreOptions) {
     if (!options.dataDir.trim()) {
@@ -257,14 +260,31 @@ export class RuntimeSettingsStore {
     return cloneGeneralPreferences(this.settings.generalPreferences);
   }
 
+  onPreferencesChanged(
+    listener: (next: GeneralUserPreferences, prev: GeneralUserPreferences) => void
+  ): () => void {
+    this.preferencesListeners.add(listener);
+    return () => {
+      this.preferencesListeners.delete(listener);
+    };
+  }
+
   async updateGeneralPreferences(
     patch: PreferencesUpdateRpcParams
   ): Promise<GeneralUserPreferences> {
+    const prev = this.getGeneralPreferences();
     await this.mutate((draft) => {
       draft.generalPreferences = applyGeneralPreferencesPatch(draft.generalPreferences, patch);
     });
     const next = this.getGeneralPreferences();
     setRuntimeObserverEnabled(next.anonymousDiagnosticsEnabled ?? true);
+    for (const listener of this.preferencesListeners) {
+      try {
+        listener(next, prev);
+      } catch {
+        // Ignore preference listener errors.
+      }
+    }
     return next;
   }
 

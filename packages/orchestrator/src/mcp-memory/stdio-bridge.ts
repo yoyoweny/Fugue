@@ -4,6 +4,7 @@ import { StringDecoder } from 'node:string_decoder';
 export const MCP_MEMORY_BRIDGE_FLAG = '--mcp-memory-bridge';
 
 const MAX_STDIO_LINE_BYTES = 1024 * 1024;
+const MAX_PENDING_FRAMES = 64;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
@@ -57,13 +58,13 @@ function extractJsonRpcId(parsed: unknown): string | number | null | undefined {
 
 /**
  * Lightweight MCP stdio-to-loopback-HTTP JSON-RPC 2.0 relay invoked via
- * `<daemon> --mcp-memory-bridge`.
+ * `--mcp-memory-bridge` (or standalone `mcp-memory-bridge.mjs`).
  *
  * Security & Framing Guarantees:
  * - Captures and immediately scrubs `FUGUE_MCP_MEMORY_TOKEN` from `process.env`.
  * - Strictly refuses non-loopback `FUGUE_MCP_MEMORY_URL` targets.
  * - Keeps `stdout` 100% pure newline-delimited JSON-RPC 2.0 frames (zero logs/warnings).
- * - Never initializes SQLite or Gateway; exits cleanly on `stdin` EOF or termination signal.
+ * - Enforces bounded pending-frame backpressure, handles `stdout` `EPIPE` & `stdin` `close`.
  */
 export async function runMcpMemoryStdioBridge(
   options: McpMemoryStdioBridgeOptions = {}
@@ -75,7 +76,6 @@ export async function runMcpMemoryStdioBridge(
     throw new Error('FUGUE_MCP_MEMORY_TOKEN environment variable is required.');
   }
 
-  // Scrub token from process.env immediately after capture.
   if (envSource === process.env) {
     delete process.env.FUGUE_MCP_MEMORY_TOKEN;
   }
@@ -96,7 +96,12 @@ export async function runMcpMemoryStdioBridge(
 
   const writeFrame = (payload: unknown): void => {
     if (stopped) return;
-    stdout.write(`${JSON.stringify(payload)}\n`);
+    try {
+      stdout.write(`${JSON.stringify(payload)}\n`);
+    } catch {
+      stopped = true;
+      shutdownController.abort();
+    }
   };
 
   const forwardLine = async (rawLine: string): Promise<void> => {
@@ -139,29 +144,33 @@ export async function runMcpMemoryStdioBridge(
         signal: reqController.signal
       });
 
-      if (response.status === 202 || response.status === 204 || reqId === undefined) {
+      // P2-2: Only suppress stdout on HTTP 202/204 so JSON-RPC -32600 errors for id-less invalid
+      // envelopes still reach stdout cleanly.
+      if (response.status === 202 || response.status === 204) {
         return;
       }
 
       const bodyText = await response.text();
       if (!response.ok) {
-        if (reqId !== undefined) {
-          let errMsg = `HTTP ${response.status}`;
-          try {
-            const errJson = JSON.parse(bodyText) as { message?: string; error?: string };
-            if (typeof errJson.message === 'string' && errJson.message.length > 0) {
-              errMsg = `${errMsg}: ${errJson.message}`;
-            } else if (typeof errJson.error === 'string' && errJson.error.length > 0) {
-              errMsg = `${errMsg}: ${errJson.error}`;
-            }
-          } catch {
-            // Keep generic status text.
+        let errMsg = `HTTP ${response.status}`;
+        try {
+          const errJson = JSON.parse(bodyText) as { message?: string; error?: string };
+          if (typeof errJson.message === 'string' && errJson.message.length > 0) {
+            errMsg = `${errMsg}: ${errJson.message}`;
+          } else if (typeof errJson.error === 'string' && errJson.error.length > 0) {
+            errMsg = `${errMsg}: ${errJson.error}`;
           }
+        } catch {
+          // Keep generic status text.
+        }
+        if (reqId !== undefined) {
           writeFrame({
             jsonrpc: '2.0',
             id: reqId,
             error: { code: -32001, message: errMsg }
           });
+        } else {
+          stderr.write(`[fugue-mcp-memory-bridge] notification rejected: ${errMsg}\n`);
         }
         return;
       }
@@ -178,6 +187,8 @@ export async function runMcpMemoryStdioBridge(
             id: reqId,
             error: { code: -32603, message: 'Daemon returned malformed JSON-RPC response.' }
           });
+        } else {
+          stderr.write('[fugue-mcp-memory-bridge] malformed JSON response for id-less frame.\n');
         }
       }
     } catch (err) {
@@ -199,11 +210,28 @@ export async function runMcpMemoryStdioBridge(
   };
 
   let chain: Promise<void> = Promise.resolve();
+  let pendingCount = 0;
+  let pausedForBackpressure = false;
+
   const enqueueLine = (line: string): void => {
-    chain = chain.then(() => forwardLine(line)).catch((err: unknown) => {
-      const detail = err instanceof Error ? err.message : String(err);
-      stderr.write(`[fugue-mcp-memory-bridge] unexpected frame error: ${detail}\n`);
-    });
+    pendingCount += 1;
+    if (pendingCount >= MAX_PENDING_FRAMES && !pausedForBackpressure) {
+      pausedForBackpressure = true;
+      stdin.pause();
+    }
+    chain = chain
+      .then(() => forwardLine(line))
+      .catch((err: unknown) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        stderr.write(`[fugue-mcp-memory-bridge] unexpected frame error: ${detail}\n`);
+      })
+      .finally(() => {
+        pendingCount = Math.max(0, pendingCount - 1);
+        if (pausedForBackpressure && pendingCount < Math.floor(MAX_PENDING_FRAMES / 2) && !stopped) {
+          pausedForBackpressure = false;
+          stdin.resume();
+        }
+      });
   };
 
   await new Promise<void>((resolve) => {
@@ -211,13 +239,26 @@ export async function runMcpMemoryStdioBridge(
     let buffer = '';
     let droppingOversizedLine = false;
     let finished = false;
+    let endReceived = false;
 
     const finish = (): void => {
       if (finished) return;
       finished = true;
+      stdout.removeListener('error', onStdoutError);
       detachSignals?.();
       resolve();
     };
+
+    const onStdoutError = (err: NodeJS.ErrnoException): void => {
+      stopped = true;
+      shutdownController.abort(err);
+      stdin.pause();
+      if (err.code !== 'EPIPE') {
+        stderr.write(`[fugue-mcp-memory-bridge] stdout error: ${err.message}\n`);
+      }
+      finish();
+    };
+    stdout.on('error', onStdoutError);
 
     let detachSignals: (() => void) | undefined;
     if (options.installSignalHandlers) {
@@ -273,6 +314,7 @@ export async function runMcpMemoryStdioBridge(
     });
 
     stdin.on('end', () => {
+      endReceived = true;
       const tail = droppingOversizedLine ? '' : `${buffer}${decoder.end()}`.trim();
       buffer = '';
       droppingOversizedLine = false;
@@ -280,6 +322,12 @@ export async function runMcpMemoryStdioBridge(
         enqueueLine(tail);
       }
       void chain.finally(finish);
+    });
+
+    stdin.on('close', () => {
+      if (!endReceived) {
+        void chain.finally(finish);
+      }
     });
 
     stdin.on('error', () => {

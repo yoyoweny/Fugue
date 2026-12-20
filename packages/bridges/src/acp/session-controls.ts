@@ -313,14 +313,20 @@ export async function resolveOrCreateAcpSession(params: {
   let effectiveHandoff: CrossEngineContextHandoff | undefined =
     plannedMode === 'reuse_warm' ? undefined : dispatchParams.contextHandoff;
 
+  const stripMemoryHint = (md: string): string =>
+    md.replace(/\n\nFull session history, archived tool outputs[^\n]+/g, '');
+
   if (isWarmReuse && entry.sessionId && plannedMode !== 'full_projection') {
     const warmMounted = Boolean(entry.memoryMcpMounted);
     if (effectiveHandoff !== undefined && effectiveHandoff.memoryMcpMounted !== warmMounted) {
-      effectiveHandoff = { ...effectiveHandoff, memoryMcpMounted: warmMounted };
+      effectiveHandoff = {
+        ...effectiveHandoff,
+        summaryMarkdown: warmMounted ? effectiveHandoff.summaryMarkdown : stripMemoryHint(effectiveHandoff.summaryMarkdown),
+        memoryMcpMounted: warmMounted
+      };
     }
     return {
-      sessionId: entry.sessionId,
-      effectiveHandoffMode,
+      sessionId: entry.sessionId, effectiveHandoffMode,
       ...(effectiveHandoff !== undefined ? { effectiveHandoff } : {}),
       memoryMcpMounted: warmMounted
     };
@@ -337,64 +343,47 @@ export async function resolveOrCreateAcpSession(params: {
         ? await hint.buildFullProjectionFallback(memoryMcpMounted)
         : {
             ...effectiveHandoff,
-            summaryMarkdown: memoryMcpMounted
-              ? effectiveHandoff.summaryMarkdown
-              : effectiveHandoff.summaryMarkdown.replace(/\n\nFull session history, archived tool outputs[^\n]+/g, ''),
+            summaryMarkdown: memoryMcpMounted ? effectiveHandoff.summaryMarkdown : stripMemoryHint(effectiveHandoff.summaryMarkdown),
             memoryMcpMounted
           };
   }
 
   const canTryLoad =
     (plannedMode === 'delta_catchup' || plannedMode === 'reuse_warm') &&
-    typeof hint?.persistedSessionId === 'string' &&
-    hint.persistedSessionId.length > 0 &&
+    typeof hint?.persistedSessionId === 'string' && hint.persistedSessionId.length > 0 &&
     entry.initializeResult.agentCapabilities?.loadSession === true;
 
   if (canTryLoad) {
     try {
       const loadRes = await session.sendRequest<AcpSessionLoadResult>(
-        'session/load',
-        { sessionId: hint!.persistedSessionId!, cwd: dispatchParams.workspaceRoot, mcpServers },
-        initializeTimeoutMs
+        'session/load', { sessionId: hint!.persistedSessionId!, cwd: dispatchParams.workspaceRoot, mcpServers }, initializeTimeoutMs
       );
-      const sessionId =
-        typeof loadRes?.sessionId === 'string' && loadRes.sessionId.length > 0
-          ? loadRes.sessionId
-          : hint!.persistedSessionId!;
+      if (memoryMcpMounted && session.isExited()) hint?.onMcpMountFailed?.();
+      const sessionId = typeof loadRes?.sessionId === 'string' && loadRes.sessionId.length > 0 ? loadRes.sessionId : hint!.persistedSessionId!;
       entry.sessionId = sessionId;
       applySessionMetaToEntry(entry, extractAcpSessionMetadata(loadRes));
-      return {
-        sessionId,
-        effectiveHandoffMode: plannedMode,
-        ...(effectiveHandoff !== undefined ? { effectiveHandoff } : {}),
-        memoryMcpMounted
-      };
-    } catch {
-      // Fall back seamlessly to `session/new` + `full_projection`.
-    }
+      return { sessionId, effectiveHandoffMode: plannedMode, ...(effectiveHandoff !== undefined ? { effectiveHandoff } : {}), memoryMcpMounted };
+    } catch { /* Fall back seamlessly to `session/new` + `full_projection`. */ }
   }
 
   if (plannedMode !== 'full_projection') {
-    effectiveHandoff = hint?.buildFullProjectionFallback
-      ? await hint.buildFullProjectionFallback(memoryMcpMounted)
-      : undefined;
+    effectiveHandoff = hint?.buildFullProjectionFallback ? await hint.buildFullProjectionFallback(memoryMcpMounted) : undefined;
     effectiveHandoffMode = 'full_projection';
   }
 
-  const newSession = await session.sendRequest<AcpSessionNewResult>(
-    'session/new',
-    { cwd: dispatchParams.workspaceRoot, mcpServers },
-    initializeTimeoutMs
-  );
-  if (!newSession || typeof newSession.sessionId !== 'string' || newSession.sessionId.length === 0) {
-    throw new Error('ACP session/new returned invalid sessionId.');
+  try {
+    const newSession = await session.sendRequest<AcpSessionNewResult>(
+      'session/new', { cwd: dispatchParams.workspaceRoot, mcpServers }, initializeTimeoutMs
+    );
+    if (!newSession || typeof newSession.sessionId !== 'string' || newSession.sessionId.length === 0) {
+      throw new Error('ACP session/new returned invalid sessionId.');
+    }
+    if (memoryMcpMounted && session.isExited()) hint?.onMcpMountFailed?.();
+    entry.sessionId = newSession.sessionId;
+    applySessionMetaToEntry(entry, extractAcpSessionMetadata(newSession));
+    return { sessionId: newSession.sessionId, effectiveHandoffMode, ...(effectiveHandoff !== undefined ? { effectiveHandoff } : {}), memoryMcpMounted };
+  } catch (err) {
+    if (memoryMcpMounted) hint?.onMcpMountFailed?.();
+    throw err;
   }
-  entry.sessionId = newSession.sessionId;
-  applySessionMetaToEntry(entry, extractAcpSessionMetadata(newSession));
-  return {
-    sessionId: newSession.sessionId,
-    effectiveHandoffMode,
-    ...(effectiveHandoff !== undefined ? { effectiveHandoff } : {}),
-    memoryMcpMounted
-  };
 }

@@ -1,6 +1,10 @@
 export {
   createMcpMemoryHostContext,
   planAcpMemoryMcpMount,
+  revokeAndEvictForModel,
+  revokeAndEvictForProject,
+  revokeAndEvictForShareMemoryDisabled,
+  revokeAndEvictOnAgentModelChange,
   type AcpMemoryMountPlan,
   type McpMemoryEndpointConfig
 } from './host-binding.js';

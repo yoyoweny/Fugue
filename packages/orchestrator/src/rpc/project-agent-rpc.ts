@@ -220,6 +220,7 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
 
     if (modelId !== undefined) {
       ctx.sessionHost?.clearAgentModelProfile?.(updated.agentId);
+      if (modelId !== existing.modelId) await ctx.sessionHost?.onAgentModelChanged?.(updated.agentId, existing.modelId, updated.modelId);
     }
     if (effectiveEffortPatch !== undefined) {
       ctx.sessionHost?.setAgentReasoningEffort?.(updated.agentId, effectiveEffortPatch);

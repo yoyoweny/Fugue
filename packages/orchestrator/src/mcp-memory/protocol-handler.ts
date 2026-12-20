@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { scrubPersonalPathsInText } from '@fugue/client-core';
 import {
   parseBearerToken,
   readRequestBodyWithLimit,
@@ -82,9 +83,8 @@ export async function handleMcpMemoryJsonRpc(
 
   const method = rawMsg['method'];
   if (typeof method !== 'string' || method.trim().length === 0) {
-    return id !== undefined
-      ? rpcError(id, JSON_RPC_INVALID_REQUEST, 'Missing JSON-RPC "method" field.')
-      : null;
+    // P2-2: Missing/invalid method MUST return JSON-RPC -32600 even when `id` is omitted.
+    return rpcError(id ?? null, JSON_RPC_INVALID_REQUEST, 'Missing JSON-RPC "method" field.');
   }
 
   // Notifications carry no `id` and MUST NOT produce a JSON-RPC response payload.
@@ -151,8 +151,9 @@ export async function handleMcpMemoryJsonRpc(
         isError: Boolean(outcome.isError)
       });
     } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      return rpcError(id, JSON_RPC_INTERNAL_ERROR, `Tool execution failed: ${detail}`);
+      const rawDetail = err instanceof Error ? err.message : String(err);
+      const safeDetail = scrubPersonalPathsInText(rawDetail, scope.workspaceRoot);
+      return rpcError(id, JSON_RPC_INTERNAL_ERROR, `Tool execution failed: ${safeDetail}`);
     }
   }
 
@@ -212,12 +213,21 @@ export async function handleMcpMemoryHttpRequest(
     rawBody = await readRequestBodyWithLimit(req, MAX_MCP_MEMORY_BODY_BYTES);
   } catch (err) {
     const isTooLarge = err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE';
-    writeJson(res, isTooLarge ? 413 : 400, {
-      error: isTooLarge ? 'PAYLOAD_TOO_LARGE' : 'BAD_REQUEST',
-      message: isTooLarge
-        ? `MCP memory request exceeded ${MAX_MCP_MEMORY_BODY_BYTES} bytes.`
-        : 'Failed to read MCP memory request body.'
+    // P2-1: Flush HTTP 413 cleanly with Connection: close before tearing down the socket.
+    res.once('finish', () => {
+      if (isTooLarge) req.socket?.destroy();
     });
+    writeJson(
+      res,
+      isTooLarge ? 413 : 400,
+      {
+        error: isTooLarge ? 'PAYLOAD_TOO_LARGE' : 'BAD_REQUEST',
+        message: isTooLarge
+          ? `MCP memory request exceeded ${MAX_MCP_MEMORY_BODY_BYTES} bytes.`
+          : 'Failed to read MCP memory request body.'
+      },
+      isTooLarge ? { Connection: 'close' } : undefined
+    );
     return;
   }
 

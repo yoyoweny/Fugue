@@ -32,7 +32,7 @@ import {
   VALID_TRUST_DOMAINS
 } from '../rpc/rpc-utils.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
-import type { RpcMethodHandler } from './types.js';
+import type { GatewaySessionController, RpcMethodHandler } from './types.js';
 
 function defaultDialectForProvider(provider: ProviderFamily): ProviderDialect {
   if (provider === 'anthropic') return 'anthropic-messages';
@@ -60,6 +60,7 @@ export function registerModelUpdateRpcMethod(ctx: {
   registerMethod: (method: string, handler: RpcMethodHandler) => void;
   modelRegistry?: ModelRegistry;
   runtimeSettings?: RuntimeSettingsStore;
+  sessionHost?: GatewaySessionController;
 }): void {
   const { registerMethod, modelRegistry, runtimeSettings } = ctx;
   if (!runtimeSettings || !modelRegistry) {
@@ -333,6 +334,9 @@ export function registerModelUpdateRpcMethod(ctx: {
       modelRegistry.registerScoped(nextProfile);
     } else {
       modelRegistry.register(nextProfile);
+    }
+    if (referenceProfile?.trustDomain !== trustDomain || existingCfg?.trustDomain !== trustDomain) {
+      await ctx.sessionHost?.invalidateModelClearance?.(modelId);
     }
     return persisted;
   });

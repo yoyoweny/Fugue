@@ -42,6 +42,8 @@ afterEach(async () => {
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, '../../..');
 const BUNDLED_DAEMON_PATH = path.resolve(REPO_ROOT, 'apps/desktop/resources/daemon.mjs');
+const BUNDLED_BRIDGE_PATH = path.resolve(REPO_ROOT, 'apps/desktop/resources/mcp-memory-bridge.mjs');
+const COMPILED_DAEMON_MAIN_PATH = path.resolve(REPO_ROOT, 'packages/orchestrator/dist/daemon-main.js');
 
 /**
  * Real-subprocess mock ACP server supporting BOTH:
@@ -481,13 +483,33 @@ function seedLongCrossEngineSession(params: {
       createdAt: 100
     },
     {
-      id: 'm_a1',
+      id: 'm_a1_call',
       role: 'assistant',
       turnIndex: 1,
       originEngineType: 'direct',
       originModelId: 'gpt-5',
       blocks: [
         { type: 'tool_call', callId: 'call_big_1', toolName: 'read_file', args: { path: 'logs/build.log' } },
+        {
+          type: 'tool_call',
+          callId: 'call_edit_1',
+          toolName: 'edit_file',
+          args: { path: path.join(params.workspaceRoot, 'src/auth/token.ts') }
+        },
+        {
+          type: 'tool_call',
+          callId: 'call_edit_fail',
+          toolName: 'edit_file',
+          args: { path: path.join(params.workspaceRoot, 'src/never-changed.ts') }
+        }
+      ],
+      createdAt: 105
+    },
+    {
+      id: 'm_t1',
+      role: 'tool',
+      turnIndex: 1,
+      blocks: [
         {
           type: 'tool_result',
           callId: 'call_big_1',
@@ -497,20 +519,29 @@ function seedLongCrossEngineSession(params: {
           isError: false
         },
         {
-          type: 'tool_call',
-          callId: 'call_edit_1',
-          toolName: 'edit_file',
-          args: { path: path.join(params.workspaceRoot, 'src/auth/token.ts') }
-        },
-        {
           type: 'tool_result',
           callId: 'call_edit_1',
           toolName: 'edit_file',
           content: `[file.diff | path=${path.join(params.workspaceRoot, 'src/auth/token.ts')} | +18/-4]`,
           isError: false
         },
-        { type: 'text', text: 'Set ALPHA_SECRET_PORT=7419 in auth config.' }
+        {
+          type: 'tool_result',
+          callId: 'call_edit_fail',
+          toolName: 'edit_file',
+          content: 'Permission denied editing src/never-changed.ts',
+          isError: true
+        }
       ],
+      createdAt: 108
+    },
+    {
+      id: 'm_a1',
+      role: 'assistant',
+      turnIndex: 1,
+      originEngineType: 'direct',
+      originModelId: 'gpt-5',
+      blocks: [{ type: 'text', text: 'Set ALPHA_SECRET_PORT=7419 in auth config.' }],
       createdAt: 110
     },
     {
@@ -521,13 +552,21 @@ function seedLongCrossEngineSession(params: {
       createdAt: 120
     },
     {
-      id: 'm_a2',
+      id: 'm_a2_call',
       role: 'assistant',
       turnIndex: 2,
       originEngineType: 'direct',
       originModelId: 'local-private-model',
       blocks: [
-        { type: 'tool_call', callId: 'call_secret_1', toolName: 'kb_read_section', args: { docId: 'doc_conf_1' } },
+        { type: 'tool_call', callId: 'call_secret_1', toolName: 'kb_read_section', args: { docId: 'doc_conf_1' } }
+      ],
+      createdAt: 125
+    },
+    {
+      id: 'm_t2',
+      role: 'tool',
+      turnIndex: 2,
+      blocks: [
         {
           type: 'tool_result',
           callId: 'call_secret_1',
@@ -535,9 +574,17 @@ function seedLongCrossEngineSession(params: {
           content: `[clearance=confidential] ${confidentialStub.stub}`,
           archivedArtifactPath: confidentialStub.artifactPath,
           isError: false
-        },
-        { type: 'text', text: 'Reviewed confidential doc_conf_1.' }
+        }
       ],
+      createdAt: 128
+    },
+    {
+      id: 'm_a2',
+      role: 'assistant',
+      turnIndex: 2,
+      originEngineType: 'direct',
+      originModelId: 'local-private-model',
+      blocks: [{ type: 'text', text: 'Reviewed confidential doc_conf_1.' }],
       createdAt: 130
     }
   ];
@@ -656,7 +703,7 @@ describe('Phase U3: Built-in fugue-session-memory MCP Server (HTTP Priority, Ele
       const issuedB = host.mcpMemoryTokens.issue({
         projectId: projB.projectId,
         agentId: agentB.agentId,
-        allowedClearanceTiers: ['public', 'internal', 'confidential'],
+        allowedClearanceTiers: ['public', 'internal'],
         workspaceRoot: workspaceB,
         engineType: 'acp:claude-code'
       });
@@ -1037,13 +1084,16 @@ describe('Phase U3: Built-in fugue-session-memory MCP Server (HTTP Priority, Ele
       expect(artifactText).toContain('ARCHIVED_TAIL_MARKER_Z9');
       expect(artifactText).not.toContain(artifactDir);
 
-      // 5. fugue_list_workspace_changes deduplicates repo-relative paths + sums +add/-del
+      // 5. fugue_list_workspace_changes deduplicates repo-relative paths, avoids 2x double-count, skips failed edits
       const changesPayload = JSON.parse(report.changesRes.body.result.content[0].text);
       const tokenEntry = changesPayload.changes.find(
         (c: { path: string }) => c.path === 'src/auth/token.ts'
       );
       const serverEntry = changesPayload.changes.find(
         (c: { path: string }) => c.path === 'src/mcp/server.ts'
+      );
+      const failedEntry = changesPayload.changes.find(
+        (c: { path: string }) => c.path === 'src/never-changed.ts'
       );
       expect(tokenEntry).toBeDefined();
       expect(tokenEntry.additions).toBe(23);
@@ -1052,6 +1102,7 @@ describe('Phase U3: Built-in fugue-session-memory MCP Server (HTTP Priority, Ele
       expect(serverEntry).toBeDefined();
       expect(serverEntry.additions).toBe(42);
       expect(serverEntry.deletions).toBe(0);
+      expect(failedEntry).toBeUndefined();
     } finally {
       await gateway.stop();
       host.close();
@@ -1159,30 +1210,44 @@ describe('Phase U3: Built-in fugue-session-memory MCP Server (HTTP Priority, Ele
         expect(parsed.jsonrpc).toBe('2.0');
       }
 
-      // Bonus smoke check against bundled apps/desktop/resources/daemon.mjs when built
+      // Smoke check against bundled lightweight mcp-memory-bridge.mjs (and daemon.mjs) with ZERO SQLite warning without NODE_NO_WARNINGS
+      const standaloneScript = existsSync(BUNDLED_BRIDGE_PATH)
+        ? BUNDLED_BRIDGE_PATH
+        : COMPILED_DAEMON_MAIN_PATH;
+      expect(existsSync(standaloneScript)).toBe(true);
+      const smokeToken = host.mcpMemoryTokens.issue({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        allowedClearanceTiers: ['public', 'internal'],
+        workspaceRoot: workspace,
+        engineType: 'acp:codex'
+      });
+      const bundleSmoke = await runStdioSmokeAgainstScript({
+        scriptPath: standaloneScript,
+        endpointUrl: `http://127.0.0.1:${started.port}/mcp/memory`,
+        token: smokeToken.token,
+        query: 'ALPHA_SECRET_PORT'
+      });
+      expect(bundleSmoke.exitCode).toBe(0);
+      expect(bundleSmoke.stdoutLines).toHaveLength(3);
+      expect((bundleSmoke.initRes['result'] as { serverInfo: { name: string } }).serverInfo.name).toBe(
+        MCP_MEMORY_SERVER_NAME
+      );
+      expect((bundleSmoke.listRes['result'] as { tools: unknown[] }).tools).toHaveLength(5);
+      expect(
+        (bundleSmoke.searchRes['result'] as { content: Array<{ text: string }> }).content[0]!.text
+      ).toContain('ALPHA_SECRET_PORT=7419');
+
+      // Also verify bundled daemon.mjs --mcp-memory-bridge works cleanly when bundled
       if (existsSync(BUNDLED_DAEMON_PATH)) {
-        const smokeToken = host.mcpMemoryTokens.issue({
-          projectId: project.projectId,
-          agentId: agent.agentId,
-          allowedClearanceTiers: ['public', 'internal'],
-          workspaceRoot: workspace,
-          engineType: 'acp:codex'
-        });
-        const bundleSmoke = await runStdioSmokeAgainstScript({
+        const daemonSmoke = await runStdioSmokeAgainstScript({
           scriptPath: BUNDLED_DAEMON_PATH,
           endpointUrl: `http://127.0.0.1:${started.port}/mcp/memory`,
           token: smokeToken.token,
           query: 'ALPHA_SECRET_PORT'
         });
-        expect(bundleSmoke.exitCode).toBe(0);
-        expect(bundleSmoke.stdoutLines).toHaveLength(3);
-        expect((bundleSmoke.initRes['result'] as { serverInfo: { name: string } }).serverInfo.name).toBe(
-          MCP_MEMORY_SERVER_NAME
-        );
-        expect((bundleSmoke.listRes['result'] as { tools: unknown[] }).tools).toHaveLength(5);
-        expect(
-          (bundleSmoke.searchRes['result'] as { content: Array<{ text: string }> }).content[0]!.text
-        ).toContain('ALPHA_SECRET_PORT=7419');
+        expect(daemonSmoke.exitCode).toBe(0);
+        expect(daemonSmoke.stdoutLines).toHaveLength(3);
       }
     } finally {
       await gateway.stop();

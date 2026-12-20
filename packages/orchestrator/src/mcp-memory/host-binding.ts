@@ -20,8 +20,16 @@ export interface McpMemoryEndpointConfig {
 export interface AcpMemoryMountPlan {
   readonly canMount: boolean;
   readonly resolveMcpServers?: (capabilities?: AcpAgentCapabilities) => AcpMcpServerSpec[];
+  readonly onMcpMountFailed?: () => void;
 }
 
+/**
+ * P0-2: Resolves least-privilege clearance tiers for an agent's MCP memory session:
+ * - Explicit `agentClearanceOverrides` > `projectClearanceOverrides` take precedence.
+ * - Otherwise resolves the active model's trust domain (guarding `agentModelOverrides` by
+ *   matching `agent.modelId`) and caps external bridged engines (`engineType !== 'native'`)
+ *   at `resolveAllowedClearanceTiers('external_bridge')` (`['public', 'internal']`).
+ */
 export function resolveAgentMemoryClearanceTiers(
   state: SessionHostState,
   projectId: string,
@@ -38,11 +46,83 @@ export function resolveAgentMemoryClearanceTiers(
   }
   const agent = state.orchestrator.store.getAgent(agentId);
   const modelId = agent?.modelId ?? engineType;
+  const candidateAgentModel = state.agentModelOverrides.get(agentId);
+  const matchedAgentModel =
+    candidateAgentModel && (!agent || candidateAgentModel.id === agent.modelId)
+      ? candidateAgentModel
+      : undefined;
   const profile =
-    state.agentModelOverrides.get(agentId) ??
+    matchedAgentModel ??
     state.modelRegistry.get(modelId) ??
     state.externalModelRegistry?.get(modelId);
-  return resolveAllowedClearanceTiers(profile?.trustDomain ?? 'public_cloud');
+  const profileTiers = resolveAllowedClearanceTiers(profile?.trustDomain ?? 'public_cloud');
+  if (engineType !== 'native') {
+    const bridgeCap = new Set<AccessClearanceTier>(resolveAllowedClearanceTiers('external_bridge'));
+    return profileTiers.filter((t) => bridgeCap.has(t));
+  }
+  return profileTiers;
+}
+
+export async function revokeAndEvictForShareMemoryDisabled(state: SessionHostState): Promise<void> {
+  state.mcpMemoryTokens.revokeAll();
+  await state.acpProcessPool
+    .evictWhere((entry) => entry.memoryMcpMounted === true)
+    .catch(() => undefined);
+}
+
+export async function revokeAndEvictForProject(
+  state: SessionHostState,
+  projectId: string
+): Promise<void> {
+  state.mcpMemoryTokens.revokeForProject(projectId);
+  const agentIds = new Set(
+    state.orchestrator.store.listProjectAgents(projectId).map((a) => a.agentId)
+  );
+  if (agentIds.size === 0) return;
+  await state.acpProcessPool
+    .evictWhere((entry) => agentIds.has(entry.agentId))
+    .catch(() => undefined);
+}
+
+export async function revokeAndEvictOnAgentModelChange(
+  state: SessionHostState,
+  agentId: string,
+  prevModelId: string,
+  nextModelId: string
+): Promise<void> {
+  if (prevModelId === nextModelId) return;
+  const lookupTrust = (modelId: string) =>
+    (state.modelRegistry.get(modelId) ?? state.externalModelRegistry?.get(modelId))?.trustDomain ??
+    'public_cloud';
+  // Only revoke & evict when model trust domain changes; same-domain ACP switches use warm `session/set_model`.
+  if (lookupTrust(prevModelId) === lookupTrust(nextModelId)) return;
+  state.mcpMemoryTokens.revokeForAgent(agentId);
+  await state.acpProcessPool.evict(agentId).catch(() => undefined);
+}
+
+export async function revokeAndEvictForModel(
+  state: SessionHostState,
+  modelId: string
+): Promise<void> {
+  const trimmed = modelId.trim();
+  if (!trimmed) return;
+  const affectedAgentIds = new Set<string>();
+  for (const project of state.orchestrator.store.listProjects()) {
+    for (const agent of state.orchestrator.store.listProjectAgents(project.projectId)) {
+      const override = state.agentModelOverrides.get(agent.agentId);
+      if (agent.modelId === trimmed || override?.id === trimmed) {
+        affectedAgentIds.add(agent.agentId);
+      }
+    }
+  }
+  for (const agentId of affectedAgentIds) {
+    state.mcpMemoryTokens.revokeForAgent(agentId);
+  }
+  if (affectedAgentIds.size > 0) {
+    await state.acpProcessPool
+      .evictWhere((entry) => affectedAgentIds.has(entry.agentId))
+      .catch(() => undefined);
+  }
 }
 
 export function createMcpMemoryHostContext(
@@ -88,21 +168,23 @@ export function createMcpMemoryHostContext(
       if (!project) {
         return false;
       }
-      const currentWorkspace = resolveEffectiveWorkspaceRoot(project, agent);
-      return currentWorkspace === scope.workspaceRoot;
+      if (resolveEffectiveWorkspaceRoot(project, agent) !== scope.workspaceRoot) {
+        return false;
+      }
+      // P1-1: Immediately reject if live clearance was downgraded below minted token scope.
+      const liveSet = new Set<AccessClearanceTier>(
+        resolveAgentMemoryClearanceTiers(state, scope.projectId, scope.agentId, scope.engineType)
+      );
+      for (const tier of scope.allowedClearanceTiers) {
+        if (!liveSet.has(tier)) {
+          return false;
+        }
+      }
+      return true;
     }
   };
 }
 
-/**
- * Plans `fugue-session-memory` MCP mounting for an ACP turn.
- * - When `shareCrossEngineMemory === false`, immediately revokes any active tokens for
- *   `(agentId, engineType)` and returns `{ canMount: false }` so `mcpServers: []`.
- * - When enabled and the loopback daemon HTTP endpoint is live, returns a lazy resolver that
- *   mints a scoped least-privilege per-session token ONLY when `session/new` or `session/load`
- *   actually mounts the MCP server (choosing HTTP when `mcpCapabilities.http === true`, else
- *   Electron-safe stdio shim).
- */
 export async function planAcpMemoryMcpMount(
   state: SessionHostState,
   params: {
@@ -123,14 +205,28 @@ export async function planAcpMemoryMcpMount(
     state.mcpMemoryTokens.revokeForAgent(params.agentId, params.engineType);
   }
 
-  // If a warm pooled ACP process has a mismatched memory-MCP mount state (e.g. user toggled
-  // shareCrossEngineMemory mid-session), evict it so the next turn mounts the exact expected set.
   if (params.engineType !== 'native') {
     const existingEntry = state.acpProcessPool.getEntry(params.agentId, params.engineType);
-    if (existingEntry && existingEntry.memoryMcpMounted !== undefined && existingEntry.memoryMcpMounted !== canMount) {
-      await state.acpProcessPool.evict(params.agentId, params.engineType).catch(() => undefined);
-    } else if (canMount && existingEntry) {
-      state.mcpMemoryTokens.touchForAgentEngine(params.agentId, params.engineType);
+    if (existingEntry) {
+      // P1-5: Avoid thrashing non-HTTP warm entries when bridgeScriptPath is absent.
+      const existingSupportsHttp =
+        existingEntry.initializeResult.agentCapabilities?.mcpCapabilities?.http === true;
+      const expectedForExisting = canMount && (existingSupportsHttp || Boolean(bridgeScriptPath));
+      if (
+        existingEntry.memoryMcpMounted !== undefined &&
+        existingEntry.memoryMcpMounted !== expectedForExisting
+      ) {
+        await state.acpProcessPool.evict(params.agentId, params.engineType).catch(() => undefined);
+      } else if (expectedForExisting && existingEntry.memoryMcpMounted === true) {
+        // P1-1: If the warm entry's token expired or was revoked, evict so next turn re-mounts fresh.
+        const stillValid = state.mcpMemoryTokens.touchForAgentEngine(
+          params.agentId,
+          params.engineType
+        );
+        if (!stillValid) {
+          await state.acpProcessPool.evict(params.agentId, params.engineType).catch(() => undefined);
+        }
+      }
     }
   }
 
@@ -140,12 +236,22 @@ export async function planAcpMemoryMcpMount(
 
   return {
     canMount: true,
+    onMcpMountFailed: () => {
+      state.mcpMemoryTokens.revokeForAgent(params.agentId, params.engineType);
+    },
     resolveMcpServers: (capabilities?: AcpAgentCapabilities): AcpMcpServerSpec[] => {
+      if (state.closed) return [];
       const liveUrl = state.mcpMemoryEndpoint?.getUrl()?.trim();
       if (!liveUrl || state.getGeneralPreferences?.().shareCrossEngineMemory === false) {
         return [];
       }
-      // Pre-check transport viability BEFORE minting a token so failed stdio path lookup leaves zero orphan tokens.
+      // P1-1: Never mint a token if the pool entry was concurrently evicted or already exited.
+      if (params.engineType !== 'native') {
+        const activeEntry = state.acpProcessPool.getEntry(params.agentId, params.engineType);
+        if (!activeEntry || activeEntry.transport.isExited()) {
+          return [];
+        }
+      }
       const supportsHttp = capabilities?.mcpCapabilities?.http === true;
       if (!supportsHttp && !bridgeScriptPath) {
         return [];

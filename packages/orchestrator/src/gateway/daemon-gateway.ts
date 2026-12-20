@@ -43,6 +43,7 @@ export class LocalDaemonGateway {
   private readonly sseHub: GatewaySseHub;
   private readonly httpServer: GatewayHttpServer;
   private unsubscribeOrchestratorEvents: (() => void) | undefined;
+  private unsubscribePreferencesChanged: (() => void) | undefined;
 
   constructor(orchestrator: LocalWorkspaceOrchestrator, options: LocalDaemonGatewayOptions = {}) {
     this.orchestrator = orchestrator;
@@ -87,6 +88,14 @@ export class LocalDaemonGateway {
       });
     }
 
+    if (options.runtimeSettings && options.sessionHost?.invalidateShareCrossEngineMemory) {
+      this.unsubscribePreferencesChanged = options.runtimeSettings.onPreferencesChanged((next) => {
+        if (next.shareCrossEngineMemory === false) {
+          void options.sessionHost?.invalidateShareCrossEngineMemory?.();
+        }
+      });
+    }
+
     this.httpServer = new GatewayHttpServer({
       daemonToken: this.daemonToken,
       requestedPort: options.port ?? 0,
@@ -112,6 +121,8 @@ export class LocalDaemonGateway {
       },
       onStop: () => {
         mcpMemoryContext?.tokenRegistry.revokeAll();
+        this.unsubscribePreferencesChanged?.();
+        this.unsubscribePreferencesChanged = undefined;
         if (this.unsubscribeOrchestratorEvents) {
           this.unsubscribeOrchestratorEvents();
           this.unsubscribeOrchestratorEvents = undefined;
@@ -190,6 +201,7 @@ export class LocalDaemonGateway {
       runtimeSettings: options.runtimeSettings,
       skillsManager: options.skillsManager,
       cloudConnector: options.cloudConnector,
+      sessionHost: options.sessionHost,
       syncLanListener: () => this.syncLanListener()
     });
 

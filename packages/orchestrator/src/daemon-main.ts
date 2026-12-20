@@ -1,22 +1,37 @@
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { startLocalDaemonFromEnv } from './daemon/index.js';
+import type {
+  DaemonAcpBridgeFactory,
+  DaemonBridgeFactory,
+  DaemonEnv,
+  ResolvedEmbeddingRuntime,
+  RunningLocalDaemon,
+  StartLocalDaemonOverrides
+} from './daemon/index.js';
 import { MCP_MEMORY_BRIDGE_FLAG, runMcpMemoryStdioBridge } from './mcp-memory/stdio-bridge.js';
 
-export {
-  DEFAULT_DAEMON_APP_VERSION,
-  createNodeIpcBrowserBridgeDriver,
-  resolveConfiguredEmbeddingProvider,
-  startLocalDaemonFromEnv,
-  type DaemonAcpBridgeFactory,
-  type DaemonBridgeFactory,
-  type DaemonEnv,
-  type ResolvedEmbeddingRuntime,
-  type RunningLocalDaemon,
-  type StartLocalDaemonOverrides
-} from './daemon/index.js';
+export type {
+  DaemonAcpBridgeFactory,
+  DaemonBridgeFactory,
+  DaemonEnv,
+  ResolvedEmbeddingRuntime,
+  RunningLocalDaemon,
+  StartLocalDaemonOverrides
+};
 export { MCP_MEMORY_BRIDGE_FLAG, runMcpMemoryStdioBridge } from './mcp-memory/stdio-bridge.js';
+
+/**
+ * Lazily imports `./daemon/index.js` so `--mcp-memory-bridge` fast-path never loads
+ * `node:sqlite`, SQLite stores, or Gateway modules into memory.
+ */
+export async function startLocalDaemonFromEnv(
+  env: DaemonEnv = process.env,
+  overrides: StartLocalDaemonOverrides = {}
+): Promise<RunningLocalDaemon> {
+  const mod = await import('./daemon/index.js');
+  return mod.startLocalDaemonFromEnv(env, overrides);
+}
 
 function isExecutedDirectly(): boolean {
   const entryArg = process.argv[1];
@@ -31,7 +46,7 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
-  // Phase U3 fast-path: run pure stdio JSON-RPC relay BEFORE opening SQLite, Gateway, or writing to stdout.
+  // Phase U3 fast-path: pure stdio JSON-RPC relay with ZERO SQLite/Gateway imports.
   if (process.argv.includes(MCP_MEMORY_BRIDGE_FLAG)) {
     void runMcpMemoryStdioBridge({ installSignalHandlers: true }).catch((err: unknown) => {
       const detail = err instanceof Error ? err.stack ?? err.message : String(err);

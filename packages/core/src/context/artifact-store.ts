@@ -362,49 +362,33 @@ export function readArtifactById(
 
   for (const dir of artifactDirs) {
     const resolved = path.resolve(dir);
-    if (visitedDirs.has(resolved)) {
-      continue;
-    }
+    if (visitedDirs.has(resolved)) continue;
     visitedDirs.add(resolved);
     searchDirs.push(resolved);
-    // Also inspect direct per-run subdirectories (legacy .trace/artifacts/<runId> layout).
     try {
       for (const entry of fs.readdirSync(resolved, { withFileTypes: true })) {
-        if (entry.isDirectory()) {
-          const sub = path.join(resolved, entry.name);
-          if (!visitedDirs.has(sub)) {
-            visitedDirs.add(sub);
-            searchDirs.push(sub);
-          }
-        }
+        if (!entry.isDirectory()) continue;
+        const sub = path.join(resolved, entry.name);
+        if (!visitedDirs.has(sub)) { visitedDirs.add(sub); searchDirs.push(sub); }
       }
-    } catch {
-      // Directory may not exist yet.
-    }
+    } catch { /* Directory may not exist yet. */ }
   }
 
   for (const dir of searchDirs) {
     for (const name of candidateNames) {
       const candidatePath = path.join(dir, name);
       try {
-        if (!fs.existsSync(candidatePath)) {
-          continue;
-        }
-        const stat = fs.statSync(candidatePath);
-        if (!stat.isFile()) {
-          continue;
-        }
+        if (!fs.existsSync(candidatePath) || !fs.statSync(candidatePath).isFile()) continue;
         const raw = fs.readFileSync(candidatePath, 'utf8');
-        const safeCap = Math.max(256, maxChars);
-        const truncated = raw.length > safeCap;
-        return {
-          artifactPath: candidatePath,
-          content: truncated ? raw.slice(0, safeCap) : raw,
-          truncated
-        };
-      } catch {
-        // Continue searching remaining candidates.
-      }
+        const unlimited = maxChars === Number.POSITIVE_INFINITY;
+        const safeCap = unlimited ? raw.length : Math.max(256, Math.floor(maxChars));
+        const truncated = !unlimited && raw.length > safeCap;
+        let end = safeCap;
+        if (truncated && end > 0 && raw.charCodeAt(end - 1) >= 0xd800 && raw.charCodeAt(end - 1) <= 0xdbff) {
+          end -= 1;
+        }
+        return { artifactPath: candidatePath, content: truncated ? raw.slice(0, end) : raw, truncated };
+      } catch { /* Continue searching remaining candidates. */ }
     }
   }
 

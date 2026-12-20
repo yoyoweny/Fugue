@@ -91,11 +91,14 @@ export class GatewayRpcRouter {
       rawBody = await readRequestBodyWithLimit(req, this.maxBodyBytes);
     } catch (err) {
       if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
+        res.once('finish', () => {
+          req.socket?.destroy();
+        });
         writeJson(
           res,
           413,
           makeRpcError(null, JSON_RPC_INVALID_REQUEST, 'Request body exceeds limit.'),
-          corsHeaders
+          { ...corsHeaders, Connection: 'close' }
         );
         return;
       }

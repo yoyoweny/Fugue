@@ -90,6 +90,9 @@ export interface GatewaySessionController {
   getLiveAcpHandleOverlay?(agentId: string): LiveAcpHandleOverlay | undefined;
   attachMcpMemoryEndpoint?(endpoint: McpMemoryEndpointConfig | undefined): void;
   getMcpMemoryHostContext?(serverVersion?: string): McpMemoryHttpHandlerDeps;
+  invalidateShareCrossEngineMemory?(): Promise<void> | void;
+  invalidateModelClearance?(modelId: string): Promise<void> | void;
+  onAgentModelChanged?(agentId: string, prevModelId: string, nextModelId: string): Promise<void> | void;
   cleanupAgentSession?(agentId: string): Promise<void> | void;
   sendPrompt(params: SessionSendRpcParams): Promise<SessionSendRpcResult>;
   resolveToolApproval(params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult>;

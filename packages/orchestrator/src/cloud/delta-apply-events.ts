@@ -122,7 +122,7 @@ async function deleteSyncedStandaloneAgent(
   const existing = ctx.orchestrator.store.getAgent(conversationId);
   if (existing && existing.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
     await Promise.resolve(ctx.onStandaloneAgentDeleted?.(conversationId)).catch(() => undefined);
-    ctx.orchestrator.store.deleteAgent(conversationId);
+    ctx.orchestrator.deleteAgent(conversationId);
   }
   ctx.stateStore.current.syncedConversationIds =
     ctx.stateStore.current.syncedConversationIds.filter((id) => id !== conversationId);

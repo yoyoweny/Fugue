@@ -49,25 +49,45 @@ export function readRequestBodyWithLimit(
   return new Promise<string>((resolveBody, rejectBody) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
+    let settled = false;
 
-    req.on('data', (chunk: Buffer | string) => {
+    const cleanup = (): void => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+    };
+
+    const onData = (chunk: Buffer | string): void => {
+      if (settled) return;
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
       totalBytes += buf.byteLength;
       if (totalBytes > maxBodyBytes) {
-        req.destroy();
+        settled = true;
+        req.pause();
+        cleanup();
         rejectBody(new Error('PAYLOAD_TOO_LARGE'));
         return;
       }
       chunks.push(buf);
-    });
+    };
 
-    req.on('end', () => {
+    const onEnd = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolveBody(Buffer.concat(chunks).toString('utf8'));
-    });
+    };
 
-    req.on('error', (err) => {
+    const onError = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       rejectBody(err);
-    });
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
   });
 }
 

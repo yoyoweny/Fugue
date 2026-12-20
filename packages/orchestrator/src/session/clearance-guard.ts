@@ -151,39 +151,42 @@ export function sanitizeMessagesForModelClearance(params: {
   const allowedLabel = params.allowedTiers.length > 0 ? params.allowedTiers.join(', ') : 'none';
   const redactedRunTurnIndices = new Map<number, AccessClearanceTier>();
 
+  const recordBlockedArtifact = (block: { content?: string; archivedArtifactPath?: string }, tier: AccessClearanceTier): void => {
+    if (block.content) {
+      for (const artId of extractArtifactIdsFromText(block.content)) {
+        blockedArtifactIds.set(artId, tier);
+      }
+    }
+    if (block.archivedArtifactPath) {
+      const base = path.basename(block.archivedArtifactPath);
+      const stem = base.replace(/\.[^.]+$/, '');
+      if (base) blockedArtifactIds.set(base, tier);
+      if (stem) blockedArtifactIds.set(stem, tier);
+    }
+  };
+
   for (const msg of params.messages) {
     for (const block of msg.blocks) {
       if (block.type === 'tool_result') {
         const tier = detectExceedingClearanceTier(
-          block.content,
-          allowedSet,
-          params.docClearances,
-          params.lineageClearances
+          block.content, allowedSet, params.docClearances, params.lineageClearances
         );
         if (tier) {
           redactedRunTurnIndices.set(msg.turnIndex, tier);
-          for (const artId of extractArtifactIdsFromText(block.content)) {
-            blockedArtifactIds.set(artId, tier);
-          }
-          if (block.archivedArtifactPath) {
-            const base = path.basename(block.archivedArtifactPath).replace(/\.[^.]+$/, '');
-            if (base) {
-              blockedArtifactIds.set(base, tier);
-            }
-          }
+          recordBlockedArtifact(block, tier);
         }
+      } else if (block.type === 'tool_call') {
+        const tier = detectExceedingClearanceTier(
+          JSON.stringify(block.args), allowedSet, params.docClearances, params.lineageClearances
+        );
+        if (tier) redactedRunTurnIndices.set(msg.turnIndex, tier);
       } else if (block.type === 'text') {
         const tier = detectExceedingClearanceTier(
-          block.text,
-          allowedSet,
-          params.docClearances,
-          params.lineageClearances
+          block.text, allowedSet, params.docClearances, params.lineageClearances
         );
         if (tier) {
           redactedRunTurnIndices.set(msg.turnIndex, tier);
-          for (const artId of extractArtifactIdsFromText(block.text)) {
-            blockedArtifactIds.set(artId, tier);
-          }
+          recordBlockedArtifact({ content: block.text }, tier);
         }
       }
     }
@@ -199,19 +202,36 @@ export function sanitizeMessagesForModelClearance(params: {
     }
 
     const blocks: ContentBlock[] = msg.blocks.map((block) => {
+      if (block.type === 'tool_call') {
+        const directExceeded = detectExceedingClearanceTier(
+          JSON.stringify(block.args), allowedSet, params.docClearances, params.lineageClearances
+        );
+        const turnExceeded = directExceeded ?? redactedRunTurnIndices.get(msg.turnIndex) ?? activeTaintedTier;
+        if (turnExceeded) {
+          activeTaintedTier = turnExceeded;
+          return {
+            type: 'tool_call',
+            callId: block.callId,
+            toolName: block.toolName,
+            args: {
+              _redacted: `[REDACTED: Tool arguments referencing "${turnExceeded}" clearance data withheld for active model "${params.activeModelId}".]`
+            }
+          };
+        }
+        return cloneCanonicalBlock(block);
+      }
+
       if (block.type === 'tool_result') {
         const exceeded =
           detectExceedingClearanceTier(
-            block.content,
-            allowedSet,
-            params.docClearances,
-            params.lineageClearances
+            block.content, allowedSet, params.docClearances, params.lineageClearances
           ) ??
           (block.toolName.startsWith('kb_') || block.toolName === 'recall_session_history'
-            ? redactedRunTurnIndices.get(msg.turnIndex)
-            : undefined);
+            ? (redactedRunTurnIndices.get(msg.turnIndex) ?? activeTaintedTier)
+            : redactedRunTurnIndices.get(msg.turnIndex));
         if (exceeded) {
           activeTaintedTier = exceeded;
+          recordBlockedArtifact(block, exceeded);
           return {
             type: 'tool_result',
             callId: block.callId,

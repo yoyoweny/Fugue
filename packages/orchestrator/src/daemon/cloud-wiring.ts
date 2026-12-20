@@ -95,9 +95,11 @@ export function createDaemonCloudConnector(params: {
     },
     onModelConfigSynced: (item, deleted) => {
       if (deleted) {
+        void params.sessionHost.invalidateModelClearance(item.modelId);
         return;
       }
       registerSyncedModelConfigInRegistry(params.modelRegistry, item);
+      void params.sessionHost.invalidateModelClearance(item.modelId);
     },
     ...(params.overrides.cloudFetchImpl !== undefined
       ? { fetchImpl: params.overrides.cloudFetchImpl }

@@ -17,10 +17,9 @@ import type { WorkspaceCheckpointManager } from '../checkpoint-manager.js';
 import type { InMemoryFileLeaseCoordinator } from '../file-lease.js';
 import type { ForkRewindService } from '../fork-rewind-service.js';
 import {
-  createMcpMemoryHostContext,
-  type McpMemoryEndpointConfig,
-  type McpMemoryHttpHandlerDeps,
-  type McpMemoryTokenRegistry
+  createMcpMemoryHostContext, revokeAndEvictForModel, revokeAndEvictForProject,
+  revokeAndEvictForShareMemoryDisabled, revokeAndEvictOnAgentModelChange,
+  type McpMemoryEndpointConfig, type McpMemoryHttpHandlerDeps, type McpMemoryTokenRegistry
 } from '../mcp-memory/index.js';
 import { OrchestratorValidationError, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type {
@@ -172,6 +171,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
 
   attachMcpMemoryEndpoint(endpoint: McpMemoryEndpointConfig | undefined): void { this.state.mcpMemoryEndpoint = endpoint; }
   getMcpMemoryHostContext(serverVersion?: string): McpMemoryHttpHandlerDeps { return createMcpMemoryHostContext(this.state, serverVersion); }
+  async invalidateShareCrossEngineMemory(): Promise<void> { await revokeAndEvictForShareMemoryDisabled(this.state); }
+  async invalidateModelClearance(modelId: string): Promise<void> { await revokeAndEvictForModel(this.state, modelId); }
+  async onAgentModelChanged(agentId: string, prevModelId: string, nextModelId: string): Promise<void> { await revokeAndEvictOnAgentModelChange(this.state, agentId, prevModelId, nextModelId); }
 
   getLiveAcpHandleOverlay(agentId: string): LiveAcpHandleOverlay | undefined {
     return resolveLiveAcpHandleOverlay({
@@ -204,7 +206,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   async deliverSwarmMessage(projectId: string, agentId: string, messageText: string): Promise<{ launched: boolean; queued: boolean; runId?: string }> {
     return deliverSwarmInboxMessage(this.coord.inboxDeps(), projectId, agentId, messageText);
   }
-  registerModelProfile(profile: ModelProfile): void { this.state.modelRegistry.set(profile.id, profile); }
+  registerModelProfile(profile: ModelProfile): void { this.state.modelRegistry.set(profile.id, profile); void revokeAndEvictForModel(this.state, profile.id); }
   getTokenEstimatorForModel(modelId: string): DynamicTokenEstimator { return this.coord.getTokenEstimatorForModel(modelId); }
   registerBridge(bridge: SessionBridge, metadata?: BridgeRegistrationMetadata): void {
     const prev = this.state.bridgeRegistry.registerBridge(bridge, metadata);
@@ -219,8 +221,8 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   resetBridgeFallback(engineType?: BridgedAgentEngineType): void { this.state.bridgeRegistry.resetBridgeFallback(engineType); }
   async probeBridgeStatus(engineType: BridgedAgentEngineType, probeNow = true): Promise<BridgeStatusSummary> { return this.state.bridgeRegistry.probeBridgeStatus(engineType, probeNow); }
   async listBridgeStatuses(): Promise<BridgeStatusSummary[]> { return this.state.bridgeRegistry.listBridgeStatuses(); }
-  setAgentModelProfile(agentId: string, profile: ModelProfile): void { this.state.agentModelOverrides.set(agentId, profile); }
-  clearAgentModelProfile(agentId: string): void { this.state.agentModelOverrides.delete(agentId); }
+  setAgentModelProfile(agentId: string, profile: ModelProfile): void { this.state.agentModelOverrides.set(agentId, profile); void this.evictBridgeSessions(agentId); }
+  clearAgentModelProfile(agentId: string): void { if (this.state.agentModelOverrides.delete(agentId)) void this.evictBridgeSessions(agentId); }
 
   setAgentReasoningEffort(agentId: string, effort: ReasoningEffortLevel | undefined): void {
     if (effort === undefined) {
@@ -252,20 +254,21 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
       agentReasoningEfforts: this.state.agentReasoningEfforts,
       activePeerDepthByAgent: this.state.activePeerDepthByAgent,
       anchors: this.anchors,
+      revokeMcpMemoryTokens: (id) => { this.state.mcpMemoryTokens.revokeForAgent(id); },
       evictBridgeSessions: (id, engine) => this.evictBridgeSessions(id, engine)
     });
   }
 
   setProjectClearanceOverride(projectId: string, tiers: readonly AccessClearanceTier[] | undefined): void {
-    this.state.mcpMemoryTokens.revokeForProject(projectId);
     if (tiers === undefined) this.state.projectClearanceOverrides.delete(projectId);
     else this.state.projectClearanceOverrides.set(projectId, dedupeTiers(tiers));
+    void revokeAndEvictForProject(this.state, projectId);
   }
 
   setAgentClearanceOverride(agentId: string, tiers: readonly AccessClearanceTier[] | undefined): void {
-    this.state.mcpMemoryTokens.revokeForAgent(agentId);
     if (tiers === undefined) this.state.agentClearanceOverrides.delete(agentId);
     else this.state.agentClearanceOverrides.set(agentId, dedupeTiers(tiers));
+    void this.evictBridgeSessions(agentId);
   }
 
   resolveAllowedTiersForAgent(projectId: string, agentId: string, model: ModelProfile): AccessClearanceTier[] {
