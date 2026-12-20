@@ -15,6 +15,7 @@ import type {
 } from '@fugue/protocol';
 import type { GatewayAcpController } from '../gateway.js';
 import {
+  buildUpsertedAcpAgent,
   resolveCanonicalAcpAgentId,
   type RuntimeSettingsStore,
   type StoredAcpAgentConfig
@@ -310,18 +311,13 @@ export function createDaemonAcpController(deps: {
       return { agents: liveDescriptors, probedAt: (deps.now ?? Date.now)() };
     },
     configureAgent: async (params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor> => {
-      const preBumpId = resolveCanonicalAcpAgentId(params.id, params.presetId);
-      const isExplicitCustomBuiltin =
-        Boolean(preBumpId && getAcpPresetSpec(preBumpId)) &&
-        (params.presetId === 'custom' || /^acp:custom:/i.test(params.id.trim()));
-      const existingBefore = preBumpId ? deps.runtimeSettings.getStoredAcpAgent(preBumpId) : undefined;
-      let configGen = 0;
-      if (preBumpId && !isExplicitCustomBuiltin) {
-        configGen = bumpProbeGen(preBumpId);
-      }
-      if (existingBefore && !isExplicitCustomBuiltin) cachedDiagnostics.delete(existingBefore.engineType);
+      const validated = buildUpsertedAcpAgent(params, (id) =>
+        deps.runtimeSettings.getStoredAcpAgent(id)
+      );
+      let configGen = bumpProbeGen(validated.id);
+      cachedDiagnostics.delete(validated.engineType);
       const saved = await deps.runtimeSettings.upsertStoredAcpAgent(params);
-      if (saved.id !== preBumpId) configGen = bumpProbeGen(saved.id);
+      if (saved.id !== validated.id) configGen = bumpProbeGen(saved.id);
       const abortIfStale = async (): Promise<AcpAgentDescriptor | undefined> => {
         if (!isProbeStale(saved.id, configGen)) return undefined;
         const latest = await resolveStaleDescriptor(saved.id);

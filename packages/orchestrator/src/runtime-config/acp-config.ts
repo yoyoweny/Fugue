@@ -79,7 +79,8 @@ export function normalizeStoredAcpAgent(raw: unknown): StoredAcpAgentConfig | un
   const obj = raw as Record<string, unknown>;
   const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
   const rawEngine = typeof obj.engineType === 'string' ? obj.engineType.trim() : '';
-  const isExplicitCustom = obj.presetId === 'custom' || /^acp:custom:/i.test(rawEngine);
+  const isExplicitCustom =
+    obj.presetId === 'custom' || /^acp:custom:/i.test(rawId) || /^acp:custom:/i.test(rawEngine);
   let sanitizedId: string | undefined;
   if (rawId) {
     try {

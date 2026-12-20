@@ -233,6 +233,14 @@ export function extractStrictPreferencePatch(
   }
   const embKeys = Object.keys(rawEmb);
   if (embKeys.length === 0 || !embKeys.every((k) => EMBEDDING_CONFIG_KEYS.has(k))) return null;
+  if (typeof rawEmb.mode !== 'string' || !rawEmb.mode.trim()) return null;
+  for (const k of ['baseUrl', 'model', 'credentialProviderId'] as const) {
+    if (k in rawEmb && (typeof rawEmb[k] !== 'string' || !rawEmb[k].trim())) return null;
+  }
+  if (
+    'dimensions' in rawEmb &&
+    (typeof rawEmb.dimensions !== 'number' || !Number.isInteger(rawEmb.dimensions) || rawEmb.dimensions < 16 || rawEmb.dimensions > 8192)
+  ) return null;
   try {
     const sanitized = sanitizeEmbeddingConfigInput(rawEmb, true);
     return { subKey: 'embedding', embeddingPatch: sanitized };
@@ -309,11 +317,11 @@ export function resolveAndValidateRemoteItemTarget(params: {
         !isRecord(payload) ||
         typeof payload.name !== 'string' ||
         !payload.name.trim() ||
-        typeof payload.content !== 'string'
+        typeof payload.content !== 'string' ||
+        (payload.slug !== undefined && (typeof payload.slug !== 'string' || payload.slug.trim() !== slug)) ||
+        (payload.description !== undefined && typeof payload.description !== 'string') ||
+        (payload.enabled !== undefined && typeof payload.enabled !== 'boolean')
       ) {
-        return null;
-      }
-      if (payload.slug !== undefined && (typeof payload.slug !== 'string' || payload.slug.trim() !== slug)) {
         return null;
       }
     }

@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createElement } from 'react';
+import * as React from 'react';
+import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { isGenericEngineModelAlias } from '@fugue/client-core';
@@ -2221,19 +2222,206 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       modelId: 'claude-sonnet-4-5'
     });
 
-    // 8. R10 P2-2 & P2-3: Non-live `removeCustomAcpAgent` matches `engineType` too, and UnifiedEngineSwitcher clears `activeRemoteTarget` on Direct API click
-    r9Internal.setState((prev) => ({
-      ...prev,
-      connectionMode: 'demo',
-      acpAgents: [...makeAcpAgents(), customDesc]
-    }));
-    expect(await r9Store.removeCustomAcpAgent('acp:custom:my-tool')).toBe(true);
-    expect(r9Store.getSnapshot().acpAgents.some((a) => a.id === 'my-tool')).toBe(false);
-    const switcherSrc = readFileSync(
-      resolve(srcRoot, 'components/chat/composer/UnifiedEngineSwitcher.tsx'),
-      'utf8'
-    );
-    expect(switcherSrc).toContain("if (firstDirect && (effectiveEngineType !== 'native' || activeRemoteTarget))");
+    // 8. R11 P1-4: Non-live preview `removeCustomAcpAgent` mirrors `sanitizeAcpCustomId` normalization and returns `false` for built-in presets or missing IDs
+    for (const aliasId of ['MY-TOOL', 'acp:custom:MY-TOOL', 'my-tool---']) {
+      r9Internal.setState((prev) => ({
+        ...prev,
+        connectionMode: 'demo',
+        acpAgents: [...makeAcpAgents(), customDesc]
+      }));
+      expect(await r9Store.removeCustomAcpAgent(aliasId)).toBe(true);
+      expect(r9Store.getSnapshot().acpAgents.some((a) => a.id === 'my-tool')).toBe(false);
+    }
+    expect(await r9Store.removeCustomAcpAgent('dsh')).toBe(false);
+    expect(await r9Store.removeCustomAcpAgent('ghost-agent')).toBe(false);
+    expect(r9Store.getSnapshot().acpAgents.some((a) => a.id === 'dsh')).toBe(true);
     r9Store.dispose();
+
+    // 9. R11 P2-2: REAL rendered `<UnifiedEngineSwitcher>` click test (trigger -> open popover -> click `switcher-engine-native`)
+    type ElementProps = Record<string, unknown> & { children?: ReactNode };
+    const findByTestId = (node: ReactNode, testId: string): ReactElement<ElementProps> | undefined => {
+      if (!node || typeof node === 'boolean' || typeof node === 'string' || typeof node === 'number') {
+        return undefined;
+      }
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          const hit = findByTestId(child, testId);
+          if (hit) return hit;
+        }
+        return undefined;
+      }
+      if (isValidElement<ElementProps>(node)) {
+        if (node.props['data-testid'] === testId) return node;
+        return findByTestId(node.props.children, testId);
+      }
+      return undefined;
+    };
+
+    const mountSwitcher = (props: Parameters<typeof UnifiedEngineSwitcher>[0]) => {
+      const internals = (
+        React as unknown as {
+          __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE?: { H: unknown };
+        }
+      ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+      expect(internals).toBeDefined();
+      const states: unknown[] = [];
+      const refs: Array<{ current: unknown }> = [];
+      const memos: Array<{ value: unknown; deps: readonly unknown[] | undefined }> = [];
+      const renderTree = (): ReactNode => {
+        let stateIdx = 0;
+        let refIdx = 0;
+        let memoIdx = 0;
+        let idIdx = 0;
+        const prevH = internals!.H;
+        internals!.H = {
+          useState: (initial: unknown) => {
+            const idx = stateIdx++;
+            if (!(idx in states)) {
+              states[idx] = typeof initial === 'function' ? (initial as () => unknown)() : initial;
+            }
+            const setState = (next: unknown) => {
+              states[idx] = typeof next === 'function' ? (next as (prev: unknown) => unknown)(states[idx]) : next;
+            };
+            return [states[idx], setState];
+          },
+          useRef: (initial: unknown) => {
+            const idx = refIdx++;
+            if (!(idx in refs)) refs[idx] = { current: initial };
+            return refs[idx];
+          },
+          useId: () => `:test-id-${idIdx++}:`,
+          useMemo: (factory: () => unknown, deps: readonly unknown[] | undefined) => {
+            const idx = memoIdx++;
+            const prev = memos[idx];
+            const sameDeps =
+              prev &&
+              deps &&
+              prev.deps &&
+              deps.length === prev.deps.length &&
+              deps.every((d, i) => Object.is(d, prev.deps![i]));
+            if (sameDeps) return prev.value;
+            const value = factory();
+            memos[idx] = { value, deps };
+            return value;
+          },
+          useEffect: () => {}
+        };
+        try {
+          return UnifiedEngineSwitcher(props);
+        } finally {
+          internals!.H = prevH;
+        }
+      };
+      return { renderTree };
+    };
+
+    const directModels: ProviderModelConfigItem[] = [
+      {
+        modelId: 'gpt-5',
+        displayName: 'GPT-5',
+        provider: 'openai-compat',
+        providerId: 'openai',
+        dialect: 'openai-standard',
+        enabled: true,
+        maxContextWindow: 200_000,
+        effectiveContextLimit: 128_000,
+        maxOutputTokens: 16_384,
+        trustDomain: 'public_cloud'
+      },
+      {
+        modelId: 'claude-sonnet-4-5',
+        displayName: 'Claude Sonnet 4.5',
+        provider: 'anthropic',
+        providerId: 'anthropic',
+        dialect: 'anthropic-messages',
+        enabled: true,
+        maxContextWindow: 200_000,
+        effectiveContextLimit: 128_000,
+        maxOutputTokens: 16_384,
+        trustDomain: 'public_cloud'
+      }
+    ];
+
+    // Case A: Returning from remote target while `effectiveEngineType === 'native'` & 2nd enabled model active MUST preserve 2nd model (`claude-sonnet-4-5`)!
+    const onSelectRemoteReturn = vi.fn();
+    const remoteSwitcher = mountSwitcher({
+      locale: 'en',
+      m: getMessages('en'),
+      effectiveEngineType: 'native',
+      effectiveModelId: 'claude-sonnet-4-5',
+      acpAgents: makeAcpAgents(),
+      enabledBridges: [],
+      enabledModels: directModels,
+      models: [],
+      activeRemoteTarget: {
+        deviceId: 'dev-remote',
+        deviceName: 'Mac Studio',
+        engineType: 'native',
+        modelId: 'claude-sonnet-4-5',
+        displayName: 'Mac Studio · Claude Sonnet 4.5'
+      },
+      thinkingCapability: { mode: 'none', efforts: [] },
+      validEffortValue: 'default',
+      availableEffortOptions: [],
+      onSelectEngineModel: onSelectRemoteReturn,
+      onOpenSettings: vi.fn()
+    });
+    const closedTreeA = remoteSwitcher.renderTree();
+    expect(findByTestId(closedTreeA, 'switcher-engine-native')).toBeUndefined();
+    const triggerA = findByTestId(closedTreeA, 'unified-engine-switcher-trigger');
+    expect(triggerA).toBeDefined();
+    (triggerA!.props.onClick as () => void)();
+    const openTreeA = remoteSwitcher.renderTree();
+    const nativeBtnA = findByTestId(openTreeA, 'switcher-engine-native');
+    expect(nativeBtnA).toBeDefined();
+    (nativeBtnA!.props.onClick as () => void)();
+    expect(onSelectRemoteReturn).toHaveBeenCalledTimes(1);
+    expect(onSelectRemoteReturn).toHaveBeenCalledWith('native', 'claude-sonnet-4-5');
+    expect(findByTestId(remoteSwitcher.renderTree(), 'switcher-engine-native')).toBeUndefined();
+
+    // Case B: Switching from local ACP agent whose model is NOT in `enabledModels` falls back to `enabledModels[0]` (`gpt-5`)
+    const onSelectFromAcp = vi.fn();
+    const acpSwitcher = mountSwitcher({
+      locale: 'en',
+      m: getMessages('en'),
+      effectiveEngineType: 'acp:dsh',
+      effectiveModelId: 'deepseek-v3.2',
+      acpAgents: makeAcpAgents(),
+      enabledBridges: [],
+      enabledModels: directModels,
+      models: [],
+      activeRemoteTarget: null,
+      thinkingCapability: { mode: 'none', efforts: [] },
+      validEffortValue: 'default',
+      availableEffortOptions: [],
+      onSelectEngineModel: onSelectFromAcp,
+      onOpenSettings: vi.fn()
+    });
+    (findByTestId(acpSwitcher.renderTree(), 'unified-engine-switcher-trigger')!.props.onClick as () => void)();
+    (findByTestId(acpSwitcher.renderTree(), 'switcher-engine-native')!.props.onClick as () => void)();
+    expect(onSelectFromAcp).toHaveBeenCalledTimes(1);
+    expect(onSelectFromAcp).toHaveBeenCalledWith('native', 'gpt-5');
+
+    // Case C: Already on local Direct API (`native`, `activeRemoteTarget: null`) -> clicking Direct API row does not redundantly fire
+    const onSelectNoop = vi.fn();
+    const localNativeSwitcher = mountSwitcher({
+      locale: 'en',
+      m: getMessages('en'),
+      effectiveEngineType: 'native',
+      effectiveModelId: 'claude-sonnet-4-5',
+      acpAgents: makeAcpAgents(),
+      enabledBridges: [],
+      enabledModels: directModels,
+      models: [],
+      activeRemoteTarget: null,
+      thinkingCapability: { mode: 'none', efforts: [] },
+      validEffortValue: 'default',
+      availableEffortOptions: [],
+      onSelectEngineModel: onSelectNoop,
+      onOpenSettings: vi.fn()
+    });
+    (findByTestId(localNativeSwitcher.renderTree(), 'unified-engine-switcher-trigger')!.props.onClick as () => void)();
+    (findByTestId(localNativeSwitcher.renderTree(), 'switcher-engine-native')!.props.onClick as () => void)();
+    expect(onSelectNoop).not.toHaveBeenCalled();
   });
 });

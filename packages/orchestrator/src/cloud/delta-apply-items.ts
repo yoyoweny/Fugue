@@ -346,12 +346,10 @@ async function applyRemotePreferenceItem(
     const updated = await ctx.runtimeSettings
       .updateEmbeddingConfig({
         mode: emb.mode,
-        ...(emb.baseUrl !== undefined ? { baseUrl: emb.baseUrl } : {}),
-        ...(emb.model !== undefined ? { model: emb.model } : {}),
-        ...(emb.credentialProviderId !== undefined
-          ? { credentialProviderId: emb.credentialProviderId }
-          : {}),
-        ...(emb.dimensions !== undefined ? { dimensions: emb.dimensions } : {})
+        baseUrl: emb.baseUrl ?? null,
+        model: emb.model ?? null,
+        credentialProviderId: emb.credentialProviderId ?? null,
+        dimensions: emb.dimensions ?? null
       })
       .catch(() => undefined);
     if (updated) {

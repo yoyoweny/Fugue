@@ -1,4 +1,8 @@
-export { resolveCanonicalAcpAgentId, sanitizeAcpCustomId } from './acp-config.js';
+export {
+  buildUpsertedAcpAgent,
+  resolveCanonicalAcpAgentId,
+  sanitizeAcpCustomId
+} from './acp-config.js';
 export { sanitizeMcpServerConfigInput } from './mcp-sanitizer.js';
 export { RuntimeSettingsStore } from './settings-store.js';
 export {

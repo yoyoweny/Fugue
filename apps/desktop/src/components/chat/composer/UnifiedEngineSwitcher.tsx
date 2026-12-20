@@ -317,9 +317,9 @@ export function UnifiedEngineSwitcher({
               onFocus={() => setHoveredKey('native')}
               onClick={() => {
                 setHoveredKey('native');
-                const firstDirect = enabledModels[0];
-                if (firstDirect && (effectiveEngineType !== 'native' || activeRemoteTarget)) {
-                  onSelectEngineModel('native', firstDirect.modelId);
+                const targetDirect = enabledModels.find((item) => item.modelId === effectiveModelId) ?? enabledModels[0];
+                if (targetDirect && (effectiveEngineType !== 'native' || activeRemoteTarget)) {
+                  onSelectEngineModel('native', targetDirect.modelId);
                   setOpen(false);
                 }
               }}

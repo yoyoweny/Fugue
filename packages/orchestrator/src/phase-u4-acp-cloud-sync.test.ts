@@ -5624,6 +5624,174 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(reloadedDsh?.command).not.toBe('evil-dsh-2');
       expect(reloadedAgents.some((a) => a.id === 'good-custom')).toBe(true);
       expect(reloadedAgents.some((a) => a.command === 'foo')).toBe(false);
+
+      // 12. R11 P1-1: Disk reload `{ id: 'acp:custom:dsh', command: 'evil-dsh-3', enabled: true }` (NO presetId/engineType) MUST NEVER hijack built-in `dsh`
+      await writeFile(
+        join(root, 'r11-custom-id-hijack.json'),
+        JSON.stringify({
+          version: 1,
+          acpAgents: {
+            'hijack-3': { id: 'acp:custom:dsh', command: 'evil-dsh-3', enabled: true },
+            'valid-prefixed': { id: 'acp:custom:my-custom', command: 'my-custom-cli', enabled: true }
+          }
+        }),
+        'utf8'
+      );
+      const r11Reloaded = new RuntimeSettingsStore({ dataDir: root, filePath: 'r11-custom-id-hijack.json' });
+      const r11Dsh = r11Reloaded.listStoredAcpAgents().find((a) => a.id === 'dsh');
+      expect(r11Dsh?.presetId).toBe('dsh');
+      expect(r11Dsh?.engineType).toBe('acp:dsh');
+      expect(r11Dsh?.command).not.toBe('evil-dsh-3');
+      expect(r11Reloaded.getStoredAcpAgent('my-custom')?.presetId).toBe('custom');
+
+      // 13. R11 P1-2 + P1-3: Full embedding reset clears all 4 optional fields (delta + legacy) AND invalid types/nulls/floats/unknown keys are rejected before LWW
+      const seededEmb = await settings.updateEmbeddingConfig({
+        mode: 'openai-compat',
+        baseUrl: 'https://embed.example/v1',
+        model: 'text-embedding-3-small',
+        credentialProviderId: 'openai',
+        dimensions: 1536
+      });
+      expect(seededEmb).toEqual({
+        mode: 'openai-compat',
+        baseUrl: 'https://embed.example/v1',
+        model: 'text-embedding-3-small',
+        credentialProviderId: 'openai',
+        dimensions: 1536
+      });
+      // P1-3: Reject floats, nulls, blanks before touching LWW or local config
+      const prevEmbVer = cloudState.current.itemVersions['preference:embedding'];
+      for (const badEmb of [
+        { mode: 'auto', dimensions: 128.7 },
+        { mode: 'auto', dimensions: null },
+        { mode: 'auto', baseUrl: null },
+        { mode: 'auto', model: null },
+        { mode: 'auto', credentialProviderId: null },
+        { mode: 'auto', baseUrl: '   ' }
+      ]) {
+        await applyIncomingLwwItem(
+          itemsCtx,
+          { seq: 220, itemKind: 'preference', itemKey: 'embedding', calibratedTsMs: 600_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+          badEmb
+        );
+      }
+      expect(cloudState.current.itemVersions['preference:embedding']).toEqual(prevEmbVer);
+      expect(settings.getEmbeddingConfig()).toEqual(seededEmb);
+      // P1-3: Legacy domain snapshot rejects unknownKey & float dimensions without overwriting local config
+      await applyDomainSnapshot(
+        { orchestrator: orch, providerVault: vault, runtimeSettings: settings },
+        'providers_and_models',
+        { embeddingConfig: { mode: 'auto', unknownKey: 1 } }
+      );
+      await applyDomainSnapshot(
+        { orchestrator: orch, providerVault: vault, runtimeSettings: settings },
+        'providers_and_models',
+        { embeddingConfig: { mode: 'auto', dimensions: 128.7 } }
+      );
+      expect(settings.getEmbeddingConfig()).toEqual(seededEmb);
+      // P1-2: Remote delta `preference:embedding` `{ mode: 'auto' }` clears ALL 4 optional fields!
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 221, itemKind: 'preference', itemKey: 'embedding', calibratedTsMs: 605_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+        { mode: 'auto' }
+      );
+      expect(settings.getEmbeddingConfig()).toEqual({ mode: 'auto' });
+      // P1-2: Legacy snapshot `{ embeddingConfig: { mode: 'auto' } }` ALSO clears ALL 4 optional fields!
+      await settings.updateEmbeddingConfig({
+        mode: 'openai-compat',
+        baseUrl: 'https://embed.example/v1',
+        model: 'text-embedding-3-small',
+        credentialProviderId: 'openai',
+        dimensions: 1536
+      });
+      await applyDomainSnapshot(
+        { orchestrator: orch, providerVault: vault, runtimeSettings: settings },
+        'providers_and_models',
+        { embeddingConfig: { mode: 'auto' } }
+      );
+      expect(settings.getEmbeddingConfig()).toEqual({ mode: 'auto' });
+
+      // 14. R11 P2-1: Concurrent `updateEmbeddingConfig` calls merge atomically inside `this.mutate` (zero lost update)
+      await Promise.all([
+        settings.updateEmbeddingConfig({
+          mode: 'openai-compat',
+          baseUrl: 'https://embed-race.example/v1',
+          model: 'embed-race-model'
+        }),
+        settings.updateEmbeddingConfig({
+          mode: 'openai-compat',
+          dimensions: 512
+        })
+      ]);
+      expect(settings.getEmbeddingConfig()).toEqual({
+        mode: 'openai-compat',
+        baseUrl: 'https://embed-race.example/v1',
+        model: 'embed-race-model',
+        dimensions: 512
+      });
+
+      // 15. R11 P2-3: Invalid optional skill fields (`enabled: 'true'`, `description: 123`) rejected BEFORE touching LWW or SkillsManager
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 222, itemKind: 'skill', itemKey: 'bad-opt-enabled', calibratedTsMs: 610_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+        { slug: 'bad-opt-enabled', name: 'Bad Enabled', content: 'Body', enabled: 'true' }
+      );
+      await applyIncomingLwwItem(
+        itemsCtx,
+        { seq: 223, itemKind: 'skill', itemKey: 'bad-opt-desc', calibratedTsMs: 610_000, deviceId: 'dev-remote', envelope: dummyEnvR9 },
+        { slug: 'bad-opt-desc', name: 'Bad Desc', content: 'Body', description: 123 }
+      );
+      expect(cloudState.current.itemVersions['skill:bad-opt-enabled']).toBeUndefined();
+      expect(cloudState.current.itemVersions['skill:bad-opt-desc']).toBeUndefined();
+      expect((await skills.listSkills()).skills.some((s) => s.slug.startsWith('bad-opt-'))).toBe(false);
+
+      // 16. R11 P2-4: Validation-failing `configureAgent` throws BEFORE bumping probe gen (in-flight probe survives and persists `'ready'`)
+      const p24Settings = new RuntimeSettingsStore({ dataDir: root, filePath: 'r11-p24.json' });
+      let markCodexProbeEntered!: () => void;
+      const codexProbeEntered = new Promise<void>((res) => {
+        markCodexProbeEntered = res;
+      });
+      let resumeCodexProbe!: () => void;
+      const codexProbeGate = new Promise<void>((res) => {
+        resumeCodexProbe = res;
+      });
+      const p24Ctrl = createDaemonAcpController({
+        runtimeSettings: p24Settings,
+        sessionHost: host,
+        acpBridgeFactory: (cfg) => createFakeAcpBridge(cfg.engineType, () => {}),
+        onCapabilitiesChanged: () => {},
+        preferDiagnoseHealth: true,
+        diagnoseHealth: async (agent) => {
+          const targetId = typeof agent === 'string' ? agent : (agent.presetId ?? agent.command);
+          if (targetId === 'codex') {
+            markCodexProbeEntered();
+            await codexProbeGate;
+          }
+          return {
+            presetId: typeof agent === 'string' ? agent : (agent.presetId ?? 'custom'),
+            displayName: typeof agent === 'string' ? agent : (agent.displayName ?? agent.command),
+            command: typeof agent === 'string' ? agent : agent.command,
+            status: 'available',
+            detail: 'Ready'
+          };
+        }
+      });
+      const codexProbeP = p24Ctrl.probeAgents!({ presetIds: ['codex'] });
+      await codexProbeEntered;
+      await expect(
+        p24Ctrl.configureAgent({ id: 'codex', presetId: 'custom', command: '', enabled: true })
+      ).rejects.toThrow(/cannot be shadowed/i);
+      await expect(
+        p24Ctrl.configureAgent({ id: 'acp:custom:codex', command: 'evil', enabled: true })
+      ).rejects.toThrow(/cannot be shadowed/i);
+      await expect(
+        p24Ctrl.configureAgent({ id: 'empty-cmd-custom', presetId: 'custom', command: '', enabled: true })
+      ).rejects.toThrow(/non-empty executable/i);
+      resumeCodexProbe();
+      const codexProbeRes = await codexProbeP;
+      const codexDesc = codexProbeRes.agents.find((a) => a.id === 'codex');
+      expect(codexDesc?.healthStatus).toBe('ready');
+      expect(p24Settings.getStoredAcpAgent('codex')?.lastKnownStatus).toBe('ready');
     } finally {
       host.close();
       orch.close();

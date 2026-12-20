@@ -4,7 +4,6 @@ import {
   type CanonicalMessage,
   type CloudSyncDomain,
   type ContentBlock,
-  type EmbeddingProviderConfig,
   type ExecutionPermissionPolicy,
   type GeneralUserPreferences,
   type MessageOriginEngineType,
@@ -245,17 +244,18 @@ export async function applyDomainSnapshot(
       }
     }
     if (ctx.runtimeSettings && isRecord(rawPayload.embeddingConfig)) {
-      const emb = rawPayload.embeddingConfig as unknown as EmbeddingProviderConfig;
-      if (typeof emb.mode === 'string') {
+      const strictEmb = extractStrictPreferencePatch('embedding', {
+        embeddingConfig: rawPayload.embeddingConfig
+      });
+      if (strictEmb?.embeddingPatch) {
+        const emb = strictEmb.embeddingPatch;
         await ctx.runtimeSettings
           .updateEmbeddingConfig({
             mode: emb.mode,
-            ...(emb.baseUrl !== undefined ? { baseUrl: emb.baseUrl } : {}),
-            ...(emb.model !== undefined ? { model: emb.model } : {}),
-            ...(emb.credentialProviderId !== undefined
-              ? { credentialProviderId: emb.credentialProviderId }
-              : {}),
-            ...(emb.dimensions !== undefined ? { dimensions: emb.dimensions } : {})
+            baseUrl: emb.baseUrl ?? null,
+            model: emb.model ?? null,
+            credentialProviderId: emb.credentialProviderId ?? null,
+            dimensions: emb.dimensions ?? null
           })
           .catch(() => undefined);
       }

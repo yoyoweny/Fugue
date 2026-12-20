@@ -342,22 +342,21 @@ export class RuntimeSettingsStore {
   async updateEmbeddingConfig(
     patch: KbUpdateEmbeddingConfigRpcParams
   ): Promise<EmbeddingProviderConfig> {
-    const current = this.settings.embeddingConfig;
-    const merged: Record<string, unknown> = {
-      mode: patch.mode,
-      baseUrl: patch.baseUrl === undefined ? current.baseUrl : patch.baseUrl,
-      model: patch.model === undefined ? current.model : patch.model,
-      credentialProviderId:
-        patch.credentialProviderId === undefined
-          ? current.credentialProviderId
-          : patch.credentialProviderId,
-      dimensions: patch.dimensions === undefined ? current.dimensions : patch.dimensions
-    };
-    const sanitized = sanitizeEmbeddingConfigInput(merged, true);
+    let updated: EmbeddingProviderConfig | undefined;
     await this.mutate((draft) => {
-      draft.embeddingConfig = cloneEmbeddingConfig(sanitized);
+      const current = draft.embeddingConfig;
+      const merged: Record<string, unknown> = {
+        mode: patch.mode,
+        baseUrl: patch.baseUrl === undefined ? current.baseUrl : patch.baseUrl,
+        model: patch.model === undefined ? current.model : patch.model,
+        credentialProviderId:
+          patch.credentialProviderId === undefined ? current.credentialProviderId : patch.credentialProviderId,
+        dimensions: patch.dimensions === undefined ? current.dimensions : patch.dimensions
+      };
+      draft.embeddingConfig = cloneEmbeddingConfig(sanitizeEmbeddingConfigInput(merged, true));
+      updated = cloneEmbeddingConfig(draft.embeddingConfig);
     });
-    return this.getEmbeddingConfig();
+    return updated ?? this.getEmbeddingConfig();
   }
 
   getSnapshot(): PersistedRuntimeSettings {

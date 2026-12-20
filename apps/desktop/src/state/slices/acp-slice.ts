@@ -291,21 +291,28 @@ export async function configureAcpAgent(
 export async function removeCustomAcpAgent(ctx: WorkbenchStoreContext, id: string): Promise<boolean> {
   const cleanId = id.trim();
   if (!cleanId) return false;
+  const normId = cleanId
+    .replace(/^acp:custom:/i, '').replace(/^acp:/i, '')
+    .toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
   const state = ctx.getState();
   const client = ctx.getClient();
-  let resolvedId = cleanId;
-  if (state.connectionMode === 'live' && client) {
+  const isLive = state.connectionMode === 'live' && Boolean(client);
+  let resolvedId = normId || cleanId;
+  if (isLive && client) {
     const res = await client.removeCustomAcpAgent({ id: cleanId });
     if (!res.ok) return false;
     if (typeof res.id === 'string' && res.id.trim().length > 0) resolvedId = res.id.trim();
   }
+  let removed = false;
   ctx.setState((prev) => {
-    const nextAcpAgents = prev.acpAgents.filter(
-      (a) => (a.id !== resolvedId && a.id !== cleanId && a.engineType !== cleanId) || a.presetId !== 'custom'
+    const nextAcpAgents = prev.acpAgents.filter((a) =>
+      a.presetId !== 'custom' ||
+      (a.id !== resolvedId && a.id !== normId && a.id !== cleanId && a.engineType !== cleanId && (!normId || a.engineType !== `acp:custom:${normId}`))
     );
-    return { ...prev, acpAgents: nextAcpAgents, acpHealthById: deriveAcpHealthMap(nextAcpAgents) };
+    removed = nextAcpAgents.length !== prev.acpAgents.length;
+    return removed ? { ...prev, acpAgents: nextAcpAgents, acpHealthById: deriveAcpHealthMap(nextAcpAgents) } : prev;
   });
-  return true;
+  return isLive ? true : removed;
 }
 
 export async function configureBridge(
