@@ -123,4 +123,17 @@ export interface MobileSettingsStrings {
   relayStateConnecting: string;
   relayStateReconnecting: string;
   relayStateDisconnected: string;
+  diagnosticsExportRedactedRow: string;
+  diagnosticsQuickExportRow: string;
+  diagnosticsAnonymousTelemetryRow: string;
+  diagnosticsAnonymousTelemetryFootnote: string;
+  diagnosticsPreviewSheetTitle: string;
+  diagnosticsPreviewRedactedBadge: string;
+  diagnosticsSubmitCta: string;
+  diagnosticsSubmittingCta: string;
+  diagnosticsSubmitReceipt: (code: string) => string;
+  diagnosticsSubmitReceiptCopied: (code: string) => string;
+  diagnosticsSubmitFailed: string;
+  diagnosticsCopyJsonCta: string;
+  diagnosticsShareFileCta: string;
 }

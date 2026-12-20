@@ -61,8 +61,11 @@ import { ModelEngineSheet } from './src/components/ModelEngineSheet';
 import { QuickProviderSheet } from './src/components/QuickProviderSheet';
 import { TopBar } from './src/components/TopBar';
 import {
+  emitMobileBootEvent,
+  initMobileDiagnostics,
   MobileStore,
   POCKET_DIRECT_NODE_ID,
+  syncMobileDiagnosticsEnabled,
   type DirectVendorSlotId
 } from './src/core';
 import {
@@ -164,9 +167,17 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
     tab: 'swarm' | 'diff';
   } | null>(null);
 
-  // Hydrate persisted state on launch — direct frame-1 launch into main chat stage!
+  // Initialize overlay/error hooks immediately, then sync persisted opt-in before app.boot
   useEffect(() => {
-    void store.hydrateFromStorage();
+    initMobileDiagnostics({
+      platform: store.getSnapshot().platform,
+      enabled: false
+    });
+    void store.hydrateFromStorage().finally(() => {
+      const hydrated = store.getSnapshot();
+      syncMobileDiagnosticsEnabled(hydrated.anonymousDiagnosticsEnabled);
+      emitMobileBootEvent(hydrated);
+    });
   }, [store]);
 
   // Subscribe to system Reduce Motion preference

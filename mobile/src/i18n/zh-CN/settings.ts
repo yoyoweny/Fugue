@@ -131,5 +131,19 @@ export const ZH_CN_SETTINGS: MobileSettingsStrings = {
   relayStateConnected: '已连接',
   relayStateConnecting: '连接中…',
   relayStateReconnecting: '重连中…',
-  relayStateDisconnected: '未连接'
+  relayStateDisconnected: '未连接',
+  diagnosticsExportRedactedRow: '导出脱敏诊断包',
+  diagnosticsQuickExportRow: '导出脱敏包',
+  diagnosticsAnonymousTelemetryRow: '匿名使用统计与崩溃诊断',
+  diagnosticsAnonymousTelemetryFootnote:
+    '仅记录匿名功能频次、耗时与脱敏错误指纹；绝不收集对话内容、代码、路径或密钥',
+  diagnosticsPreviewSheetTitle: '脱敏诊断包',
+  diagnosticsPreviewRedactedBadge: '已脱敏',
+  diagnosticsSubmitCta: '提交至诊断服务',
+  diagnosticsSubmittingCta: '正在提交…',
+  diagnosticsSubmitReceipt: (code) => `参考码 ${code} · 点击复制`,
+  diagnosticsSubmitReceiptCopied: (code) => `已复制参考码 ${code}`,
+  diagnosticsSubmitFailed: '提交失败，请稍后重试或改用复制/分享',
+  diagnosticsCopyJsonCta: '复制 JSON',
+  diagnosticsShareFileCta: '分享文件'
 };

@@ -10,7 +10,7 @@
     "ios": "expo start --ios",
     "android": "expo start --android",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run --config vitest.config.ts src/core/mobile-core.test.ts",
+    "test": "vitest run --config vitest.config.ts",
     "prebuild:android": "expo prebuild --platform android --non-interactive",
     "prebuild:ios": "expo prebuild --platform ios --no-install --non-interactive",
     "export:check": "expo export --platform ios --platform android --output-dir /tmp/fugue-go-export"

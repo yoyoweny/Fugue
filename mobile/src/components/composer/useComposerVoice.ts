@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import type { GestureResponderEvent } from 'react-native';
-import type {
-  VoiceEngineMode,
-  VoiceLanguageMode,
-  VoiceTriggerMode
+import {
+  trackVoiceDictationUsed,
+  type VoiceEngineMode,
+  type VoiceLanguageMode,
+  type VoiceTriggerMode
 } from '../../core';
 import type { MobileStrings, ResolvedMobileLocale } from '../../i18n/mobile-i18n';
 import {
@@ -273,6 +274,9 @@ export function useComposerVoice({
       const mode = voiceModeRef.current;
       if (mode === 'live_streaming') {
         triggerSuccessHaptic(hapticsEnabled);
+        if (hasReceivedLiveTextRef.current) {
+          trackVoiceDictationUsed('live', voiceTriggerMode);
+        }
         const sess = liveSessionRef.current;
         liveSessionRef.current = null;
         setVoiceModeSynced('idle');
@@ -296,6 +300,7 @@ export function useComposerVoice({
             committedSessionSeqRef.current = sessionSeq;
             triggerSuccessHaptic(hapticsEnabled);
             onChangeDraft(mergeDictatedText(preDictationDraftRef.current, result.text));
+            trackVoiceDictationUsed('cloud', voiceTriggerMode);
           }
         } else {
           triggerWarningHaptic(hapticsEnabled);
@@ -346,6 +351,7 @@ export function useComposerVoice({
       retryHandleRef.current = null;
       triggerSuccessHaptic(hapticsEnabled);
       onChangeDraft(mergeDictatedText(preDictationDraftRef.current, result.text));
+      trackVoiceDictationUsed('cloud', voiceTriggerMode);
     } else {
       triggerWarningHaptic(hapticsEnabled);
       showTimedVoiceNotice({ kind: 'retry', text: t.voiceTranscribeFailed }, 0);

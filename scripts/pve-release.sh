@@ -358,9 +358,10 @@ EOF
 }
 
 cmd_build_android() {
-  local win_host
+  local win_host has_overlay
   win_host="$(resolve_host "$WIN_BUILD_HOST" "${WIN_BUILD_FALLBACK_HOST:-}" "$WIN_BUILD_USER")"
   sync_to_win "$win_host"
+  has_overlay="$(sync_overlay_to_win "$win_host" | tail -n 1 | tr -d '\r')"
   echo "[pve-win] Building Fugue Go Android Release APK via Gradle ..."
   run_win_ps "$win_host" "
     \$ErrorActionPreference = 'Stop'
@@ -373,6 +374,15 @@ cmd_build_android() {
     \$env:ANDROID_SDK_ROOT = \$env:ANDROID_HOME
     \$env:CI = '1'
     \$env:EXPO_PUBLIC_FUGUE_CLOUD_SERVER_URL = '${FUGUE_CLOUD_SERVER_URL:-}'
+    if ('${has_overlay}' -eq '1') {
+      \$env:FUGUE_BUILD_OVERLAY_DIR = Join-Path \$env:TEMP 'fugue-build-overlay'
+      \$env:FUGUE_TELEMETRY_ENDPOINT = '${FUGUE_TELEMETRY_ENDPOINT:-}'
+      \$env:FUGUE_TELEMETRY_INGEST_KEY = '${FUGUE_TELEMETRY_INGEST_KEY:-}'
+    } else {
+      Remove-Item Env:\FUGUE_BUILD_OVERLAY_DIR -ErrorAction SilentlyContinue
+      Remove-Item Env:\FUGUE_TELEMETRY_ENDPOINT -ErrorAction SilentlyContinue
+      Remove-Item Env:\FUGUE_TELEMETRY_INGEST_KEY -ErrorAction SilentlyContinue
+    }
     \$dir = ('${WIN_BUILD_DIR}' -replace '/', '\\') + '\mobile'
     Set-Location \$dir
     \$pkgHash = (Get-FileHash -Algorithm SHA256 'package.json').Hash
@@ -385,7 +395,8 @@ cmd_build_android() {
     }
     & npx.cmd expo prebuild --platform android; Check-Exit 'expo prebuild'
     \$manifestPath = 'android\app\src\main\AndroidManifest.xml'
-    if ((\$env:EXPO_PUBLIC_FUGUE_CLOUD_SERVER_URL -like 'http://*') -and (Test-Path \$manifestPath)) {
+    \$needsCleartext = (\$env:EXPO_PUBLIC_FUGUE_CLOUD_SERVER_URL -like 'http://*') -or (\$env:FUGUE_TELEMETRY_ENDPOINT -like 'http://*')
+    if ((\$needsCleartext) -and (Test-Path \$manifestPath)) {
       \$mText = Get-Content -Path \$manifestPath -Raw
       if (\$mText -notmatch 'usesCleartextTraffic') {
         \$mText = \$mText -replace '<application\b', '<application android:usesCleartextTraffic=\"true\"'
@@ -414,9 +425,13 @@ cmd_build_android() {
       \$gp += 'org.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8'
       Set-Content -Path 'android\gradle.properties' -Value \$gp -Encoding ASCII
     }
+    Remove-Item -Recurse -Force 'android\app\build\generated\assets\createBundleReleaseJsAndAssets' -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force 'android\app\build\intermediates\assets\release' -ErrorAction SilentlyContinue
     Push-Location 'android'
     & .\gradlew.bat assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a; Check-Exit 'gradlew assembleRelease'
     Pop-Location
+    \$ovCleanup = Join-Path \$env:TEMP 'fugue-build-overlay'
+    if (Test-Path \$ovCleanup) { Remove-Item -Recurse -Force \$ovCleanup }
   "
   mkdir -p "${STAGE_ROOT}/android"
   local ver
@@ -429,7 +444,7 @@ cmd_build_android() {
 }
 
 cmd_build_ios() {
-  local mac_host
+  local mac_host has_overlay
   mac_host="$(resolve_host "$MAC_BUILD_HOST" "${MAC_BUILD_FALLBACK_HOST:-}" "$MAC_BUILD_USER")"
   echo "[pve-mac] Syncing pure source tree to ${MAC_BUILD_USER}@${mac_host}:${MAC_BUILD_DIR} (preserving mobile/node_modules & mobile/ios) ..."
   ssh "${SSH_OPTS[@]}" "${MAC_BUILD_USER}@${mac_host}" "mkdir -p '${MAC_BUILD_DIR}'"
@@ -454,6 +469,7 @@ cmd_build_ios() {
     --exclude '*.tsbuildinfo' \
     --exclude '.DS_Store' \
     "$ROOT_DIR/" "${MAC_BUILD_USER}@${mac_host}:${MAC_BUILD_DIR}/"
+  has_overlay="$(sync_overlay_to_mac "$mac_host" | tail -n 1)"
 
   echo "[pve-mac] Building Fugue Go iOS Release device bundle via Xcode ..."
   ssh "${SSH_OPTS[@]}" "${MAC_BUILD_USER}@${mac_host}" "
@@ -466,6 +482,13 @@ cmd_build_ios() {
     export CI=1
     export NODE_BINARY=\"\$(command -v node)\"
     export EXPO_PUBLIC_FUGUE_CLOUD_SERVER_URL='${FUGUE_CLOUD_SERVER_URL:-}'
+    if [[ '${has_overlay}' == '1' ]]; then
+      export FUGUE_BUILD_OVERLAY_DIR=\"\$HOME/.fugue-build-overlay\"
+      export FUGUE_TELEMETRY_ENDPOINT='${FUGUE_TELEMETRY_ENDPOINT:-}'
+      export FUGUE_TELEMETRY_INGEST_KEY='${FUGUE_TELEMETRY_INGEST_KEY:-}'
+    else
+      unset FUGUE_BUILD_OVERLAY_DIR FUGUE_TELEMETRY_ENDPOINT FUGUE_TELEMETRY_INGEST_KEY
+    fi
     cd '${MAC_BUILD_DIR}/mobile'
     PKG_HASH=\"\$(shasum -a 256 package.json | awk '{print \$1}')\"
     NATIVE_HASH=\"\$(cat package.json app.json | shasum -a 256 | awk '{print \$1}')\"
@@ -581,6 +604,7 @@ S(("127.0.0.1", 18999), H).serve_forever()
         /usr/libexec/PlistBuddy -c 'Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:2 string AppIcon83.5x83.5' \"\$APP_OUT/Info.plist\"
       fi
     )
+    rm -rf \"\$HOME/.fugue-build-overlay\"
     rm -f /tmp/fugue-ios-unsigned.tar.gz
     COPYFILE_DISABLE=1 tar -czf /tmp/fugue-ios-unsigned.tar.gz -C /tmp/fugue-ios-sym/Release-iphoneos FugueGo.app
   "

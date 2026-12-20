@@ -71,6 +71,7 @@ export class MobileStore implements MobileStoreInternals {
       compactMode: false, localePreference: 'system', hapticsEnabled: true,
       hapticsIntensity: 'medium', voiceEngine: 'auto', voiceLanguage: 'system', voiceTriggerMode: 'hold',
       pushNotifications: { approvals: true, runCompleted: true, swarmAlerts: true },
+      anonymousDiagnosticsEnabled: true,
       serverUrl, authSession: null, relayState: 'disconnected', e2eeUnlocked: false, hostE2eeLockedByDeviceId: {}, syncInFlight: false,
       domainRevisions: {}, clockOffsetMs: 0, syncCursorSeq: 0, pendingOutboxCount: 0, itemTimestamps: {},
       accountDevices: [], selectedNodeId: POCKET_DIRECT_NODE_ID, hostDevices: [], lanHosts: [],

@@ -4,6 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AndroidSafeModal } from './AndroidSafeModal';
 import {
   DiffHunkStateMachine,
+  trackDiffHunkAction,
   type DiffHunkStateSnapshot,
   type MobileDiffEntry
 } from '../core';
@@ -190,6 +191,7 @@ export function DiffViewerSheet({
       decision: 'kept',
       snapshot
     });
+    trackDiffHunkAction('kept');
   };
 
   const handleRevertHunk = (hunkId: string, hunkIndexOneBased: number) => {
@@ -216,6 +218,7 @@ export function DiffViewerSheet({
       decision: 'reverted',
       snapshot
     });
+    trackDiffHunkAction('reverted');
   };
 
   const handleUndoRevert = () => {
@@ -238,6 +241,7 @@ export function DiffViewerSheet({
         decision,
         snapshot: restored
       });
+      trackDiffHunkAction(decision);
     }
     setUndoToast(null);
     clearUndoTimer();

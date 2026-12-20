@@ -1,4 +1,5 @@
 import type { CloudDeviceSummary, SwarmSessionSnapshot } from '@fugue/protocol';
+import { trackReconnectCatchupMs } from '../core/mobile-diagnostics';
 import { POCKET_DIRECT_NODE_ID } from '../core/mobile-types';
 import type { MobileStoreInternals } from './types';
 
@@ -48,7 +49,9 @@ export function runDedupedHostRefresh(
   deviceId: string,
   runner: () => Promise<void>
 ): Promise<void> {
+  let isReconnectCatchup = false;
   if (deviceId === store.snapshot.selectedNodeId && store.snapshot.relayState === 'connected') {
+    isReconnectCatchup = pendingReconnectRefreshStores.has(store);
     pendingReconnectRefreshStores.delete(store);
   }
   const map = getStoreRefreshMap(store);
@@ -56,7 +59,20 @@ export function runDedupedHostRefresh(
   if (existing) {
     return existing;
   }
-  const promise = runner().finally(() => {
+  const startedAt = isReconnectCatchup ? store.nowFn() : 0;
+  const trackedRunner = isReconnectCatchup
+    ? () =>
+        runner().then(
+          () => {
+            trackReconnectCatchupMs(store.nowFn() - startedAt, true);
+          },
+          (err) => {
+            trackReconnectCatchupMs(store.nowFn() - startedAt, false);
+            throw err;
+          }
+        )
+    : runner;
+  const promise = trackedRunner().finally(() => {
     if (map.get(deviceId) === promise) {
       map.delete(deviceId);
     }

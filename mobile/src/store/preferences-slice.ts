@@ -1,3 +1,4 @@
+import { syncMobileDiagnosticsEnabled } from '../core/mobile-diagnostics';
 import { redactDiagnosticText } from '../core/mobile-helpers';
 import {
   MAX_DIAGNOSTIC_LOG_ENTRIES,
@@ -154,6 +155,10 @@ export function applyStorePreferences(
   if (patch.voiceTriggerMode !== undefined) enqueuePref('voiceTriggerMode', patch.voiceTriggerMode);
   if (nextPush) enqueuePref('pushNotifications', nextPush);
 
+  if (typeof patch.anonymousDiagnosticsEnabled === 'boolean') {
+    syncMobileDiagnosticsEnabled(patch.anonymousDiagnosticsEnabled);
+  }
+
   store.updateSnapshot({
     ...(patch.themePreference ? { themePreference: patch.themePreference } : {}),
     ...(patch.themeTint ? { themeTint: patch.themeTint } : {}),
@@ -167,7 +172,10 @@ export function applyStorePreferences(
     ...(patch.voiceEngine ? { voiceEngine: patch.voiceEngine } : {}),
     ...(patch.voiceLanguage ? { voiceLanguage: patch.voiceLanguage } : {}),
     ...(patch.voiceTriggerMode ? { voiceTriggerMode: patch.voiceTriggerMode } : {}),
-    ...(nextPush ? { pushNotifications: nextPush } : {})
+    ...(nextPush ? { pushNotifications: nextPush } : {}),
+    ...(typeof patch.anonymousDiagnosticsEnabled === 'boolean'
+      ? { anonymousDiagnosticsEnabled: patch.anonymousDiagnosticsEnabled }
+      : {})
   });
 }
 

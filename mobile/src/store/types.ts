@@ -122,6 +122,7 @@ export interface MobileStoreSnapshot {
   voiceLanguage: VoiceLanguageMode;
   voiceTriggerMode: VoiceTriggerMode;
   pushNotifications: MobileNotificationPreferences;
+  anonymousDiagnosticsEnabled: boolean;
 
   serverUrl: string;
   authSession: CloudAuthSession | null;
@@ -226,6 +227,7 @@ export interface MobilePreferencesPatch {
   voiceLanguage?: VoiceLanguageMode;
   voiceTriggerMode?: VoiceTriggerMode;
   pushNotifications?: Partial<MobileNotificationPreferences>;
+  anonymousDiagnosticsEnabled?: boolean;
 }
 
 export interface MobileStoreInternals {

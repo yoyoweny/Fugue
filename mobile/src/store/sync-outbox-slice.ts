@@ -7,6 +7,7 @@ import type {
   CloudSyncItemPushInput,
   CloudSyncItemRecord
 } from '@fugue/protocol';
+import { trackSyncUnlocked } from '../core/mobile-diagnostics';
 import { MOBILE_CLOUD_SYNC_DOMAINS, POCKET_DIRECT_NODE_ID } from '../core/mobile-types';
 import {
   applyDecryptedConversationEventToStore,
@@ -251,6 +252,7 @@ export async function unlockStoreE2eeAndSync(
   }
 
   store.derivedKeyCache.clear();
+  const unlockStartedAt = store.nowFn();
 
   try {
     if (!passphrase || passphrase.length === 0) {
@@ -288,6 +290,7 @@ export async function unlockStoreE2eeAndSync(
         lastBannerError: undefined
       });
       triggerPostUnlockRefreshAndFlush(store);
+      trackSyncUnlocked('delta', store.nowFn() - unlockStartedAt);
 
       return { keyFingerprint: activeKeyMat.keyFingerprint, syncedDomains: [...MOBILE_CLOUD_SYNC_DOMAINS] };
     } catch (deltaErr) {
@@ -301,6 +304,7 @@ export async function unlockStoreE2eeAndSync(
       );
       store.updateSnapshot({ hostE2eeLockedByDeviceId: {} });
       triggerPostUnlockRefreshAndFlush(store);
+      trackSyncUnlocked('legacy', store.nowFn() - unlockStartedAt);
       return {
         keyFingerprint: store.snapshot.keyFingerprint ?? fallbackMat.keyFingerprint,
         syncedDomains

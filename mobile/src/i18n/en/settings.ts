@@ -127,5 +127,19 @@ export const EN_US_SETTINGS: MobileSettingsStrings = {
   relayStateConnected: 'Connected',
   relayStateConnecting: 'Connecting…',
   relayStateReconnecting: 'Reconnecting…',
-  relayStateDisconnected: 'Disconnected'
+  relayStateDisconnected: 'Disconnected',
+  diagnosticsExportRedactedRow: 'Export Redacted Diagnostics',
+  diagnosticsQuickExportRow: 'Export Redacted Bundle',
+  diagnosticsAnonymousTelemetryRow: 'Anonymous Usage & Crash Diagnostics',
+  diagnosticsAnonymousTelemetryFootnote:
+    'Logs anonymous feature counts, timings, and redacted error fingerprints only; never collects chats, code, paths, or keys',
+  diagnosticsPreviewSheetTitle: 'Redacted Diagnostics',
+  diagnosticsPreviewRedactedBadge: 'Redacted',
+  diagnosticsSubmitCta: 'Submit to Diagnostics',
+  diagnosticsSubmittingCta: 'Submitting…',
+  diagnosticsSubmitReceipt: (code) => `Ref ${code} · Tap to copy`,
+  diagnosticsSubmitReceiptCopied: (code) => `Copied ${code}`,
+  diagnosticsSubmitFailed: 'Submission failed. Retry or copy/share instead.',
+  diagnosticsCopyJsonCta: 'Copy JSON',
+  diagnosticsShareFileCta: 'Share File'
 };

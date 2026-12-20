@@ -1,4 +1,5 @@
 import type { CloudAuthSession } from '@fugue/protocol';
+import { syncMobileDiagnosticsEnabled } from '../core/mobile-diagnostics';
 import { DEFAULT_CLOUD_SERVER_URL, PLACEHOLDER_CLOUD_SERVER_URL } from '../core/mobile-types';
 import { normalizeCloudServerUrl } from '../core/relay';
 import { createInitialStandaloneSession } from './selectors';
@@ -94,6 +95,9 @@ export async function hydrateMobileStoreFromStorage(store: MobileStoreInternals)
       if (parsed.voiceLanguage) patch.voiceLanguage = parsed.voiceLanguage;
       if (parsed.voiceTriggerMode) patch.voiceTriggerMode = parsed.voiceTriggerMode;
       if (parsed.pushNotifications) patch.pushNotifications = parsed.pushNotifications;
+      if (typeof parsed.anonymousDiagnosticsEnabled === 'boolean') {
+        patch.anonymousDiagnosticsEnabled = parsed.anonymousDiagnosticsEnabled;
+      }
       if (parsed.serverUrl) {
         patch.serverUrl = resolveHydratedCloudServerUrl(parsed.serverUrl, store.defaultServerUrl);
         store.cloudApi.setServerUrl(patch.serverUrl);
@@ -170,6 +174,8 @@ export async function hydrateMobileStoreFromStorage(store: MobileStoreInternals)
     }
   } catch {
     // Keep clean default state if persisted JSON is unreadable.
+  } finally {
+    syncMobileDiagnosticsEnabled(store.snapshot.anonymousDiagnosticsEnabled);
   }
 }
 
@@ -189,6 +195,7 @@ export async function persistMobileStoreToStorage(store: MobileStoreInternals): 
       voiceLanguage: s.voiceLanguage,
       voiceTriggerMode: s.voiceTriggerMode,
       pushNotifications: s.pushNotifications,
+      anonymousDiagnosticsEnabled: s.anonymousDiagnosticsEnabled,
       serverUrl: s.serverUrl,
       directCredentials: s.directCredentials,
       directModels: s.directModels,

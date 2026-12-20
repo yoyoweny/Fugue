@@ -1,4 +1,5 @@
 import type { UserChoiceRequest } from '@fugue/protocol';
+import { trackApprovalDecision } from '../core/mobile-diagnostics';
 import { buildInteractionScopedKey } from '../core/mobile-helpers';
 import {
   POCKET_DIRECT_NODE_ID,
@@ -251,6 +252,7 @@ export async function respondStoreToToolApproval(
     const lan = store.getLanEndpoint(deviceId);
     if (lan) await store.lanClient.approveTool(lan, rpcParams);
     else await store.relayClient.approveTool(deviceId, rpcParams);
+    trackApprovalDecision(params.approved, Boolean(params.rememberForSession));
   } catch (err) {
     const latest = store.snapshot.hostWorkspaces[deviceId];
     if (latest) {

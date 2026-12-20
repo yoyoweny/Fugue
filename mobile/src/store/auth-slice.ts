@@ -1,4 +1,5 @@
 import type { CloudAuthProvider, CloudAuthSession, CloudDeviceSummary } from '@fugue/protocol';
+import { trackSyncPaired } from '../core/mobile-diagnostics';
 import {
   MOBILE_APP_VERSION,
   POCKET_DIRECT_NODE_ID,
@@ -122,6 +123,7 @@ export async function pairStoreWithDesktopQr(
       name: lanParsed.name,
       deviceId: lanParsed.deviceId
     });
+    trackSyncPaired('lan_qr');
     return null;
   }
 
@@ -137,6 +139,7 @@ export async function pairStoreWithDesktopQr(
       }
     );
     applyAuthSession(store, session);
+    trackSyncPaired('cloud_qr');
     if (parsed.targetDeviceId) {
       await store.selectNode(parsed.targetDeviceId);
     }

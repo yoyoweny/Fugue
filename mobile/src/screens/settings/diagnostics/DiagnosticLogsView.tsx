@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import {
-  CheckIcon, CopyIcon, LockShieldIcon, RefreshIcon, ShieldAlertIcon
+  CheckIcon, CopyIcon, FileDocIcon, LockShieldIcon, RefreshIcon, ShieldAlertIcon
 } from '../../../components/MobileIcons';
 import { POCKET_DIRECT_NODE_ID, type DiagnosticLogCategory } from '../../../core';
 import { STUDIO_METRICS, STUDIO_SPACING } from '../../../theme/monochrome-studio';
@@ -12,6 +12,7 @@ import {
   formatClockTimestamp, SettingsGroupSurface, SettingsHairline, SettingsSectionHeader,
   type SettingsSubScreenCommonProps
 } from '../SettingsShared';
+import { DiagnosticsPreviewSheet } from './DiagnosticsPreviewSheet';
 
 type LogCategoryFilter = 'all' | DiagnosticLogCategory;
 const LOG_CATEGORY_FILTERS: readonly LogCategoryFilter[] = [
@@ -22,6 +23,7 @@ export function DiagnosticLogsView({
   store, snapshot, palette, t, locale
 }: SettingsSubScreenCommonProps) {
   const [reportCopied, setReportCopied] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [confirmingResetMode, setConfirmingResetMode] = useState<'cache' | 'safe' | null>(null);
   const [resetDoneFlash, setResetDoneFlash] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState<LogCategoryFilter>('all');
@@ -72,6 +74,26 @@ export function DiagnosticLogsView({
     >
       <View style={styles.actionsSection}>
         <SettingsGroupSurface palette={palette}>
+          <Pressable
+            onPress={() => {
+              triggerSelectionHaptic(snapshot.hapticsEnabled);
+              setPreviewOpen(true);
+            }}
+            style={({ pressed }) => [
+              styles.actionRow,
+              { backgroundColor: pressed ? palette.pressed : 'transparent' }
+            ]}
+          >
+            <View style={styles.actionIconSlot}>
+              <FileDocIcon size={17} color={palette.inkSecondary} />
+            </View>
+            <Text style={[styles.actionRowText, { color: palette.inkPrimary }]}>
+              {t.diagnosticsQuickExportRow}
+            </Text>
+          </Pressable>
+
+          <SettingsHairline palette={palette} insetLeft={52} />
+
           <Pressable
             onPress={() => void handleCopyDiagnosticReport()}
             style={({ pressed }) => [
@@ -277,6 +299,13 @@ export function DiagnosticLogsView({
           )}
         </SettingsGroupSurface>
       </View>
+      <DiagnosticsPreviewSheet
+        visible={previewOpen}
+        onClose={() => setPreviewOpen(false)}
+        snapshot={snapshot}
+        palette={palette}
+        t={t}
+      />
     </ScrollView>
   );
 }

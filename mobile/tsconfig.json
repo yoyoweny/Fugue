@@ -18,7 +18,8 @@
     "baseUrl": ".",
     "paths": {
       "@fugue/protocol": ["../packages/protocol/src/index.ts"],
-      "@fugue/client-core": ["../packages/client-core/src/index.ts"]
+      "@fugue/client-core": ["../packages/client-core/src/index.ts"],
+      "@fugue/build-overlay": ["src/core/noop-overlay.ts"]
     }
   },
   "include": [

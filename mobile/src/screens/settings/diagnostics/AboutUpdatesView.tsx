@@ -3,7 +3,7 @@ import {
   ActivityIndicator, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View
 } from 'react-native';
 import {
-  CheckIcon, ChevronRightIcon, DownloadIcon, ExternalLinkIcon, FugueMark, TerminalIcon
+  CheckIcon, ChevronRightIcon, DownloadIcon, ExternalLinkIcon, FugueMark
 } from '../../../components/MobileIcons';
 import { MOBILE_APP_VERSION } from '../../../core';
 import { formatLocalizedErrorMessage } from '../../../i18n/mobile-i18n';
@@ -13,9 +13,10 @@ import {
   triggerSuccessHaptic, triggerWarningHaptic, type ApkDownloadCancelHandle
 } from '../../../utils/native-bridge';
 import {
-  formatApkMegabytes, SettingsGroupSurface, SettingsHairline, SettingsNavRow,
+  formatApkMegabytes, SettingsGroupSurface, SettingsHairline,
   type SettingsSubScreenCommonProps
 } from '../SettingsShared';
+import { AboutDiagnosticsSection } from './AboutDiagnosticsSection';
 
 export interface AboutUpdatesViewProps extends SettingsSubScreenCommonProps {
   onOpenDiagnosticLogs?: () => void;
@@ -270,22 +271,14 @@ export function AboutUpdatesView({
         ) : null}
       </View>
 
-      {onOpenDiagnosticLogs ? (
-        <SettingsGroupSurface palette={palette}>
-          <SettingsNavRow
-            icon={<TerminalIcon size={18} color={palette.inkSecondary} />}
-            title={t.settingsRowDiagnosticLogs}
-            summary={
-              snapshot.diagnosticLogs.length > 0 ? `${snapshot.diagnosticLogs.length}` : undefined
-            }
-            palette={palette}
-            onPress={() => {
-              triggerSelectionHaptic(snapshot.hapticsEnabled);
-              onOpenDiagnosticLogs();
-            }}
-          />
-        </SettingsGroupSurface>
-      ) : null}
+      <AboutDiagnosticsSection
+        store={store}
+        snapshot={snapshot}
+        palette={palette}
+        t={t}
+        locale={locale}
+        onOpenDiagnosticLogs={onOpenDiagnosticLogs}
+      />
     </ScrollView>
   );
 }
