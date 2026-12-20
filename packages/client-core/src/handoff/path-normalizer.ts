@@ -19,18 +19,21 @@ const QUOTED_PATH_PREFIX_RE =
   /^(?:file:\/\/(?:localhost)?\/|\\\\[?.]\\|\\\\[^\\/\s]+\\[^\\/\s]+|[A-Za-z]:[\\/]|\/(?:private\/)?Users\/|\/home\/)/i;
 const QUOTED_MULTI_PATH_OR_URL_RE =
   /(?:https?:\/\/|;|\s(?:[A-Za-z]:[\\/]|\\\\[?.]\\|file:\/\/|\/(?:private\/)?Users\/|\/home\/))/i;
+const QUOTED_BARE_HOME_WITH_SPACE_RE =
+  /^(?:(?:\\\\[?.]\\|\/\/[?.]\/)?[A-Za-z]:[\\/]+Users[\\/]+|\/(?:private\/)?Users\/|\/home\/)[^\\/]*\s[^\\/]*$/i;
 const FREE_TEXT_WIN_EXT_UNC_RE =
   /\\\\[?.]\\UNC\\[^\\/\s"'`<>|]+\\[^\\/\s"'`<>|]+(?:\\[^\s"'`<>|)\],;]*)?/gi;
 const FREE_TEXT_UNC_RE =
   /(?<!:)\\\\[^\\/\s"'`<>|.?][^\\/\s"'`<>|]*\\[^\\/\s"'`<>|]+(?:\\[^\s"'`<>|)\],;]*)?/g;
-const WIN_BACKSLASH_CHILD_PATTERN =
-  '(?:[^\\s\\\\/:;,?!*"\'`<>|()\\[\\]{}]+(?: (?!(?:and|or|to|in|at|on|for|from|with|see|via|by|of|the)\\b)[^\\s\\\\/:;,?!*"\'`<>|()\\[\\]{}]+){0,2}\\\\+)*[^\\s"\'`<>|)\\],;]*';
-const FREE_TEXT_WIN_BACKSLASH_USER_WITH_CHILD_RE = new RegExp(
-  `(?:\\\\\\\\[?.]\\\\)?[A-Za-z]:\\\\+Users\\\\+(?:[^\\s\\\\/:;,?!*"'\`<>|()\\[\\]{}]+(?: (?!(?:and|or|to|in|at|on|for|from|with|see|via|by|of|the|docs?)\\b)[^\\s\\\\/:;,?!*"'\`<>|()\\[\\]{}]+)?)\\\\+(${WIN_BACKSLASH_CHILD_PATTERN})`,
+const WIN_SEG_CHAR = '[^\\s\\\\/:;,?!*"\'`<>|()\\[\\]{}]';
+const WIN_CONNECTOR_GUARD =
+  '(?!(?:and|or|to|in|at|on|for|from|with|see|via|by|of|the|docs?|is|are|was|were|has|have|had|failed|cannot|could|will|would|should|must|not|unreachable|missing|error)\\b)';
+const WIN_USER_SEG = `(?:${WIN_SEG_CHAR}+(?: ${WIN_CONNECTOR_GUARD}${WIN_SEG_CHAR}+)?)`;
+const WIN_CHILD_PATTERN = `(?:${WIN_SEG_CHAR}+(?: ${WIN_CONNECTOR_GUARD}${WIN_SEG_CHAR}+){0,2}[\\\\/]+)*[^\\s"'` + '`' + `<>|)\\],;]*`;
+const FREE_TEXT_WIN_USER_WITH_CHILD_RE = new RegExp(
+  `(?:\\\\\\\\[?.]\\\\|\\/{2}[?.]\\/)?[A-Za-z]:[\\\\/]+Users[\\\\/]+${WIN_USER_SEG}[\\\\/]+(${WIN_CHILD_PATTERN})`,
   'gi'
 );
-const FREE_TEXT_WIN_SLASH_USER_WITH_CHILD_RE =
-  /(?:\/\/[?.]\/)?[A-Za-z]:\/+Users\/+[^\s\\/:;,?!*"'`<>|()[\]{}]+\/+([^\s"'`<>|)\],;]*)/gi;
 const FREE_TEXT_WIN_USER_BARE_RE =
   /(?:\\\\[?.]\\|\/\/[?.]\/)?[A-Za-z]:[\\/]+Users[\\/]+[^\s\\/:;,?!*"'`<>|()[\]{}]+/gi;
 const FREE_TEXT_WIN_DRIVE_PATH_RE =
@@ -39,6 +42,23 @@ const FREE_TEXT_POSIX_USER_WITH_CHILD_RE =
   /(?:\/(?:private\/)?Users\/[^/\s"'`<>|]+\/|\/home\/[^/\s"'`<>|]+\/)([^\s"'`<>|)\],;]*)/gi;
 const FREE_TEXT_POSIX_USER_BARE_RE =
   /(?:\/(?:private\/)?Users\/[^/\s"'`<>|)\],;]+|\/home\/[^/\s"'`<>|)\],;]+)/gi;
+
+function isQuotedSinglePathCandidate(trimmed: string): boolean {
+  if (!QUOTED_PATH_PREFIX_RE.test(trimmed) || QUOTED_MULTI_PATH_OR_URL_RE.test(trimmed)) {
+    return false;
+  }
+  if (QUOTED_BARE_HOME_WITH_SPACE_RE.test(trimmed)) {
+    return false;
+  }
+  const lastSep = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (lastSep >= 0) {
+    const tail = trimmed.slice(lastSep + 1);
+    if ((tail.match(/\s+/g)?.length ?? 0) >= 2) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function decodeUriSafe(value: string): string {
   if (!value.includes('%')) {
@@ -95,7 +115,10 @@ export function utf8ByteLength(text: string): number {
  * Surrogate-safe UTF-16 code-unit truncation that never splits a high/low surrogate pair.
  */
 export function truncateCharsSafe(text: string, maxChars: number, suffix = '...'): string {
-  const safeMax = Math.max(0, Math.floor(maxChars));
+  if (maxChars === Number.POSITIVE_INFINITY) {
+    return text;
+  }
+  const safeMax = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
   if (text.length <= safeMax) {
     return text;
   }
@@ -118,7 +141,10 @@ export function truncateCharsSafe(text: string, maxChars: number, suffix = '...'
  * preserving valid Unicode code-point boundaries (never splitting surrogate pairs).
  */
 export function truncateUtf8ToBytes(text: string, maxBytes: number, suffix = '...'): string {
-  const safeMax = Math.max(0, Math.floor(maxBytes));
+  if (maxBytes === Number.POSITIVE_INFINITY) {
+    return text;
+  }
+  const safeMax = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
   if (utf8ByteLength(text) <= safeMax) {
     return text;
   }
@@ -270,7 +296,7 @@ export function scrubPersonalPathsInText(text: string, workspaceRoot?: string): 
   }
   let result = text.replace(FREE_TEXT_QUOTED_PATH_RE, (full, quote: string, inner: string) => {
     const trimmed = inner.trim();
-    if (!QUOTED_PATH_PREFIX_RE.test(trimmed) || QUOTED_MULTI_PATH_OR_URL_RE.test(trimmed)) {
+    if (!isQuotedSinglePathCandidate(trimmed)) {
       return full;
     }
     const rel = normalizeRepoRelativePosixPath(trimmed, workspaceRoot);
@@ -288,20 +314,28 @@ export function scrubPersonalPathsInText(text: string, workspaceRoot?: string): 
       const rootWin = rootPosix.replace(/\//g, '\\');
       const escapedPosix = rootPosix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const escapedWin = rootWin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const flags = WIN_DRIVE_PREFIX_RE.test(rootPosix) ? 'gi' : 'g';
+      const isWinRoot = WIN_DRIVE_PREFIX_RE.test(rootPosix);
+      const flags = isWinRoot ? 'gi' : 'g';
+      const childPat = isWinRoot ? WIN_CHILD_PATTERN : '[^\\s"\'`<>|)\\],;]*';
       result = result.replace(
-        new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedPosix}[\\\\/]([^\\s"'` + '`' + `<>|)\\],;]*)`, flags),
+        new RegExp(`(?:\\\\\\\\[?.]\\\\|\\/{2}[?.]\\/)?${escapedPosix}[\\\\/](${childPat})`, flags),
         (_m, rest: string) => normalizeInlinePosixRemainder(rest)
       );
       if (escapedWin !== escapedPosix) {
         result = result.replace(
-          new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedWin}\\\\+(${WIN_BACKSLASH_CHILD_PATTERN})`, flags),
+          new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedWin}[\\\\/](${WIN_CHILD_PATTERN})`, flags),
           (_m, rest: string) => normalizeInlinePosixRemainder(rest)
         );
       }
-      result = result.replace(new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedPosix}(?=$|[\\s"'` + '`' + `<>|)\\],;.:!?])`, flags), '.');
+      result = result.replace(
+        new RegExp(`(?:\\\\\\\\[?.]\\\\|\\/{2}[?.]\\/)?${escapedPosix}(?=$|[\\s"'` + '`' + `<>|)\\],;.:!?])`, flags),
+        '.'
+      );
       if (escapedWin !== escapedPosix) {
-        result = result.replace(new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedWin}(?=$|[\\s"'` + '`' + `<>|)\\],;.:!?])`, flags), '.');
+        result = result.replace(
+          new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedWin}(?=$|[\\s"'` + '`' + `<>|)\\],;.:!?])`, flags),
+          '.'
+        );
       }
     }
   }
@@ -316,10 +350,7 @@ export function scrubPersonalPathsInText(text: string, workspaceRoot?: string): 
     const rel = normalizeRepoRelativePosixPath(core, workspaceRoot);
     return `${rel === '.' ? '~' : rel}${trailing}`;
   });
-  result = result.replace(FREE_TEXT_WIN_BACKSLASH_USER_WITH_CHILD_RE, (_m, rest: string) =>
-    rest ? normalizeInlinePosixRemainder(rest) : '~'
-  );
-  result = result.replace(FREE_TEXT_WIN_SLASH_USER_WITH_CHILD_RE, (_m, rest: string) =>
+  result = result.replace(FREE_TEXT_WIN_USER_WITH_CHILD_RE, (_m, rest: string) =>
     rest ? normalizeInlinePosixRemainder(rest) : '~'
   );
   result = result.replace(FREE_TEXT_WIN_USER_BARE_RE, (match) => {

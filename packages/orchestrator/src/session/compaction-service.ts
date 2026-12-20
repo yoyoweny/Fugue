@@ -24,7 +24,10 @@ import {
   OrchestratorValidationError,
   type LocalWorkspaceOrchestrator
 } from '../orchestrator.js';
-import { updateDeterministicStateCard, withStateCardLock } from './deterministic-state-card.js';
+import {
+  updateDeterministicStateCardUnlocked,
+  withStateCardLock
+} from './deterministic-state-card.js';
 import { cloneCanonicalMessages } from './message-helpers.js';
 import { assertAgentInProject, resolveEffectiveWorkspaceRoot } from './session-state.js';
 import type {
@@ -107,16 +110,51 @@ export async function compactAgentSession(
   if (!resolvedModel || !resolvedProvider) {
     const estimator = deps.getTokenEstimatorForModel(agent.modelId || 'deterministic');
     const canonicalMessages = cloneCanonicalMessages(session.messages);
-    const previousCard = await deps.anchors
-      .loadStateCard?.(project.projectId, agent.agentId)
-      .catch(() => undefined);
-    const priorCardSnapshot: AnchoredStateCard | undefined =
-      previousCard !== undefined ? cloneAnchoredStateCard(previousCard) : undefined;
-    const beforeSystem =
-      previousCard !== undefined ? formatStateCardMarkdown(previousCard) : '';
-    const beforeTokens = estimator.estimateMessages(canonicalMessages, beforeSystem, []);
+    const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
 
-    if (canonicalMessages.length === 0) {
+    const atomicOutcome = await withStateCardLock(project.projectId, agent.agentId, async () => {
+      const previousCard = await deps.anchors
+        .loadStateCard?.(project.projectId, agent.agentId)
+        .catch(() => undefined);
+      const priorCardSnapshot: AnchoredStateCard | undefined =
+        previousCard !== undefined ? cloneAnchoredStateCard(previousCard) : undefined;
+      const beforeSystem =
+        previousCard !== undefined ? formatStateCardMarkdown(previousCard) : '';
+      const beforeTokens = estimator.estimateMessages(canonicalMessages, beforeSystem, []);
+
+      if (canonicalMessages.length === 0) {
+        return {
+          empty: true as const,
+          beforeTokens,
+          priorCardSnapshot
+        };
+      }
+
+      const updated = await updateDeterministicStateCardUnlocked({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        workspaceRoot: effectiveWorkspaceRoot,
+        messages: canonicalMessages,
+        anchors: deps.anchors,
+        ...(activePlan !== undefined ? { activePlan } : {}),
+        currentEngineType: agent.engineType,
+        ...(agent.modelId ? { currentModelId: agent.modelId } : {}),
+        ...(params.focus?.trim() ? { focusInstruction: params.focus.trim() } : {}),
+        incrementGeneration: true,
+        now: deps.nowFn()
+      });
+
+      session.projectionCache.clearSession(agent.agentId);
+      return {
+        empty: false as const,
+        beforeTokens,
+        priorCardSnapshot,
+        updated
+      };
+    });
+
+    const { beforeTokens, priorCardSnapshot } = atomicOutcome;
+    if (atomicOutcome.empty) {
       return {
         ok: true,
         compacted: false,
@@ -126,24 +164,7 @@ export async function compactAgentSession(
       };
     }
 
-    const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
-    const updated = await updateDeterministicStateCard({
-      projectId: project.projectId,
-      agentId: agent.agentId,
-      workspaceRoot: effectiveWorkspaceRoot,
-      messages: canonicalMessages,
-      anchors: deps.anchors,
-      ...(activePlan !== undefined ? { activePlan } : {}),
-      currentEngineType: agent.engineType,
-      ...(agent.modelId ? { currentModelId: agent.modelId } : {}),
-      ...(params.focus?.trim() ? { focusInstruction: params.focus.trim() } : {}),
-      incrementGeneration: true,
-      now: deps.nowFn()
-    });
-
-    session.projectionCache.clearSession(agent.agentId);
-
-    const compactedCard = updated.stateCard;
+    const compactedCard = atomicOutcome.updated.stateCard;
     if (!compactedCard) {
       return {
         ok: true,

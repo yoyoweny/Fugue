@@ -123,8 +123,19 @@ function hasSubstantiveGeneralChatActivity(params: {
 export async function updateDeterministicStateCard(
   params: DeterministicStateCardUpdateParams
 ): Promise<DeterministicStateCardUpdateResult> {
-  return withStateCardLock(params.projectId, params.agentId, async () => {
-    const { projectId, agentId, workspaceRoot, messages, anchors, activePlan } = params;
+  return withStateCardLock(params.projectId, params.agentId, () =>
+    updateDeterministicStateCardUnlocked(params)
+  );
+}
+
+/**
+ * Unlocked variant for callers that already hold `withStateCardLock(projectId, agentId, ...)`
+ * across an atomic read-modify-save sequence (such as zero-API-key `compactAgentSession`).
+ */
+export async function updateDeterministicStateCardUnlocked(
+  params: DeterministicStateCardUpdateParams
+): Promise<DeterministicStateCardUpdateResult> {
+  const { projectId, agentId, workspaceRoot, messages, anchors, activePlan } = params;
     const now = params.now ?? Date.now();
     const isGeneralChat = projectId === GENERAL_WORKSPACE_PROJECT_ID;
     const prevCard = await anchors.loadStateCard?.(projectId, agentId).catch(() => undefined);
@@ -267,5 +278,4 @@ export async function updateDeterministicStateCard(
       truncated: serialized.truncated,
       ...(goalAnchor !== undefined ? { goalAnchor } : {})
     };
-  });
 }

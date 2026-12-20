@@ -346,8 +346,8 @@ rl.on('line', (line) => {
         );
         expect(recallRes.ok).toBe(true);
         expect(recallRes.output).toContain(`${bigPayloadLine}_99`);
-        expect(recallRes.output).toContain('[file.diff | path=src/a.ts]');
-        expect(recallRes.output).toContain('[file.diff | path=src/b.ts]');
+        expect(recallRes.output).toContain('[file.diff | path=src/a.ts | +2/-1]');
+        expect(recallRes.output).toContain('[file.diff | path=src/b.ts | +1/-1]');
       }
 
       // Deterministic StateCard tracked BOTH modified files + diff stats

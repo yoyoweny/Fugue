@@ -190,7 +190,11 @@ export function buildFullProjectionHandoff(
   params: FullProjectionHandoffParams
 ): CrossEngineContextHandoff {
   const budget = computeHandoffTokenBudget(params.effectiveContextTokens);
-  const maxTurns = Math.max(1, params.maxRecentTurns ?? budget.maxRecentTurns);
+  const rawMaxTurns =
+    typeof params.maxRecentTurns === 'number' && Number.isFinite(params.maxRecentTurns)
+      ? params.maxRecentTurns
+      : budget.maxRecentTurns;
+  const maxTurns = Math.max(1, Math.floor(rawMaxTurns));
   const normalizedCard =
     params.stateCard !== undefined
       ? normalizeAnchoredStateCard(params.stateCard, { workspaceRoot: params.workspaceRoot })

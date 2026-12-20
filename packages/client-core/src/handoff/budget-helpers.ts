@@ -50,7 +50,10 @@ export function truncateToTokenBudget(
   maxTokens: number,
   suffix = '...'
 ): string {
-  const safeMax = Math.max(1, Math.floor(maxTokens));
+  if (maxTokens === Number.POSITIVE_INFINITY) {
+    return text;
+  }
+  const safeMax = Number.isFinite(maxTokens) ? Math.max(1, Math.floor(maxTokens)) : 1;
   if (estimateHandoffTokens(text) <= safeMax) {
     return text;
   }

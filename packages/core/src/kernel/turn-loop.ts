@@ -173,6 +173,7 @@ export async function* runKernelTurnLoop(
         sessionId: ledger.sessionId,
         turn,
         goalAnchor: ledger.goalAnchor,
+        persistedStateCard: ledger.persistedStateCard,
         messages: ledger.messages,
         projectionState,
         triggerThreshold: cfg.triggerThreshold,

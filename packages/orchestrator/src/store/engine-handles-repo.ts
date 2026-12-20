@@ -83,14 +83,16 @@ export class EngineHandlesRepo {
       input.acpSessionId === undefined
         ? (existing?.acpSessionId ?? null)
         : input.acpSessionId;
-    const lastSyncedTurn = Math.max(
-      0,
-      Math.floor(input.lastSyncedTurn ?? existing?.lastSyncedTurn ?? 0)
-    );
-    const lastInjectedCloudSeq = Math.max(
-      0,
-      Math.floor(input.lastInjectedCloudSeq ?? existing?.lastInjectedCloudSeq ?? 0)
-    );
+    const rawLastSyncedTurn =
+      typeof input.lastSyncedTurn === 'number' && Number.isFinite(input.lastSyncedTurn)
+        ? input.lastSyncedTurn
+        : (existing?.lastSyncedTurn ?? 0);
+    const lastSyncedTurn = Math.max(0, Math.floor(rawLastSyncedTurn));
+    const rawLastCloudSeq =
+      typeof input.lastInjectedCloudSeq === 'number' && Number.isFinite(input.lastInjectedCloudSeq)
+        ? input.lastInjectedCloudSeq
+        : (existing?.lastInjectedCloudSeq ?? 0);
+    const lastInjectedCloudSeq = Math.max(0, Math.floor(rawLastCloudSeq));
     const currentModelId =
       input.currentModelId === undefined
         ? (existing?.currentModelId ?? null)
@@ -115,7 +117,10 @@ export class EngineHandlesRepo {
         : input.capabilities === null
           ? null
           : JSON.stringify(input.capabilities);
-    const updatedAt = input.updatedAt ?? Date.now();
+    const updatedAt =
+      typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt)
+        ? Math.floor(input.updatedAt)
+        : Date.now();
 
     this.conn
       .prepare(

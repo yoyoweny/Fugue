@@ -12,8 +12,92 @@ import {
   GENERAL_WORKSPACE_PROJECT_ID,
   type LocalWorkspaceOrchestrator
 } from '../orchestrator.js';
+import {
+  isInternalSystemUserPromptText,
+  splitUserBlocksAndFileAttachments
+} from '../store.js';
 import type { CloudStateStore } from './state-store.js';
 import { isRecord, REMOTE_SYNC_EVENT_RUN_PREFIX } from './types.js';
+
+const MESSAGE_ROLE_SORT_RANK: Record<CanonicalMessage['role'], number> = {
+  system: 0,
+  user: 1,
+  assistant: 2,
+  tool: 3
+};
+
+function isToolResultOnlyMessage(msg: CanonicalMessage): boolean {
+  return (
+    msg.role === 'tool' ||
+    (msg.role === 'user' &&
+      msg.blocks.length > 0 &&
+      msg.blocks.every((block) => block.type === 'tool_result'))
+  );
+}
+
+function isTurnAdvancingUserMessage(msg: CanonicalMessage): boolean {
+  if (msg.role !== 'user' || isToolResultOnlyMessage(msg)) {
+    return false;
+  }
+  const { userText } = splitUserBlocksAndFileAttachments(msg.blocks);
+  return !isInternalSystemUserPromptText(userText);
+}
+
+function mergeConversationMessageSorted(
+  currentMessages: readonly CanonicalMessage[],
+  incoming: CanonicalMessage
+): CanonicalMessage[] {
+  // Preserve indivisible causal groups for equal-timestamp local tool-call exchanges
+  // (`assistant(tool_call) -> tool(tool_result) -> assistant(final)`), then apply a strict
+  // total-order lexicographic sort `(createdAt, roleRank, id)` across groups.
+  const groups: CanonicalMessage[][] = [];
+  for (const msg of currentMessages) {
+    const prevGroup = groups[groups.length - 1];
+    const prevMsg = prevGroup?.[prevGroup.length - 1];
+    const sameTsAsPrevGroup =
+      prevGroup !== undefined && prevGroup[0]!.createdAt === msg.createdAt;
+    const attachToPrev =
+      prevMsg !== undefined &&
+      sameTsAsPrevGroup &&
+      (isToolResultOnlyMessage(msg) ||
+        (msg.role === 'assistant' && isToolResultOnlyMessage(prevMsg)));
+    if (attachToPrev && prevGroup) {
+      prevGroup.push(msg);
+    } else {
+      groups.push([msg]);
+    }
+  }
+  groups.push([incoming]);
+
+  groups.sort((groupA, groupB) => {
+    const a = groupA[0]!;
+    const b = groupB[0]!;
+    if (a.createdAt !== b.createdAt) {
+      return a.createdAt - b.createdAt;
+    }
+    const rankDiff = MESSAGE_ROLE_SORT_RANK[a.role] - MESSAGE_ROLE_SORT_RANK[b.role];
+    if (rankDiff !== 0) {
+      return rankDiff;
+    }
+    if (a.id === b.id) {
+      return 0;
+    }
+    return a.id > b.id ? 1 : -1;
+  });
+
+  let turnCursor = 0;
+  return groups.flat().map((msg) => {
+    if (isTurnAdvancingUserMessage(msg)) {
+      turnCursor += 1;
+    } else if (turnCursor === 0) {
+      turnCursor = 1;
+    }
+    return {
+      ...msg,
+      turnIndex: turnCursor
+    };
+  });
+}
 
 export interface DeltaApplyEventsContext {
   orchestrator: LocalWorkspaceOrchestrator;
@@ -232,31 +316,7 @@ export async function applyIncomingConversationEvent(
     ...(originModelId !== undefined ? { originModelId } : {})
   };
 
-  let turnCursor = 0;
-  const merged = [...currentMessages, newCanonical]
-    .sort((a, b) => {
-      if (a.createdAt !== b.createdAt) {
-        return a.createdAt - b.createdAt;
-      }
-      if (a.role !== b.role) {
-        return a.role === 'user' ? -1 : 1;
-      }
-      if (a.id === b.id) {
-        return 0;
-      }
-      return a.id > b.id ? 1 : -1;
-    })
-    .map((msg) => {
-      if (msg.role === 'user') {
-        turnCursor += 1;
-      } else if (turnCursor === 0) {
-        turnCursor = 1;
-      }
-      return {
-        ...msg,
-        turnIndex: turnCursor
-      };
-    });
+  const merged = mergeConversationMessageSorted(currentMessages, newCanonical);
 
   ctx.orchestrator.store.replaceAgentMessages({
     projectId: GENERAL_WORKSPACE_PROJECT_ID,

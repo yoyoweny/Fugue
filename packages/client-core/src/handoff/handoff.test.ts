@@ -17,6 +17,7 @@ import {
   serializeStateCardJson,
   truncateCharsSafe,
   truncateToTokenBudget,
+  truncateUtf8ToBytes,
   utf8ByteLength
 } from './index.js';
 
@@ -447,5 +448,38 @@ describe('@fugue/client-core cross-engine handoff & projection engine', () => {
       ]
     });
     expect(picked?.engineType).toBe('acp:custom:Z-win');
+
+    // P1-3 (Round 3): Forward/mixed-slash Windows spaced usernames & quoted bare-home prose preservation
+    const winForwardSpaced = 'Check C:/Users/John Doe/my repo/src/app.ts';
+    const winMixedSpaced = 'Check C:\\Users\\John Doe/src/app.ts';
+    const quotedMacProse = `Error: "${SAMPLE_MAC_HOME} failed to start"`;
+    const quotedWinProse = 'Note: "C:\\Users\\Alice is unreachable"';
+
+    const scrubbedForward = scrubPersonalPathsInText(winForwardSpaced);
+    expect(scrubbedForward).toBe('Check my repo/src/app.ts');
+    expect(scrubbedForward).not.toContain('John');
+    expect(scrubbedForward).not.toContain('Doe');
+
+    const scrubbedMixed = scrubPersonalPathsInText(winMixedSpaced);
+    expect(scrubbedMixed).toBe('Check src/app.ts');
+    expect(scrubbedMixed).not.toContain('John');
+    expect(scrubbedMixed).not.toContain('Doe');
+
+    expect(scrubPersonalPathsInText(quotedMacProse)).toBe('Error: "~ failed to start"');
+    expect(scrubPersonalPathsInText(quotedWinProse)).toBe('Note: "~ is unreachable"');
+
+    // P2-1 (Round 3): NaN / Infinity guards on truncation & full-projection maxRecentTurns
+    expect(truncateCharsSafe('hello', Number.NaN)).toBe('');
+    expect(truncateCharsSafe('hello', Number.POSITIVE_INFINITY)).toBe('hello');
+    expect(truncateUtf8ToBytes('hello', Number.NaN)).toBe('');
+    expect(truncateUtf8ToBytes('hello', Number.POSITIVE_INFINITY)).toBe('hello');
+    expect(estimateHandoffTokens(truncateToTokenBudget('hello world', Number.NaN, ''))).toBeLessThanOrEqual(1);
+    expect(truncateToTokenBudget('hello world', Number.POSITIVE_INFINITY)).toBe('hello world');
+    const nanTurnsHandoff = buildFullProjectionHandoff({
+      messages: makeTurnMessages(2, 20),
+      targetEngine: 'acp:dsh',
+      maxRecentTurns: Number.NaN
+    });
+    expect(nanTurnsHandoff.recentTurnCount).toBe(2);
   });
 });

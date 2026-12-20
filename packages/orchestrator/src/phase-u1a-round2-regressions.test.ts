@@ -435,8 +435,41 @@ describe('Phase U1 Blind-Audit Round 2 Regressions (P0-1, P1-1..P1-4, P2-1, P2-2
         }
       );
 
+      await applyIncomingConversationEvent(
+        { orchestrator, stateStore: cloudState },
+        {
+          seq: 12,
+          eventId: 'sync_u1',
+          conversationId: 'conv_turn1',
+          eventType: 'message.user',
+          calibratedTsMs: 1_200,
+          deviceId: 'remote_1',
+          envelope: {
+            version: 1,
+            kdfSaltBase64: 'a',
+            ivBase64: 'b',
+            ciphertextBase64: 'c',
+            authTagBase64: 'd',
+            keyFingerprint: 'fp',
+            revision: 1,
+            updatedAt: 1_200,
+            updatedByDeviceId: 'remote_1'
+          }
+        },
+        {
+          messageId: 'sync_u1',
+          conversationId: 'conv_turn1',
+          role: 'user',
+          text: 'TURN_TWO_ONLY_MARKER',
+          modelId: 'deepseek-chat',
+          calibratedTsMs: 1_200,
+          sourceDeviceId: 'remote_1'
+        }
+      );
+
       const syncedMsgs = store.listAgentMessages('conv_turn1');
       expect(syncedMsgs.every((m) => m.turnIndex >= 1)).toBe(true);
+      expect(syncedMsgs.map((m) => m.turnIndex)).toEqual([1, 1, 2]);
       const deltaHandoff = buildDeltaCatchupHandoff({
         messages: syncedMsgs,
         targetEngine: 'acp:claude-code',
@@ -457,12 +490,13 @@ describe('Phase U1 Blind-Audit Round 2 Regressions (P0-1, P1-1..P1-4, P2-1, P2-2
         'CRITICAL_MESSAGE_ZERO_DIRECTIVE'
       );
 
+      // P1-4 (Round 3): Real startTurn/endTurn schema verifies Turn 1 included & Turn 2 excluded
       const recallTool = createRecallSessionHistoryTool({
         getMessages: () => syncedMsgs,
         getArtifactDirs: () => []
       });
       const recallRes = await recallTool.execute(
-        { turnRange: { fromTurn: 1, toTurn: 1 } },
+        { startTurn: 1, endTurn: 1 },
         {
           projectId: GENERAL_WORKSPACE_PROJECT_ID,
           agentId: 'conv_turn1',
@@ -474,6 +508,92 @@ describe('Phase U1 Blind-Audit Round 2 Regressions (P0-1, P1-1..P1-4, P2-1, P2-2
       );
       expect(recallRes.ok).toBe(true);
       expect(recallRes.output).toContain('CRITICAL_MESSAGE_ZERO_DIRECTIVE');
+      expect(recallRes.output).not.toContain('TURN_TWO_ONLY_MARKER');
+
+      // P1-2 (Round 3): Total-order comparator preserves equal-ms local [user, assistant(tool_call), tool(tool_result), assistant]
+      await orchestrator.createAgent({
+        agentId: 'conv_eq_ms',
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'Equal Ms Tool Turn',
+        engineType: 'native',
+        modelId: 'deepseek-chat'
+      });
+      store.replaceAgentMessages({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: 'conv_eq_ms',
+        modelId: 'deepseek-chat',
+        messages: [
+          {
+            id: 'eq_u1',
+            role: 'user',
+            turnIndex: 1,
+            createdAt: 100,
+            blocks: [{ type: 'text', text: 'Run local tool' }]
+          },
+          {
+            id: 'eq_a1_call',
+            role: 'assistant',
+            turnIndex: 1,
+            createdAt: 100,
+            blocks: [{ type: 'tool_call', callId: 'c_eq', toolName: 'read_file', args: { path: 'a.ts' } }]
+          },
+          {
+            id: 'eq_t1_res',
+            role: 'tool',
+            turnIndex: 1,
+            createdAt: 100,
+            blocks: [{ type: 'tool_result', callId: 'c_eq', toolName: 'read_file', content: 'ok', isError: false }]
+          },
+          {
+            id: 'eq_a1_final',
+            role: 'assistant',
+            turnIndex: 1,
+            createdAt: 100,
+            blocks: [{ type: 'text', text: 'Local tool finished.' }]
+          }
+        ]
+      });
+      await applyIncomingConversationEvent(
+        { orchestrator, stateStore: cloudState },
+        {
+          seq: 20,
+          eventId: 'eq_remote_u2',
+          conversationId: 'conv_eq_ms',
+          eventType: 'message.user',
+          calibratedTsMs: 200,
+          deviceId: 'remote_2',
+          envelope: {
+            version: 1,
+            kdfSaltBase64: 'a',
+            ivBase64: 'b',
+            ciphertextBase64: 'c',
+            authTagBase64: 'd',
+            keyFingerprint: 'fp',
+            revision: 1,
+            updatedAt: 200,
+            updatedByDeviceId: 'remote_2'
+          }
+        },
+        {
+          messageId: 'eq_remote_u2',
+          conversationId: 'conv_eq_ms',
+          role: 'user',
+          text: 'Remote Turn 2',
+          modelId: 'deepseek-chat',
+          calibratedTsMs: 200,
+          sourceDeviceId: 'remote_2'
+        }
+      );
+      const eqMerged = store.listAgentMessages('conv_eq_ms');
+      expect(eqMerged.map((m) => m.id)).toEqual([
+        'eq_u1',
+        'eq_a1_call',
+        'eq_t1_res',
+        'eq_a1_final',
+        'eq_remote_u2'
+      ]);
+      expect(eqMerged.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'user']);
+      expect(eqMerged.map((m) => m.turnIndex)).toEqual([1, 1, 1, 1, 2]);
 
       // P1-2: Legacy domain snapshot preserves originEngineType / originModelId & 1-based turnIndex
       const snap = (await captureDomainSnapshot(
@@ -724,8 +844,8 @@ rl.on('line', (line) => {
         expect(recalled.ok).toBe(true);
         expect(recalled.output).toContain(`${bigLine}_A_59`);
         expect(recalled.output).toContain(`${bigLine}_B_59`);
-        expect(recalled.output).toContain('[file.diff | path=src/inc-a.ts]');
-        expect(recalled.output).toContain('[file.diff | path=src/inc-b.ts]');
+        expect(recalled.output).toContain('[file.diff | path=src/inc-a.ts | +1/-1]');
+        expect(recalled.output).toContain('[file.diff | path=src/inc-b.ts | +1/-1]');
       }
       const cardAfterT1 = await host.anchors.loadStateCard?.(project.projectId, agent.agentId);
       const paths = cardAfterT1?.slot3_modifiedFilesLedger.map((f) => f.path) ?? [];
@@ -806,6 +926,85 @@ rl.on('line', (line) => {
       });
       expect(store.invalidateEngineHandlesAfterTurn(agent.agentId, Number.NaN)).toBe(1);
       expect(store.getEngineHandle(agent.agentId, 'acp:dsh')?.acpSessionId).toBeUndefined();
+
+      // P2-1 (Round 3): EngineHandlesRepo.upsert guards NaN numeric columns cleanly
+      const nanUpsert = store.upsertEngineHandle({
+        agentId: agent.agentId,
+        engineType: 'acp:dsh',
+        acpSessionId: 'sess_nan_upsert',
+        cwd: project.workspaceRoot,
+        lastSyncedTurn: Number.NaN,
+        lastInjectedCloudSeq: Number.NaN,
+        updatedAt: Number.NaN
+      });
+      expect(nanUpsert.lastSyncedTurn).toBe(0);
+      expect(nanUpsert.lastInjectedCloudSeq).toBe(0);
+      expect(Number.isFinite(nanUpsert.updatedAt) && nanUpsert.updatedAt > 0).toBe(true);
+
+      // P2-2 (Round 3): Unarchived <= 4 KiB multi-file ACP diff preserves exact per-file +add/-del in StateCard
+      const smallDiffBridge = makeFakeBridge('acp:codex', async function* (params) {
+        let seq = params.initialSeq ?? 0;
+        const next = <T extends EventEnvelope['payload']>(payload: T) =>
+          createEventEnvelope({
+            projectId: params.projectId,
+            agentId: params.agentId,
+            runId: params.runId,
+            seq: ++seq,
+            payload
+          });
+        yield next({ type: 'run.started', modelId: 'codex', workspaceRoot: params.workspaceRoot });
+        yield next({ type: 'tool.started', callId: 'c_small', toolName: 'apply_patch', args: {} });
+        yield next({
+          type: 'tool.finished',
+          callId: 'c_small',
+          toolName: 'apply_patch',
+          ok: true,
+          outputPreview: 'patched 2 files',
+          durationMs: 5,
+          fileDiffs: [
+            {
+              path: 'src/small-a.ts',
+              diff: '--- src/small-a.ts\n+++ src/small-a.ts\n-old1\n+new1\n+new2'
+            },
+            {
+              path: 'src/small-b.ts',
+              diff: '--- src/small-b.ts\n+++ src/small-b.ts\n-d1\n-d2\n-d3\n+a1'
+            }
+          ]
+        });
+        yield next({ type: 'message.delta', turn: 1, channel: 'text', delta: 'Small diffs done.' });
+        yield next({
+          type: 'run.finished',
+          status: 'completed',
+          totalUsage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 }
+        });
+      });
+      const smallHost = new AgentSessionHost({
+        orchestrator,
+        bridges: { 'acp:codex': smallDiffBridge },
+        enableBridgeFallbackToNative: false,
+        kernelOptions: { artifactDir }
+      });
+      try {
+        const smallAgent = await orchestrator.createAgent({
+          projectId: project.projectId,
+          displayName: 'SmallDiff',
+          engineType: 'acp:codex',
+          modelId: 'codex'
+        });
+        await smallHost.runAgent({
+          projectId: project.projectId,
+          agentId: smallAgent.agentId,
+          prompt: 'Apply small multi-file patch'
+        });
+        const smallCard = await smallHost.anchors.loadStateCard?.(project.projectId, smallAgent.agentId);
+        const smallA = smallCard?.slot3_modifiedFilesLedger.find((f) => f.path === 'src/small-a.ts');
+        const smallB = smallCard?.slot3_modifiedFilesLedger.find((f) => f.path === 'src/small-b.ts');
+        expect(smallA?.changeSummary).toContain('+2/-1');
+        expect(smallB?.changeSummary).toContain('+1/-3');
+      } finally {
+        smallHost.close();
+      }
 
       // P2-2: Pre-JSON scrubbing removes Windows username/workspaceRoot before JSON escaping & stays surrogate-safe
       const winRoot = 'C:\\Users\\Alice\\repo';

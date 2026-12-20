@@ -1268,4 +1268,112 @@ describe('Stage 2 Four-Tier Anti-Drift Context Engine & PostToolVerificationHook
       ).toBe(true);
     }
   });
+
+  it('P1-1 (Round 3): post-restart Tier-3 ContextOverflowError heal preserves prior persisted Gen-2 StateCard when proactive compaction did not trigger', async () => {
+    const roomyModel: ModelProfile = {
+      id: 'roomy-overflow-model',
+      displayName: 'Roomy Overflow Model',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 128_000,
+      effectiveContextLimit: 128_000,
+      maxOutputTokens: 4_096,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: false }
+    };
+
+    const persistedGen2Card: AnchoredStateCard = {
+      compactionGeneration: 2,
+      coveredThroughTurn: 3,
+      topicCue: 'Prior Gen-2 overflow topic',
+      slot1_goalAndHardConstraintsRef: ['Ship Tier-3 restart-safe overflow heal'],
+      slot2_architecturalConsensus: ['Locked Gen-2 overflow consensus'],
+      slot3_modifiedFilesLedger: [
+        {
+          path: 'packages/core/src/kernel/overflow-healer.ts',
+          symbolsChanged: ['attemptContextOverflowHeal'],
+          changeSummary: 'Preserve persistedStateCard on post-restart overflow'
+        }
+      ],
+      slot4_ruledOutHypothesesAndFixes: [
+        {
+          issue: 'Gen-2 overflow bug',
+          failedAttempt: 'Passed undefined previousCard on overflow',
+          rootCauseOrResolution: 'Fallback to params.persistedStateCard'
+        }
+      ],
+      slot5_keyUserDirectivesVerbatim: ['Preserve Gen-2 across emergency overflow'],
+      slot6_currentActiveFocus: 'Post-restart overflow recovery',
+      slot7_pendingNextSteps: ['Heal to Gen 3']
+    };
+
+    const anchors = new InMemoryStage2AnchorStore([]);
+    await anchors.saveStateCard('proj_ovf', 'sess_ovf', persistedGen2Card);
+
+    const priorMessages: CanonicalMessage[] = Array.from({ length: 8 }, (_, idx) => ({
+      id: `ovf_msg_${idx}`,
+      role: idx % 2 === 0 ? 'user' : 'assistant',
+      turnIndex: Math.floor(idx / 2) + 1,
+      createdAt: 2_000 + idx * 10,
+      blocks: [{ type: 'text', text: `History message ${idx + 1}: ${'context payload '.repeat(12)}` }]
+    }));
+
+    let providerCalls = 0;
+    const provider: ModelProviderAdapter = {
+      family: 'openai-compat',
+      async *streamInference(): AsyncIterable<ProviderStreamChunk> {
+        providerCalls += 1;
+        if (providerCalls === 1) {
+          throw new ContextOverflowError(
+            'Simulated upstream HTTP 400 context_length_exceeded',
+            400,
+            '{"error":"context_length_exceeded"}'
+          );
+        }
+        yield { type: 'text_delta', delta: 'Recovered after Tier-3 overflow heal.' };
+        yield {
+          type: 'usage',
+          usage: { inputTokens: 120, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 20 }
+        };
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    };
+
+    const kernel = new NativeRuntimeKernel({
+      provider,
+      tools: [],
+      trace: new InMemoryStage2Trace(),
+      anchors
+    });
+
+    const events: EventEnvelope[] = [];
+    for await (const env of kernel.runTurnLoop({
+      projectId: 'proj_ovf',
+      agentId: 'agent_ovf',
+      runId: 'run_ovf_1',
+      sessionId: 'sess_ovf',
+      workspaceRoot: '/workspace/ovf-demo',
+      model: roomyModel,
+      initialMessages: priorMessages,
+      userPrompt: 'Trigger unexpected upstream ContextOverflowError right after restart.'
+    })) {
+      events.push(env);
+    }
+
+    // 1 initial overflow + 1 Tier-3 StateCard merger call + 1 healed retry
+    expect(providerCalls).toBe(3);
+    const compactedEv = events.find((e) => e.payload.type === 'context.compacted');
+    expect(compactedEv?.payload.type).toBe('context.compacted');
+    if (compactedEv?.payload.type === 'context.compacted') {
+      expect(compactedEv.payload.previousStateCard?.compactionGeneration).toBe(2);
+      expect(compactedEv.payload.stateCard.compactionGeneration).toBe(3);
+      expect(compactedEv.payload.stateCard.slot2_architecturalConsensus).toContain(
+        'Locked Gen-2 overflow consensus'
+      );
+      expect(
+        compactedEv.payload.stateCard.slot4_ruledOutHypothesesAndFixes.some(
+          (e) => e.issue === 'Gen-2 overflow bug'
+        )
+      ).toBe(true);
+    }
+  });
 });

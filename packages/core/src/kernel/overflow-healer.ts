@@ -1,4 +1,5 @@
 import type {
+  AnchoredStateCard,
   CanonicalMessage,
   EventEnvelope,
   SessionGoalAnchor,
@@ -44,6 +45,7 @@ export async function* attemptContextOverflowHeal(params: {
   turn: number;
   healAttempt: number;
   goalAnchor?: SessionGoalAnchor;
+  persistedStateCard?: AnchoredStateCard;
   messages: readonly CanonicalMessage[];
   state: TurnProjectionState;
   tier2TailBudgetRatio: number;
@@ -115,7 +117,7 @@ export async function* attemptContextOverflowHeal(params: {
     messages: params.messages,
     sourceMessages: projectionSource,
     basePrefixLen: state.activeCoveredPrefixLen,
-    previousCard: state.activeStateCard,
+    previousCard: state.activeStateCard ?? params.persistedStateCard,
     turn,
     beforeTokens: beforeHealTokens,
     tailBudgetRatio: tightenedRatio,

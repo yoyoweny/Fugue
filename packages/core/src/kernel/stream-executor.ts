@@ -1,6 +1,7 @@
 import {
   ContextOverflowError,
   type AgentEventPayload,
+  type AnchoredStateCard,
   type CanonicalMessage,
   type ContentBlock,
   type ContextProjectionTelemetry,
@@ -57,6 +58,7 @@ export async function* executeInferenceWithHealing(params: {
   sessionId: string;
   turn: number;
   goalAnchor?: SessionGoalAnchor;
+  persistedStateCard?: AnchoredStateCard;
   messages: readonly CanonicalMessage[];
   projectionState: TurnProjectionState;
   triggerThreshold: number;
@@ -335,6 +337,7 @@ export async function* executeInferenceWithHealing(params: {
           turn,
           healAttempt,
           goalAnchor: params.goalAnchor,
+          persistedStateCard: params.persistedStateCard,
           messages: params.messages,
           state,
           tier2TailBudgetRatio: params.tier2TailBudgetRatio,

@@ -72,20 +72,26 @@ export function buildBridgeToolResultBlock(params: {
   if (result.fileDiffs && result.fileDiffs.length > 0) {
     for (const entry of result.fileDiffs) {
       const normPath = normalizeRepoRelativePosixPath(entry.path, workspaceRoot);
-      const header = normPath ? `[file.diff | path=${normPath}]` : '[file.diff]';
+      const marker =
+        normPath && normPath !== '.' ? summarizeDiffMarkerLine(normPath, entry.diff) : undefined;
+      const header = marker ?? (normPath ? `[file.diff | path=${normPath}]` : '[file.diff]');
       parts.push(entry.diff ? `${header}\n${entry.diff}` : header);
-      if (normPath && normPath !== '.') {
-        compactDiffTrailers.push(summarizeDiffMarkerLine(normPath, entry.diff));
+      if (marker) {
+        compactDiffTrailers.push(marker);
       }
     }
   } else if (result.filePath || result.diffPreview) {
     const normPath = result.filePath
       ? normalizeRepoRelativePosixPath(result.filePath, workspaceRoot)
       : undefined;
-    const header = normPath ? `[file.diff | path=${normPath}]` : '[file.diff]';
+    const marker =
+      normPath && normPath !== '.'
+        ? summarizeDiffMarkerLine(normPath, result.diffPreview ?? '')
+        : undefined;
+    const header = marker ?? (normPath ? `[file.diff | path=${normPath}]` : '[file.diff]');
     parts.push(result.diffPreview ? `${header}\n${result.diffPreview}` : header);
-    if (normPath && normPath !== '.') {
-      compactDiffTrailers.push(summarizeDiffMarkerLine(normPath, result.diffPreview ?? ''));
+    if (marker) {
+      compactDiffTrailers.push(marker);
     }
   }
 
