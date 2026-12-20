@@ -481,5 +481,26 @@ describe('@fugue/client-core cross-engine handoff & projection engine', () => {
       maxRecentTurns: Number.NaN
     });
     expect(nanTurnsHandoff.recentTurnCount).toBe(2);
+
+    // P1-1 (Round 4): Repo paths & URLs containing /users/ or /home/ stay completely untouched,
+    // while standalone absolute OS home paths continue scrubbing cleanly.
+    const repoUsersPath = 'Edited src/users/auth/login.ts';
+    const repoHomePath = 'packages/web/src/home/index.tsx';
+    const apiUsersUrl = 'https://api.example.com/users/alice/profile';
+    const routeUsersPath = 'GET /api/v1/users/123/settings';
+    expect(scrubPersonalPathsInText(repoUsersPath)).toBe(repoUsersPath);
+    expect(scrubPersonalPathsInText(repoHomePath)).toBe(repoHomePath);
+    expect(scrubPersonalPathsInText(apiUsersUrl)).toBe(apiUsersUrl);
+    expect(scrubPersonalPathsInText(routeUsersPath)).toBe(routeUsersPath);
+
+    const sampleLinuxHome = ['', 'home', 'bob'].join('/');
+    expect(scrubPersonalPathsInText(`See ${SAMPLE_MAC_HOME}/repo/a.ts`)).toBe('See repo/a.ts');
+    expect(scrubPersonalPathsInText(`See /private${SAMPLE_MAC_HOME}/repo/a.ts`)).toBe(
+      'See repo/a.ts'
+    );
+    expect(scrubPersonalPathsInText(`See ${sampleLinuxHome}/repo/a.ts`)).toBe('See repo/a.ts');
+    expect(scrubPersonalPathsInText(`Error: "${SAMPLE_MAC_HOME} failed to start"`)).toBe(
+      'Error: "~ failed to start"'
+    );
   });
 });

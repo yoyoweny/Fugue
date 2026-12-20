@@ -14,6 +14,7 @@ import {
 import type { LocalProviderVault } from '../provider-vault.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
+import { isTurnAdvancingUserMessage } from './delta-apply-events.js';
 import { stripCanonicalMessagesForSync } from './e2ee-helpers.js';
 import { isRecord, type StandaloneSyncedAgentRecord } from './types.js';
 
@@ -255,11 +256,13 @@ export async function applyDomainSnapshot(
         ctx.orchestrator.store.getAgent(remoteAgent.agentId) &&
         remoteMessages.length > localMessages.length
       ) {
-        const normalizedRemote: CanonicalMessage[] = remoteMessages.some((m) => m.turnIndex <= 0)
+        const normalizedRemote: CanonicalMessage[] = remoteMessages.some(
+          (m) => !Number.isFinite(m.turnIndex) || m.turnIndex <= 0
+        )
           ? (() => {
               let turnCursor = 0;
               return remoteMessages.map((m) => {
-                if (m.role === 'user') {
+                if (isTurnAdvancingUserMessage(m)) {
                   turnCursor += 1;
                 } else if (turnCursor === 0) {
                   turnCursor = 1;

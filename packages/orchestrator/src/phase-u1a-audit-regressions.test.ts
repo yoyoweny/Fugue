@@ -350,11 +350,12 @@ rl.on('line', (line) => {
         expect(recallRes.output).toContain('[file.diff | path=src/b.ts | +1/-1]');
       }
 
-      // Deterministic StateCard tracked BOTH modified files + diff stats
+      // Deterministic StateCard tracked BOTH modified files + exact per-file diff stats
       const card = await host.anchors.loadStateCard?.(project.projectId, agent.agentId);
-      const filePaths = card?.slot3_modifiedFilesLedger.map((f) => f.path) ?? [];
-      expect(filePaths).toContain('src/a.ts');
-      expect(filePaths).toContain('src/b.ts');
+      const ledgerA = card?.slot3_modifiedFilesLedger.find((f) => f.path === 'src/a.ts');
+      const ledgerB = card?.slot3_modifiedFilesLedger.find((f) => f.path === 'src/b.ts');
+      expect(ledgerA?.changeSummary).toContain('+2/-1');
+      expect(ledgerB?.changeSummary).toContain('+1/-1');
     } finally {
       host.close();
       store.close();

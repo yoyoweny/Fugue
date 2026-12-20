@@ -265,11 +265,22 @@ export function extractDeterministicSignals(params: {
         let matchedDiff = false;
         const stats = countDiffStats(block.content);
         FILE_DIFF_MARKER_RE.lastIndex = 0;
-        let markerMatch = FILE_DIFF_MARKER_RE.exec(block.content);
-        while (markerMatch !== null) {
+        const markerMatches = [...block.content.matchAll(FILE_DIFF_MARKER_RE)];
+        const multiFileMarkers = markerMatches.length > 1;
+        for (const markerMatch of markerMatches) {
           const rawPath = markerMatch[1]?.trim();
-          const inlineAdd = markerMatch[2] !== undefined ? Number(markerMatch[2]) : stats.additions;
-          const inlineDel = markerMatch[3] !== undefined ? Number(markerMatch[3]) : stats.deletions;
+          const inlineAdd =
+            markerMatch[2] !== undefined
+              ? Number(markerMatch[2])
+              : multiFileMarkers
+                ? 0
+                : stats.additions;
+          const inlineDel =
+            markerMatch[3] !== undefined
+              ? Number(markerMatch[3])
+              : multiFileMarkers
+                ? 0
+                : stats.deletions;
           if (rawPath) {
             const relPath = normalizeRepoRelativePosixPath(rawPath, workspaceRoot);
             if (relPath && relPath !== '.') {
@@ -281,7 +292,6 @@ export function extractDeterministicSignals(params: {
               matchedDiff = true;
             }
           }
-          markerMatch = FILE_DIFF_MARKER_RE.exec(block.content);
         }
 
         if (!matchedDiff && (stats.additions > 0 || stats.deletions > 0)) {

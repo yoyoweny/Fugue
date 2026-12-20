@@ -139,10 +139,6 @@ export async function executeRewindToMessage(
     remainingCanonical = stored.slice(0, targetIdx).map((e) => e.message);
     removedMessageIds = stored.slice(targetIdx).map((e) => e.message.id);
     removedCount = stored.length - targetIdx;
-    orchestrator.store.truncateAgentMessagesAfter({
-      agentId: agent.agentId,
-      keepCount: targetIdx
-    });
   } else {
     rewoundText = preflightEventUserText ?? '';
     remainingCanonical = stored.map((e) => e.message);
@@ -150,15 +146,22 @@ export async function executeRewindToMessage(
     removedCount = 1;
   }
 
-  if (removedMessageIds.length > 0) {
-    orchestrator.store.deleteAgentCheckpointsForMessages(agent.agentId, removedMessageIds);
-  }
-
   const maxRemainingTurn = remainingCanonical.reduce(
     (max, msg) => (msg.turnIndex > max ? msg.turnIndex : max),
     0
   );
-  orchestrator.store.invalidateEngineHandlesAfterTurn(agent.agentId, maxRemainingTurn, now());
+  orchestrator.store.withTransaction(() => {
+    if (targetIdx >= 0) {
+      orchestrator.store.truncateAgentMessagesAfter({
+        agentId: agent.agentId,
+        keepCount: targetIdx
+      });
+    }
+    if (removedMessageIds.length > 0) {
+      orchestrator.store.deleteAgentCheckpointsForMessages(agent.agentId, removedMessageIds);
+    }
+    orchestrator.store.invalidateEngineHandlesAfterTurn(agent.agentId, maxRemainingTurn, now());
+  });
 
   session.messages = deps.cloneMessages(remainingCanonical);
   const lastSurvivingOrigin = [...remainingCanonical]

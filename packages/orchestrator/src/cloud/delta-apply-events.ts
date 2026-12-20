@@ -35,7 +35,11 @@ function isToolResultOnlyMessage(msg: CanonicalMessage): boolean {
   );
 }
 
-function isTurnAdvancingUserMessage(msg: CanonicalMessage): boolean {
+function hasToolCallBlock(msg: CanonicalMessage): boolean {
+  return msg.role === 'assistant' && msg.blocks.some((block) => block.type === 'tool_call');
+}
+
+export function isTurnAdvancingUserMessage(msg: CanonicalMessage): boolean {
   if (msg.role !== 'user' || isToolResultOnlyMessage(msg)) {
     return false;
   }
@@ -47,21 +51,23 @@ function mergeConversationMessageSorted(
   currentMessages: readonly CanonicalMessage[],
   incoming: CanonicalMessage
 ): CanonicalMessage[] {
-  // Preserve indivisible causal groups for equal-timestamp local tool-call exchanges
-  // (`assistant(tool_call) -> tool(tool_result) -> assistant(final)`), then apply a strict
-  // total-order lexicographic sort `(createdAt, roleRank, id)` across groups.
+  // Preserve indivisible causal groups for local tool-call exchanges (`assistant(tool_call)` ->
+  // `tool(tool_result)` regardless of timestamp delta, plus same-ms trailing `assistant` answers),
+  // then apply a strict total-order lexicographic sort `(createdAt, roleRank, id)` across groups.
   const groups: CanonicalMessage[][] = [];
   for (const msg of currentMessages) {
     const prevGroup = groups[groups.length - 1];
     const prevMsg = prevGroup?.[prevGroup.length - 1];
-    const sameTsAsPrevGroup =
-      prevGroup !== undefined && prevGroup[0]!.createdAt === msg.createdAt;
-    const attachToPrev =
+    const attachToolResult =
       prevMsg !== undefined &&
-      sameTsAsPrevGroup &&
-      (isToolResultOnlyMessage(msg) ||
-        (msg.role === 'assistant' && isToolResultOnlyMessage(prevMsg)));
-    if (attachToPrev && prevGroup) {
+      isToolResultOnlyMessage(msg) &&
+      (hasToolCallBlock(prevMsg) || isToolResultOnlyMessage(prevMsg));
+    const attachSameMsFollowup =
+      prevMsg !== undefined &&
+      prevMsg.createdAt === msg.createdAt &&
+      msg.role === 'assistant' &&
+      isToolResultOnlyMessage(prevMsg);
+    if ((attachToolResult || attachSameMsFollowup) && prevGroup) {
       prevGroup.push(msg);
     } else {
       groups.push([msg]);

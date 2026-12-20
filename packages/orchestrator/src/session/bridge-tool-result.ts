@@ -40,9 +40,7 @@ function summarizeDiffMarkerLine(normPath: string, diffText: string): string {
     if (line.startsWith('+') && !line.startsWith('+++')) additions += 1;
     else if (line.startsWith('-') && !line.startsWith('---')) deletions += 1;
   }
-  return additions > 0 || deletions > 0
-    ? `[file.diff | path=${normPath} | +${additions}/-${deletions}]`
-    : `[file.diff | path=${normPath}]`;
+  return `[file.diff | path=${normPath} | +${additions}/-${deletions}]`;
 }
 
 export function buildBridgeToolResultBlock(params: {

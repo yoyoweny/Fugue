@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { AcpBridge } from '@fugue/bridges';
 import { buildDeltaCatchupHandoff } from '@fugue/client-core';
+import { repairOrphanToolCalls } from '@fugue/core';
 import {
   createEventEnvelope,
   type CanonicalMessage,
@@ -17,7 +18,10 @@ import {
 } from '@fugue/protocol';
 import { FileTier0AnchorStore } from '@fugue/trace';
 import { CloudConnector } from './cloud/cloud-connector.js';
-import { applyIncomingConversationEvent } from './cloud/delta-apply-events.js';
+import {
+  applyIncomingConversationEvent,
+  isTurnAdvancingUserMessage
+} from './cloud/delta-apply-events.js';
 import { applyIncomingLwwItem } from './cloud/delta-apply-items.js';
 import { decryptAndApplyDeltaBatch } from './cloud/delta-transport.js';
 import { decryptE2eeEnvelope, deriveE2eeKey, encryptE2eeEnvelope } from './cloud/e2ee-helpers.js';
@@ -32,7 +36,7 @@ import {
   type SessionBridge
 } from './session-host.js';
 import { extractDeterministicSignals } from './session/state-card-signals.js';
-import { OrchestratorStore } from './store.js';
+import { AUTO_RESUME_PROMPT_PREFIX, OrchestratorStore } from './store.js';
 
 async function makeTempDir(prefix: string): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -848,9 +852,10 @@ rl.on('line', (line) => {
         expect(recalled.output).toContain('[file.diff | path=src/inc-b.ts | +1/-1]');
       }
       const cardAfterT1 = await host.anchors.loadStateCard?.(project.projectId, agent.agentId);
-      const paths = cardAfterT1?.slot3_modifiedFilesLedger.map((f) => f.path) ?? [];
-      expect(paths).toContain('src/inc-a.ts');
-      expect(paths).toContain('src/inc-b.ts');
+      const incLedgerA = cardAfterT1?.slot3_modifiedFilesLedger.find((f) => f.path === 'src/inc-a.ts');
+      const incLedgerB = cardAfterT1?.slot3_modifiedFilesLedger.find((f) => f.path === 'src/inc-b.ts');
+      expect(incLedgerA?.changeSummary).toContain('+1/-1');
+      expect(incLedgerB?.changeSummary).toContain('+1/-1');
 
       // P1-3b: Switch to claude-code for Turn 2, rewind Turn 2, then run acp:dsh again:
       // session.lastEngineType must be recomputed back to 'acp:dsh' (NO bogus claude -> dsh switch!)
@@ -969,6 +974,10 @@ rl.on('line', (line) => {
             {
               path: 'src/small-b.ts',
               diff: '--- src/small-b.ts\n+++ src/small-b.ts\n-d1\n-d2\n-d3\n+a1'
+            },
+            {
+              path: 'src/empty-c.ts',
+              diff: ''
             }
           ]
         });
@@ -1000,11 +1009,77 @@ rl.on('line', (line) => {
         const smallCard = await smallHost.anchors.loadStateCard?.(project.projectId, smallAgent.agentId);
         const smallA = smallCard?.slot3_modifiedFilesLedger.find((f) => f.path === 'src/small-a.ts');
         const smallB = smallCard?.slot3_modifiedFilesLedger.find((f) => f.path === 'src/small-b.ts');
+        const emptyC = smallCard?.slot3_modifiedFilesLedger.find((f) => f.path === 'src/empty-c.ts');
         expect(smallA?.changeSummary).toContain('+2/-1');
         expect(smallB?.changeSummary).toContain('+1/-3');
+        expect(emptyC?.changeSummary).toBe('Modified via apply_patch');
       } finally {
         smallHost.close();
       }
+
+      // P2-1 (Round 4): NaN `now` guards on invalidateAfterTurn & markCloudSeqInjected
+      store.upsertEngineHandle({
+        agentId: agent.agentId,
+        engineType: 'acp:dsh',
+        acpSessionId: 'sess_now_guard',
+        cwd: project.workspaceRoot,
+        lastSyncedTurn: 2
+      });
+      expect(store.invalidateEngineHandlesAfterTurn(agent.agentId, 0, Number.NaN)).toBe(1);
+      const afterNaNInv = store.getEngineHandle(agent.agentId, 'acp:dsh');
+      expect(Number.isFinite(afterNaNInv?.updatedAt) && (afterNaNInv?.updatedAt ?? 0) > 0).toBe(true);
+      expect(store.markEngineHandleCloudSeqInjected(agent.agentId, 'acp:dsh', 7, Number.NaN)).toBe(true);
+      const afterNaNSeq = store.getEngineHandle(agent.agentId, 'acp:dsh');
+      expect(afterNaNSeq?.lastInjectedCloudSeq).toBe(7);
+      expect(Number.isFinite(afterNaNSeq?.updatedAt) && (afterNaNSeq?.updatedAt ?? 0) > 0).toBe(true);
+
+      // P1-3 (Round 4): Atomic rollback when handle invalidation throws inside rewind transaction
+      const atomicAgent = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'AtomicRewind',
+        engineType: 'acp:claude-code',
+        modelId: 'claude-sonnet-4'
+      });
+      await host.runAgent({
+        projectId: project.projectId,
+        agentId: atomicAgent.agentId,
+        prompt: 'Turn 1 keep'
+      });
+      await host.runAgent({
+        projectId: project.projectId,
+        agentId: atomicAgent.agentId,
+        prompt: 'Turn 2 rollback target'
+      });
+      const atomicMsgsBefore = store.listAgentMessages(atomicAgent.agentId);
+      const targetUser = atomicMsgsBefore.filter((m) => m.role === 'user').at(-1)!;
+      store.upsertMessageCheckpoint({
+        projectId: project.projectId,
+        agentId: atomicAgent.agentId,
+        messageId: targetUser.id,
+        workspaceRoot: workspaceDir,
+        treeHash: 'abc123treehash',
+        fileCount: 2,
+        createdAt: Date.now()
+      });
+      const origInvalidate = store.invalidateEngineHandlesAfterTurn.bind(store);
+      store.invalidateEngineHandlesAfterTurn = () => {
+        throw new Error('simulated_db_failure');
+      };
+      try {
+        await expect(
+          host.rewindToMessage({
+            agentId: atomicAgent.agentId,
+            messageId: targetUser.id,
+            restoreFiles: false
+          })
+        ).rejects.toThrow('simulated_db_failure');
+      } finally {
+        store.invalidateEngineHandlesAfterTurn = origInvalidate;
+      }
+      expect(store.listAgentMessages(atomicAgent.agentId).length).toBe(atomicMsgsBefore.length);
+      expect(store.getMessageCheckpoint(atomicAgent.agentId, targetUser.id)?.treeHash).toBe(
+        'abc123treehash'
+      );
 
       // P2-2: Pre-JSON scrubbing removes Windows username/workspaceRoot before JSON escaping & stays surrogate-safe
       const winRoot = 'C:\\Users\\Alice\\repo';
@@ -1056,6 +1131,238 @@ rl.on('line', (line) => {
       expect(sigs.newRuledOut[0]?.failedAttempt).not.toContain('C:\\');
     } finally {
       host.close();
+      store.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P1-2 + P2-2 (Round 4): keeps unequal-ms, ACP T+1, and equal-ms tool_call/tool_result pairs strictly intact on remote merge and skips non-turn-advancing user rows', async () => {
+    const tmpDir = await makeTempDir('fugue-r4-p12-merge-');
+    const generalWs = path.join(tmpDir, 'general');
+    await fs.mkdir(generalWs, { recursive: true });
+    const store = new OrchestratorStore(':memory:');
+    const orchestrator = new LocalWorkspaceOrchestrator({ store });
+    const vault = new LocalProviderVault({ dataDir: path.join(tmpDir, 'vault') });
+    await orchestrator.ensureGeneralWorkspace(generalWs);
+
+    try {
+      const cloudState = new CloudStateStore(
+        path.join(tmpDir, 'cloud-meta.json'),
+        'https://sync.fugue.example',
+        () => 2_000
+      );
+      const dummyEnv = (ts: number) => ({
+        version: 1 as const,
+        kdfSaltBase64: 'a',
+        ivBase64: 'b',
+        ciphertextBase64: 'c',
+        authTagBase64: 'd',
+        keyFingerprint: 'fp',
+        revision: 1,
+        updatedAt: ts,
+        updatedByDeviceId: 'remote_r4'
+      });
+      const pushRemote = (
+        seq: number,
+        convId: string,
+        eventId: string,
+        ts: number,
+        text: string
+      ) =>
+        applyIncomingConversationEvent(
+          { orchestrator, stateStore: cloudState },
+          {
+            seq,
+            eventId,
+            conversationId: convId,
+            eventType: 'message.user',
+            calibratedTsMs: ts,
+            deviceId: 'remote_r4',
+            envelope: dummyEnv(ts)
+          },
+          {
+            messageId: eventId,
+            conversationId: convId,
+            role: 'user',
+            text,
+            modelId: 'deepseek-chat',
+            calibratedTsMs: ts,
+            sourceDeviceId: 'remote_r4'
+          }
+        );
+
+      // (a) Unequal-ms Native: [user(900), assistant(tool_call, 1000), tool(1500), assistant(1600)]
+      // merged with remote messages at ts=1200 and ts=1500
+      await orchestrator.createAgent({
+        agentId: 'conv_unequal',
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'Unequal Tool Turn',
+        engineType: 'native',
+        modelId: 'deepseek-chat'
+      });
+      store.replaceAgentMessages({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: 'conv_unequal',
+        modelId: 'deepseek-chat',
+        messages: [
+          { id: 'u900', role: 'user', turnIndex: 1, createdAt: 900, blocks: [{ type: 'text', text: 'Run' }] },
+          {
+            id: 'a1000',
+            role: 'assistant',
+            turnIndex: 1,
+            createdAt: 1000,
+            blocks: [{ type: 'tool_call', callId: 'c_nat', toolName: 'run_shell', args: {} }]
+          },
+          {
+            id: 't1500',
+            role: 'tool',
+            turnIndex: 1,
+            createdAt: 1500,
+            blocks: [{ type: 'tool_result', callId: 'c_nat', toolName: 'run_shell', content: 'done', isError: false }]
+          },
+          { id: 'a1600', role: 'assistant', turnIndex: 1, createdAt: 1600, blocks: [{ type: 'text', text: 'All set' }] }
+        ]
+      });
+      await pushRemote(1, 'conv_unequal', 'rem_1200', 1200, 'Mid-tool remote msg');
+      await pushRemote(2, 'conv_unequal', 'rem_1500', 1500, 'Result-ts remote msg');
+      const mergedA = store.listAgentMessages('conv_unequal');
+      expect(repairOrphanToolCalls(mergedA).repairedCount).toBe(0);
+      const aCallIdx = mergedA.findIndex((m) => m.id === 'a1000');
+      expect(mergedA[aCallIdx + 1]?.id).toBe('t1500');
+
+      // (b) ACP T+1: [assistant(tool_call, 1000), tool(1001), assistant(1002)] + remote at ts=1001
+      await orchestrator.createAgent({
+        agentId: 'conv_acp_t1',
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'ACP T+1 Turn',
+        engineType: 'acp:dsh',
+        modelId: 'deepseek-chat'
+      });
+      store.replaceAgentMessages({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: 'conv_acp_t1',
+        modelId: 'deepseek-chat',
+        messages: [
+          {
+            id: 'acp_a1000',
+            role: 'assistant',
+            turnIndex: 1,
+            createdAt: 1000,
+            blocks: [{ type: 'tool_call', callId: 'c_acp', toolName: 'edit_file', args: {} }]
+          },
+          {
+            id: 'acp_t1001',
+            role: 'tool',
+            turnIndex: 1,
+            createdAt: 1001,
+            blocks: [{ type: 'tool_result', callId: 'c_acp', toolName: 'edit_file', content: 'ok', isError: false }]
+          },
+          { id: 'acp_a1002', role: 'assistant', turnIndex: 1, createdAt: 1002, blocks: [{ type: 'text', text: 'Done' }] }
+        ]
+      });
+      await pushRemote(3, 'conv_acp_t1', 'rem_1001', 1001, 'Remote at T+1');
+      const mergedB = store.listAgentMessages('conv_acp_t1');
+      expect(repairOrphanToolCalls(mergedB).repairedCount).toBe(0);
+      const acpCallIdx = mergedB.findIndex((m) => m.id === 'acp_a1000');
+      expect(mergedB[acpCallIdx + 1]?.id).toBe('acp_t1001');
+
+      // (c) Equal-ms: [assistant(tool_call, 100), tool(100), assistant(100)] + remote at ts=100
+      await orchestrator.createAgent({
+        agentId: 'conv_eq_100',
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'Equal 100ms Turn',
+        engineType: 'native',
+        modelId: 'deepseek-chat'
+      });
+      store.replaceAgentMessages({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: 'conv_eq_100',
+        modelId: 'deepseek-chat',
+        messages: [
+          {
+            id: 'eq100_a1',
+            role: 'assistant',
+            turnIndex: 1,
+            createdAt: 100,
+            blocks: [{ type: 'tool_call', callId: 'c_100', toolName: 'read_file', args: {} }]
+          },
+          {
+            id: 'eq100_t1',
+            role: 'tool',
+            turnIndex: 1,
+            createdAt: 100,
+            blocks: [{ type: 'tool_result', callId: 'c_100', toolName: 'read_file', content: 'ok', isError: false }]
+          },
+          { id: 'eq100_a2', role: 'assistant', turnIndex: 1, createdAt: 100, blocks: [{ type: 'text', text: 'End' }] }
+        ]
+      });
+      await pushRemote(4, 'conv_eq_100', 'rem_100', 100, 'Remote at exact 100ms');
+      const mergedC = store.listAgentMessages('conv_eq_100');
+      expect(repairOrphanToolCalls(mergedC).repairedCount).toBe(0);
+      const eqCallIdx = mergedC.findIndex((m) => m.id === 'eq100_a1');
+      expect(mergedC[eqCallIdx + 1]?.id).toBe('eq100_t1');
+      expect(mergedC[eqCallIdx + 2]?.id).toBe('eq100_a2');
+
+      // isTurnAdvancingUserMessage skips tool-result-only user rows & internal system user prompts
+      expect(
+        isTurnAdvancingUserMessage({
+          id: 'u_tr',
+          role: 'user',
+          turnIndex: 1,
+          createdAt: 1,
+          blocks: [{ type: 'tool_result', callId: 'c', toolName: 't', content: 'ok', isError: false }]
+        })
+      ).toBe(false);
+      expect(
+        isTurnAdvancingUserMessage({
+          id: 'u_sys',
+          role: 'user',
+          turnIndex: 1,
+          createdAt: 2,
+          blocks: [{ type: 'text', text: `${AUTO_RESUME_PROMPT_PREFIX} resume now` }]
+        })
+      ).toBe(false);
+      expect(
+        isTurnAdvancingUserMessage({
+          id: 'u_real',
+          role: 'user',
+          turnIndex: 1,
+          createdAt: 3,
+          blocks: [{ type: 'text', text: 'Normal prompt' }]
+        })
+      ).toBe(true);
+
+      // P2-2: applyDomainSnapshot handles NaN turnIndex & skips tool-result-only user rows
+      await applyDomainSnapshot({ orchestrator, providerVault: vault }, 'standalone_sessions', {
+        sessions: [
+          {
+            agent: {
+              agentId: 'conv_snap_nan',
+              projectId: GENERAL_WORKSPACE_PROJECT_ID,
+              displayName: 'Snap NaN',
+              engineType: 'native',
+              modelId: 'deepseek-chat',
+              isolationMode: 'shared_tree',
+              lifecycleState: 'WAITING',
+              createdAt: 100
+            },
+            messages: [
+              { id: 's_u1', role: 'user', turnIndex: Number.NaN, createdAt: 10, blocks: [{ type: 'text', text: 'Hi' }] },
+              {
+                id: 's_tr',
+                role: 'user',
+                turnIndex: Number.NaN,
+                createdAt: 11,
+                blocks: [{ type: 'tool_result', callId: 'c1', toolName: 'read_file', content: 'ok', isError: false }]
+              },
+              { id: 's_u2', role: 'user', turnIndex: 2, createdAt: 12, blocks: [{ type: 'text', text: 'Next' }] }
+            ]
+          }
+        ]
+      });
+      const snapMsgs = store.listAgentMessages('conv_snap_nan');
+      expect(snapMsgs.map((m) => m.turnIndex)).toEqual([1, 1, 2]);
+    } finally {
       store.close();
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

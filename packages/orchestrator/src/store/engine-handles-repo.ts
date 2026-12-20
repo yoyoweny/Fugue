@@ -207,6 +207,7 @@ export class EngineHandlesRepo {
    */
   invalidateAfterTurn(agentId: string, maxValidTurn: number, now = Date.now()): number {
     const safeTurn = Number.isFinite(maxValidTurn) ? Math.max(0, Math.floor(maxValidTurn)) : 0;
+    const safeNow = Number.isFinite(now) ? Math.floor(now) : Date.now();
     const res = this.conn
       .prepare(
         `UPDATE session_engine_handles
@@ -220,7 +221,7 @@ export class EngineHandlesRepo {
               OR (acp_session_id IS NOT NULL AND last_synced_turn = 0)
             )`
       )
-      .run(now, agentId, safeTurn, safeTurn);
+      .run(safeNow, agentId, safeTurn, safeTurn);
     return Number(res.changes ?? 0);
   }
 
@@ -235,6 +236,7 @@ export class EngineHandlesRepo {
     now = Date.now()
   ): boolean {
     const safeSeq = Number.isFinite(cloudSeq) ? Math.max(0, Math.floor(cloudSeq)) : 0;
+    const safeNow = Number.isFinite(now) ? Math.floor(now) : Date.now();
     const res = this.conn
       .prepare(
         `UPDATE session_engine_handles
@@ -242,7 +244,7 @@ export class EngineHandlesRepo {
                 updated_at = ?
           WHERE agent_id = ? AND engine_type = ?`
       )
-      .run(safeSeq, now, agentId, engineType);
+      .run(safeSeq, safeNow, agentId, engineType);
     return Number(res.changes ?? 0) > 0;
   }
 }

@@ -39,9 +39,9 @@ const FREE_TEXT_WIN_USER_BARE_RE =
 const FREE_TEXT_WIN_DRIVE_PATH_RE =
   /(?:\\\\[?.]\\)?\b[A-Za-z]:[\\/]+([^\s"'`<>|)\],;]*)/g;
 const FREE_TEXT_POSIX_USER_WITH_CHILD_RE =
-  /(?:\/(?:private\/)?Users\/[^/\s"'`<>|]+\/|\/home\/[^/\s"'`<>|]+\/)([^\s"'`<>|)\],;]*)/gi;
+  /(?<![A-Za-z0-9._:/\\-])(?:\/(?:private\/)?Users\/[^/\s"'`<>|]+\/|\/home\/[^/\s"'`<>|]+\/)([^\s"'`<>|)\],;]*)/gi;
 const FREE_TEXT_POSIX_USER_BARE_RE =
-  /(?:\/(?:private\/)?Users\/[^/\s"'`<>|)\],;]+|\/home\/[^/\s"'`<>|)\],;]+)/gi;
+  /(?<![A-Za-z0-9._:/\\-])(?:\/(?:private\/)?Users\/[^/\s"'`<>|)\],;]+|\/home\/[^/\s"'`<>|)\],;]+)/gi;
 
 function isQuotedSinglePathCandidate(trimmed: string): boolean {
   if (!QUOTED_PATH_PREFIX_RE.test(trimmed) || QUOTED_MULTI_PATH_OR_URL_RE.test(trimmed)) {
