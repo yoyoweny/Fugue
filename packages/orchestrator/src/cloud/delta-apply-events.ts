@@ -225,13 +225,14 @@ export async function applyIncomingConversationEvent(
   const newCanonical: CanonicalMessage = {
     id: messageId,
     role,
-    turnIndex: currentMessages.length,
+    turnIndex: currentMessages.length + 1,
     blocks: [{ type: 'text', text }],
     createdAt: tsMs,
     ...(originEngineType !== undefined ? { originEngineType } : {}),
     ...(originModelId !== undefined ? { originModelId } : {})
   };
 
+  let turnCursor = 0;
   const merged = [...currentMessages, newCanonical]
     .sort((a, b) => {
       if (a.createdAt !== b.createdAt) {
@@ -245,10 +246,17 @@ export async function applyIncomingConversationEvent(
       }
       return a.id > b.id ? 1 : -1;
     })
-    .map((msg, idx) => ({
-      ...msg,
-      turnIndex: idx
-    }));
+    .map((msg) => {
+      if (msg.role === 'user') {
+        turnCursor += 1;
+      } else if (turnCursor === 0) {
+        turnCursor = 1;
+      }
+      return {
+        ...msg,
+        turnIndex: turnCursor
+      };
+    });
 
   ctx.orchestrator.store.replaceAgentMessages({
     projectId: GENERAL_WORKSPACE_PROJECT_ID,

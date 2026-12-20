@@ -201,10 +201,11 @@ export function serializeStateCardJson(
   rawCard: AnchoredStateCard,
   options: NormalizeStateCardOptions = {}
 ): SerializedStateCardResult {
-  const maxBytes = Math.max(
-    MIN_STATE_CARD_UTF8_BYTES,
-    Math.floor(options.maxBytes ?? MAX_STATE_CARD_UTF8_BYTES)
-  );
+  const rawMaxBytes =
+    typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes)
+      ? options.maxBytes
+      : MAX_STATE_CARD_UTF8_BYTES;
+  const maxBytes = Math.max(MIN_STATE_CARD_UTF8_BYTES, Math.floor(rawMaxBytes));
   const root = options.workspaceRoot;
 
   const normalizedFocus = scrubPersonalPathsInText(rawCard.slot6_currentActiveFocus ?? '', root)

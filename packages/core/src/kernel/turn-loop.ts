@@ -153,6 +153,7 @@ export async function* runKernelTurnLoop(
         goalAnchor: ledger.goalAnchor,
         messages: ledger.messages,
         baseSysCtx: ledger.baseSysCtx,
+        persistedStateCard: ledger.persistedStateCard,
         baseUnscopedStateCard: ledger.baseUnscopedStateCard,
         turn,
         tier2TailBudgetRatio: cfg.tier2TailBudgetRatio,

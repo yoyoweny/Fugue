@@ -117,6 +117,9 @@ export function resolveRunLoopConfig(
 export interface TurnSessionLedger {
   readonly sessionId: string;
   readonly goalAnchor?: SessionGoalAnchor;
+  /** Full persisted StateCard loaded from Tier-0 anchor store (used as `previousCard` on compaction). */
+  readonly persistedStateCard?: AnchoredStateCard;
+  /** Legacy unscoped StateCard (`coveredThroughTurn === undefined`) safe for uncompacted Segment-3 injection. */
   readonly baseUnscopedStateCard?: AnchoredStateCard;
   readonly buildSystemContext: BuildSystemContextFn;
   readonly baseSysCtx: AssembledSystemContext;
@@ -315,6 +318,7 @@ export async function initializeTurnSessionLedger(params: {
   return {
     sessionId,
     ...(goalAnchor !== undefined ? { goalAnchor } : {}),
+    ...(persistedAnchorCard !== undefined ? { persistedStateCard: persistedAnchorCard } : {}),
     ...(baseUnscopedStateCard !== undefined ? { baseUnscopedStateCard } : {}),
     buildSystemContext,
     baseSysCtx,

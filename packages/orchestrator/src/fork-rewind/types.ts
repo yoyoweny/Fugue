@@ -1,5 +1,6 @@
 import type { SessionProjectionCache } from '@fugue/core';
 import type {
+  AgentEngineType,
   CanonicalMessage,
   SessionAbortRpcParams,
   SessionAbortRpcResult,
@@ -12,6 +13,7 @@ import type { GitWorktreeManager } from '../worktree-manager.js';
 
 export interface RewindableSessionView {
   messages: CanonicalMessage[];
+  lastEngineType?: AgentEngineType;
   readonly inbox: CanonicalMessage[];
   readonly projectionCache: SessionProjectionCache;
   pendingSteeringFollowup?: boolean;

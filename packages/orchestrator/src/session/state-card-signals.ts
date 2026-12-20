@@ -1,6 +1,7 @@
 import {
   normalizeRepoRelativePosixPath,
-  scrubPersonalPathsInText
+  scrubPersonalPathsInText,
+  truncateCharsSafe
 } from '@fugue/client-core';
 import type {
   CanonicalMessage,
@@ -38,7 +39,7 @@ export function extractFirstUserObjective(
     const { userText } = splitUserBlocksAndFileAttachments(msg.blocks);
     const trimmed = userText.trim();
     if (trimmed.length > 0 && !isInternalSystemUserPromptText(trimmed)) {
-      return trimmed.slice(0, 1_200);
+      return truncateCharsSafe(trimmed, 1_200, '');
     }
   }
   return undefined;
@@ -75,6 +76,20 @@ function extractTargetHint(args: Record<string, unknown>): string | undefined {
     }
   }
   return undefined;
+}
+
+function scrubToolArgValue(value: unknown, workspaceRoot: string, depth = 0): unknown {
+  if (depth > 4) return '[nested]';
+  if (typeof value === 'string') return scrubPersonalPathsInText(value, workspaceRoot);
+  if (Array.isArray(value)) return value.map((item) => scrubToolArgValue(item, workspaceRoot, depth + 1));
+  if (value && typeof value === 'object') {
+    const scrubbed: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      scrubbed[key] = scrubToolArgValue(val, workspaceRoot, depth + 1);
+    }
+    return scrubbed;
+  }
+  return value;
 }
 
 function formatDiffSummary(toolName: string, additions: number, deletions: number): string {
@@ -221,8 +236,8 @@ export function extractDeterministicSignals(params: {
       const { userText } = splitUserBlocksAndFileAttachments(msg.blocks);
       const cleaned = scrubPersonalPathsInText(userText, workspaceRoot).replace(/\s+/g, ' ').trim();
       if (cleaned.length > 0 && !isInternalSystemUserPromptText(cleaned)) {
-        userDirectives.push(cleaned.slice(0, 220));
-        latestFocus = cleaned.slice(0, 200);
+        userDirectives.push(truncateCharsSafe(cleaned, 220, ''));
+        latestFocus = truncateCharsSafe(cleaned, 200, '');
       }
       continue;
     }
@@ -302,12 +317,17 @@ export function extractDeterministicSignals(params: {
 
         if (block.isError) {
           const summaryArgs = call
-            ? scrubPersonalPathsInText(JSON.stringify(call.args), workspaceRoot).slice(0, 120)
+            ? truncateCharsSafe(
+                JSON.stringify(scrubToolArgValue(call.args, workspaceRoot)),
+                120,
+                ''
+              )
             : block.callId;
-          const errSnippet = scrubPersonalPathsInText(block.content, workspaceRoot)
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 180);
+          const errSnippet = truncateCharsSafe(
+            scrubPersonalPathsInText(block.content, workspaceRoot).replace(/\s+/g, ' ').trim(),
+            180,
+            ''
+          );
           const entryKey = `${block.toolName.toLowerCase()}::${summaryArgs.toLowerCase()}`;
           ruledOutByKey.set(entryKey, {
             issue: `${block.toolName} error`,
@@ -336,7 +356,7 @@ export function extractDeterministicSignals(params: {
           .replace(/\s+/g, ' ')
           .trim();
         if (cleaned.length > 0) {
-          latestFocus = cleaned.slice(0, 200);
+          latestFocus = truncateCharsSafe(cleaned, 200, '');
         }
       }
     }

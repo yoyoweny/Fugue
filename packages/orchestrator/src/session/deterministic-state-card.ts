@@ -1,7 +1,8 @@
 import {
   MAX_STATE_CARD_UTF8_BYTES,
   scrubPersonalPathsInText,
-  serializeStateCardJson
+  serializeStateCardJson,
+  truncateCharsSafe
 } from '@fugue/client-core';
 import type {
   AgentEngineType,
@@ -250,7 +251,7 @@ export async function updateDeterministicStateCard(
           ? pendingPlanSteps
           : (prevCard?.slot7_pendingNextSteps ?? []),
       ...(coveredThroughTurn > 0 ? { coveredThroughTurn } : {}),
-      ...(rawTopicCue.length > 0 ? { topicCue: rawTopicCue.slice(0, 100) } : {})
+      ...(rawTopicCue.length > 0 ? { topicCue: truncateCharsSafe(rawTopicCue, 100, '') } : {})
     };
 
     const serialized = serializeStateCardJson(rawCard, {

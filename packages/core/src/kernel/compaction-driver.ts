@@ -172,6 +172,7 @@ export async function* prepareTurnContextProjection(params: {
   goalAnchor?: SessionGoalAnchor;
   messages: readonly CanonicalMessage[];
   baseSysCtx: AssembledSystemContext;
+  persistedStateCard?: AnchoredStateCard;
   baseUnscopedStateCard?: AnchoredStateCard;
   turn: number;
   tier2TailBudgetRatio: number;
@@ -319,7 +320,7 @@ export async function* prepareTurnContextProjection(params: {
         messages: params.messages,
         sourceMessages: params.messages,
         basePrefixLen: 0,
-        previousCard: params.baseUnscopedStateCard,
+        previousCard: params.persistedStateCard ?? params.baseUnscopedStateCard,
         turn: params.turn,
         beforeTokens: fullCanonicalTokens,
         tailBudgetRatio: params.tier2TailBudgetRatio,

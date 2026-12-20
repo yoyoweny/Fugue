@@ -1,0 +1,864 @@
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { AcpBridge } from '@fugue/bridges';
+import { buildDeltaCatchupHandoff } from '@fugue/client-core';
+import {
+  createEventEnvelope,
+  type CanonicalMessage,
+  type CloudDeltaPushEventAck,
+  type CloudDeltaPushItemAck,
+  type CloudDeltaPushRequest,
+  type CloudSyncEventRecord,
+  type CloudSyncItemRecord,
+  type EventEnvelope,
+  type SyncedConversationMessagePayload
+} from '@fugue/protocol';
+import { FileTier0AnchorStore } from '@fugue/trace';
+import { CloudConnector } from './cloud/cloud-connector.js';
+import { applyIncomingConversationEvent } from './cloud/delta-apply-events.js';
+import { applyIncomingLwwItem } from './cloud/delta-apply-items.js';
+import { decryptAndApplyDeltaBatch } from './cloud/delta-transport.js';
+import { decryptE2eeEnvelope, deriveE2eeKey, encryptE2eeEnvelope } from './cloud/e2ee-helpers.js';
+import { applyDomainSnapshot, captureDomainSnapshot } from './cloud/legacy-domain-snapshot.js';
+import { CloudStateStore } from './cloud/state-store.js';
+import { GENERAL_WORKSPACE_PROJECT_ID, LocalWorkspaceOrchestrator } from './orchestrator.js';
+import { LocalProviderVault } from './provider-vault.js';
+import {
+  AgentSessionHost,
+  createRecallSessionHistoryTool,
+  updateDeterministicStateCard,
+  type SessionBridge
+} from './session-host.js';
+import { extractDeterministicSignals } from './session/state-card-signals.js';
+import { OrchestratorStore } from './store.js';
+
+async function makeTempDir(prefix: string): Promise<string> {
+  return fs.mkdtemp(path.join(os.tmpdir(), prefix));
+}
+
+function makeFakeBridge(
+  engineType: SessionBridge['engineType'],
+  runner: (
+    params: Parameters<SessionBridge['dispatchPrompt']>[0]
+  ) => AsyncIterable<EventEnvelope>
+): SessionBridge {
+  return {
+    engineType,
+    capabilities: {
+      supportsInteractiveApproval: true,
+      supportsSessionHistory: false,
+      supportsMidRunModelSwitch: false,
+      supportsTokenUsage: true
+    },
+    async isAvailable() {
+      return true;
+    },
+    dispatchPrompt(params) {
+      return runner(params);
+    }
+  };
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error('Timed out waiting for async cloud sync push.');
+}
+
+describe('Phase U1 Blind-Audit Round 2 Regressions (P0-1, P1-1..P1-4, P2-1, P2-2)', () => {
+  it('P0-1: real CloudConnector observing 2-turn standalone ACP run (acp:dsh -> acp:claude-code) pushes exact 1:1 events with 0 Turn-1 duplicates and realtime Turn-2 attribution', async () => {
+    const tmpDir = await makeTempDir('fugue-r2-p01-cloud-acp-');
+    const dataDir = path.join(tmpDir, 'data');
+    const generalWs = path.join(tmpDir, 'general');
+    await fs.mkdir(dataDir, { recursive: true });
+    await fs.mkdir(generalWs, { recursive: true });
+
+    const store = new OrchestratorStore(':memory:');
+    const orchestrator = new LocalWorkspaceOrchestrator({ store });
+    const vault = new LocalProviderVault({ dataDir });
+    await orchestrator.ensureGeneralWorkspace(generalWs);
+
+    let seqCounter = 0;
+    const pushedEvents: CloudSyncEventRecord[] = [];
+    const seenEventIds = new Set<string>();
+    const itemsByKey = new Map<string, CloudSyncItemRecord>();
+
+    const fetchImpl = async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body =
+        typeof init?.body === 'string' && init.body.length > 0
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      const reply = (status: number, payload: unknown) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => payload,
+        text: async () => JSON.stringify(payload)
+      });
+
+      if (method === 'GET' && url.pathname === '/v1/time') {
+        return reply(200, { serverTimeMs: 1_700_000_000_000 });
+      }
+      if (method === 'POST' && url.pathname === '/v1/auth/email/verify') {
+        return reply(200, {
+          accessToken: 'tok_r2_p01',
+          refreshToken: 'ref_r2_p01',
+          expiresAt: Date.now() + 3_600_000,
+          user: {
+            userId: 'usr_r2',
+            email: 'r2@example.test',
+            displayName: 'R2 Tester',
+            providers: ['email'],
+            createdAt: 1_700_000_000_000
+          }
+        });
+      }
+      if (method === 'GET' && url.pathname === '/v1/devices') {
+        return reply(200, { devices: [] });
+      }
+      if (method === 'GET' && url.pathname === '/v1/delta/pull') {
+        return reply(200, {
+          serverTimeMs: 1_700_000_000_000,
+          latestSeq: seqCounter,
+          hasMore: false,
+          items: [],
+          events: []
+        });
+      }
+      if (method === 'POST' && url.pathname === '/v1/delta/push') {
+        const req = body as unknown as CloudDeltaPushRequest;
+        const itemAcks: CloudDeltaPushItemAck[] = (req.items ?? []).map((item) => {
+          seqCounter += 1;
+          const stored: CloudSyncItemRecord = { ...item, seq: seqCounter };
+          itemsByKey.set(`${item.itemKind}:${item.itemKey}`, stored);
+          return {
+            itemKind: item.itemKind,
+            itemKey: item.itemKey,
+            applied: true,
+            seq: seqCounter,
+            winnerTsMs: item.calibratedTsMs,
+            winnerDeviceId: item.deviceId
+          };
+        });
+        const eventAcks: CloudDeltaPushEventAck[] = (req.events ?? []).map((evt) => {
+          const dup = seenEventIds.has(evt.eventId);
+          seqCounter += 1;
+          if (!dup) {
+            seenEventIds.add(evt.eventId);
+            pushedEvents.push({ ...evt, seq: seqCounter });
+          }
+          return {
+            eventId: evt.eventId,
+            accepted: true,
+            deduplicated: dup,
+            seq: seqCounter
+          };
+        });
+        return reply(200, {
+          serverTimeMs: 1_700_000_000_000,
+          latestSeq: seqCounter,
+          itemAcks,
+          eventAcks
+        });
+      }
+      return reply(404, { error: 'not_found' });
+    };
+
+    const dshBridge = makeFakeBridge('acp:dsh', async function* (params) {
+      let seq = params.initialSeq ?? 0;
+      const next = <T extends EventEnvelope['payload']>(payload: T) =>
+        createEventEnvelope({
+          projectId: params.projectId,
+          agentId: params.agentId,
+          runId: params.runId,
+          seq: ++seq,
+          payload
+        });
+      yield next({ type: 'run.started', modelId: 'deepseek-chat', workspaceRoot: params.workspaceRoot });
+      yield next({ type: 'message.delta', turn: 1, channel: 'text', delta: 'DSH Turn 1 reply' });
+      yield next({
+        type: 'run.finished',
+        status: 'completed',
+        totalUsage: { inputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 8 }
+      });
+    });
+
+    const claudeBridge = makeFakeBridge('acp:claude-code', async function* (params) {
+      let seq = params.initialSeq ?? 0;
+      const next = <T extends EventEnvelope['payload']>(payload: T) =>
+        createEventEnvelope({
+          projectId: params.projectId,
+          agentId: params.agentId,
+          runId: params.runId,
+          seq: ++seq,
+          payload
+        });
+      yield next({ type: 'run.started', modelId: 'claude-sonnet-4', workspaceRoot: params.workspaceRoot });
+      yield next({ type: 'message.delta', turn: 1, channel: 'text', delta: 'Claude Turn 2 reply' });
+      yield next({
+        type: 'run.finished',
+        status: 'completed',
+        totalUsage: { inputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10 }
+      });
+    });
+
+    const connector = new CloudConnector({
+      dataDir,
+      orchestrator,
+      providerVault: vault,
+      defaultServerUrl: 'https://sync.fugue.example',
+      fetchImpl: fetchImpl as unknown as typeof fetch
+    });
+    const host = new AgentSessionHost({
+      orchestrator,
+      bridges: { 'acp:dsh': dshBridge, 'acp:claude-code': claudeBridge },
+      enableBridgeFallbackToNative: false
+    });
+
+    try {
+      const passphrase = 'r2-passphrase-strong-99';
+      await connector.verifyEmail({ email: 'r2@example.test', code: '123456' });
+      await connector.unlockSync({ passphrase });
+
+      const agent = await orchestrator.createAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        displayName: 'Standalone ACP Sync',
+        engineType: 'acp:dsh',
+        modelId: 'deepseek-chat'
+      });
+
+      // Turn 1 on acp:dsh
+      await host.runAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: agent.agentId,
+        prompt: 'Turn 1 question'
+      });
+      await waitUntil(
+        () => pushedEvents.filter((e) => e.eventType === 'message.assistant_result').length === 1
+      );
+
+      // Switch to acp:claude-code for Turn 2
+      store.updateAgentConfig({
+        agentId: agent.agentId,
+        engineType: 'acp:claude-code',
+        modelId: 'claude-sonnet-4'
+      });
+      await host.runAgent({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: agent.agentId,
+        prompt: 'Turn 2 followup'
+      });
+      // Must be pushed in REALTIME (before periodic syncNow!)
+      await waitUntil(
+        () => pushedEvents.filter((e) => e.eventType === 'message.assistant_result').length === 2
+      );
+
+      // Periodic syncNow() must NOT duplicate Turn 1 or Turn 2!
+      await connector.syncNow();
+
+      const decryptedPayloads: SyncedConversationMessagePayload[] = [];
+      for (const rec of pushedEvents) {
+        const dec = await decryptE2eeEnvelope({ envelope: rec.envelope, passphrase });
+        decryptedPayloads.push(dec.payload as SyncedConversationMessagePayload);
+      }
+
+      expect(pushedEvents).toHaveLength(4);
+      const assistantEvents = decryptedPayloads.filter((p) => p.role === 'assistant');
+      expect(assistantEvents).toHaveLength(2);
+      expect(assistantEvents[0]?.text).toBe('DSH Turn 1 reply');
+      expect(assistantEvents[0]?.originEngineType).toBe('acp:dsh');
+      expect(assistantEvents[0]?.originModelId).toBe('deepseek-chat');
+      expect(assistantEvents[1]?.text).toBe('Claude Turn 2 reply');
+      expect(assistantEvents[1]?.originEngineType).toBe('acp:claude-code');
+      expect(assistantEvents[1]?.originModelId).toBe('claude-sonnet-4');
+      // Exact 1:1 messageId alignment with SQLite canonical rows (0 synthetic fallback IDs)
+      const storedIds = new Set(store.listAgentMessages(agent.agentId).map((m) => m.id));
+      for (const rec of pushedEvents) {
+        expect(storedIds.has(rec.eventId)).toBe(true);
+      }
+    } finally {
+      connector.close();
+      host.close();
+      store.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P1-1 + P1-2 + P2-1: UTF-16 event tie-break, 1-based synced turnIndex surviving handoff/StateCard/recall, legacy snapshot attribution, and unimplemented itemKinds guard', async () => {
+    const tmpDir = await makeTempDir('fugue-r2-p11-p12-p21-');
+    const generalWs = path.join(tmpDir, 'general');
+    await fs.mkdir(generalWs, { recursive: true });
+    const store = new OrchestratorStore(':memory:');
+    const orchestrator = new LocalWorkspaceOrchestrator({ store });
+    const vault = new LocalProviderVault({ dataDir: path.join(tmpDir, 'vault') });
+    await orchestrator.ensureGeneralWorkspace(generalWs);
+
+    try {
+      const cloudState = new CloudStateStore(
+        path.join(tmpDir, 'cloud-meta.json'),
+        'https://sync.fugue.example',
+        () => 1_000
+      );
+      const passphrase = 'lww-r2-passphrase';
+      const derived = await deriveE2eeKey(passphrase);
+      const unlocked = { passphrase, ...derived };
+
+      // P1-1: Tied calibratedTsMs with mixed-case deviceId ('a-mac' vs 'Z-win') -> 'Z-win' applied first
+      const appliedOrder: string[] = [];
+      const makeEncryptedEvt = (
+        seq: number,
+        eventId: string,
+        deviceId: string,
+        text: string
+      ): CloudSyncEventRecord => ({
+        seq,
+        eventId,
+        conversationId: 'conv_order',
+        eventType: 'message.user',
+        calibratedTsMs: 5_000,
+        deviceId,
+        envelope: encryptE2eeEnvelope({
+          payload: {
+            messageId: eventId,
+            conversationId: 'conv_order',
+            role: 'user',
+            text,
+            modelId: 'deepseek-chat',
+            calibratedTsMs: 5_000,
+            sourceDeviceId: deviceId
+          } satisfies SyncedConversationMessagePayload,
+          key: unlocked.key,
+          kdfSaltBase64: unlocked.kdfSaltBase64,
+          keyFingerprint: unlocked.keyFingerprint,
+          revision: 1,
+          deviceId,
+          now: 5_000
+        })
+      });
+
+      await decryptAndApplyDeltaBatch(
+        {
+          getUnlockedE2ee: () => unlocked,
+          setUnlockedE2ee: () => {},
+          applyItemsCtx: {
+            orchestrator,
+            providerVault: vault,
+            stateStore: cloudState,
+            pendingItemOutbox: new Map()
+          },
+          applyEventsCtx: {
+            orchestrator,
+            stateStore: cloudState,
+            onStandaloneSessionSynced: (_id, msgs) => {
+              const last = msgs[msgs.length - 1];
+              if (last) appliedOrder.push(last.id);
+            }
+          }
+        },
+        [],
+        [
+          makeEncryptedEvt(1, 'evt_a_mac', 'a-mac', 'From lowercase a-mac'),
+          makeEncryptedEvt(2, 'evt_Z_win', 'Z-win', 'From uppercase Z-win')
+        ]
+      );
+      expect(appliedOrder[0]).toBe('evt_Z_win');
+
+      // P1-2: Cloud-synced messages use 1-based turnIndex so Message 0 survives handoff, StateCard, & recall
+      await applyIncomingConversationEvent(
+        { orchestrator, stateStore: cloudState },
+        {
+          seq: 10,
+          eventId: 'sync_u0',
+          conversationId: 'conv_turn1',
+          eventType: 'message.user',
+          calibratedTsMs: 1_000,
+          deviceId: 'remote_1',
+          envelope: {
+            version: 1,
+            kdfSaltBase64: 'a',
+            ivBase64: 'b',
+            ciphertextBase64: 'c',
+            authTagBase64: 'd',
+            keyFingerprint: 'fp',
+            revision: 1,
+            updatedAt: 1_000,
+            updatedByDeviceId: 'remote_1'
+          }
+        },
+        {
+          messageId: 'sync_u0',
+          conversationId: 'conv_turn1',
+          role: 'user',
+          text: 'CRITICAL_MESSAGE_ZERO_DIRECTIVE',
+          modelId: 'deepseek-chat',
+          calibratedTsMs: 1_000,
+          sourceDeviceId: 'remote_1'
+        }
+      );
+      await applyIncomingConversationEvent(
+        { orchestrator, stateStore: cloudState },
+        {
+          seq: 11,
+          eventId: 'sync_a0',
+          conversationId: 'conv_turn1',
+          eventType: 'message.assistant_result',
+          calibratedTsMs: 1_100,
+          deviceId: 'remote_1',
+          envelope: {
+            version: 1,
+            kdfSaltBase64: 'a',
+            ivBase64: 'b',
+            ciphertextBase64: 'c',
+            authTagBase64: 'd',
+            keyFingerprint: 'fp',
+            revision: 1,
+            updatedAt: 1_100,
+            updatedByDeviceId: 'remote_1'
+          }
+        },
+        {
+          messageId: 'sync_a0',
+          conversationId: 'conv_turn1',
+          role: 'assistant',
+          text: 'ACK_MESSAGE_ZERO',
+          modelId: 'deepseek-chat',
+          originEngineType: 'acp:dsh',
+          originModelId: 'deepseek-chat',
+          calibratedTsMs: 1_100,
+          sourceDeviceId: 'remote_1'
+        }
+      );
+
+      const syncedMsgs = store.listAgentMessages('conv_turn1');
+      expect(syncedMsgs.every((m) => m.turnIndex >= 1)).toBe(true);
+      const deltaHandoff = buildDeltaCatchupHandoff({
+        messages: syncedMsgs,
+        targetEngine: 'acp:claude-code',
+        lastSyncedTurn: 0
+      });
+      expect(deltaHandoff.summaryMarkdown).toContain('CRITICAL_MESSAGE_ZERO_DIRECTIVE');
+
+      const anchors = new FileTier0AnchorStore(path.join(tmpDir, 'anchors'));
+      const cardRes = await updateDeterministicStateCard({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: 'conv_turn1',
+        workspaceRoot: generalWs,
+        messages: syncedMsgs,
+        anchors,
+        incrementGeneration: true
+      });
+      expect(cardRes.stateCard?.slot5_keyUserDirectivesVerbatim).toContain(
+        'CRITICAL_MESSAGE_ZERO_DIRECTIVE'
+      );
+
+      const recallTool = createRecallSessionHistoryTool({
+        getMessages: () => syncedMsgs,
+        getArtifactDirs: () => []
+      });
+      const recallRes = await recallTool.execute(
+        { turnRange: { fromTurn: 1, toTurn: 1 } },
+        {
+          projectId: GENERAL_WORKSPACE_PROJECT_ID,
+          agentId: 'conv_turn1',
+          runId: 'r_recall',
+          workspaceRoot: generalWs,
+          artifactDir: path.join(tmpDir, 'art'),
+          snapshotDir: path.join(tmpDir, 'snap')
+        }
+      );
+      expect(recallRes.ok).toBe(true);
+      expect(recallRes.output).toContain('CRITICAL_MESSAGE_ZERO_DIRECTIVE');
+
+      // P1-2: Legacy domain snapshot preserves originEngineType / originModelId & 1-based turnIndex
+      const snap = (await captureDomainSnapshot(
+        { orchestrator, providerVault: vault },
+        'standalone_sessions'
+      )) as { sessions: Array<{ agent: { agentId: string }; messages: CanonicalMessage[] }> };
+      const capturedConv = snap.sessions.find((s) => s.agent.agentId === 'conv_turn1');
+      expect(capturedConv?.messages[0]?.turnIndex).toBe(1);
+      expect(capturedConv?.messages[1]?.originEngineType).toBe('acp:dsh');
+      expect(capturedConv?.messages[1]?.originModelId).toBe('deepseek-chat');
+
+      // Applying legacy remote snapshot with 0-based turnIndex normalizes to >= 1
+      const store2 = new OrchestratorStore(':memory:');
+      const orch2 = new LocalWorkspaceOrchestrator({ store: store2 });
+      await orch2.ensureGeneralWorkspace(generalWs);
+      try {
+        await applyDomainSnapshot({ orchestrator: orch2, providerVault: vault }, 'standalone_sessions', {
+          sessions: [
+            {
+              agent: store.getAgent('conv_turn1'),
+              messages: capturedConv?.messages.map((m, i) => ({ ...m, turnIndex: i }))
+            }
+          ]
+        });
+        const appliedMsgs = store2.listAgentMessages('conv_turn1');
+        expect(appliedMsgs.every((m) => m.turnIndex >= 1)).toBe(true);
+        expect(appliedMsgs[1]?.originEngineType).toBe('acp:dsh');
+      } finally {
+        store2.close();
+      }
+
+      // P2-1: Unimplemented conversation_state / conversation_plan itemKinds do NOT poison LWW metadata
+      const dummyEnv = {
+        version: 1 as const,
+        kdfSaltBase64: 'a',
+        ivBase64: 'b',
+        ciphertextBase64: 'c',
+        authTagBase64: 'd',
+        keyFingerprint: 'fp',
+        revision: 1,
+        updatedAt: 9_999,
+        updatedByDeviceId: 'remote_2'
+      };
+      for (const kind of ['conversation_state', 'conversation_plan'] as const) {
+        await applyIncomingLwwItem(
+          {
+            orchestrator,
+            providerVault: vault,
+            stateStore: cloudState,
+            pendingItemOutbox: new Map()
+          },
+          {
+            seq: 99,
+            itemKind: kind,
+            itemKey: 'conv_turn1',
+            calibratedTsMs: 9_999,
+            deviceId: 'remote_2',
+            envelope: dummyEnv
+          },
+          { stub: true }
+        );
+        expect(cloudState.current.itemVersions[`${kind}:conv_turn1`]).toBeUndefined();
+        expect(cloudState.current.itemDigests[`${kind}:conv_turn1`]).toBeUndefined();
+      }
+    } finally {
+      store.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P1-3 + P1-4 + P2-2: updateAgentConfig isolation invalidation, rewind lastEngineType recompute, incremental ACP in_progress diffs/archival, NaN turn guard, and pre-JSON Windows arg scrubbing', async () => {
+    const tmpDir = await makeTempDir('fugue-r2-p13-p14-p22-');
+    const workspaceDir = path.join(tmpDir, 'repo');
+    const wtDir = path.join(tmpDir, 'wt');
+    const dataDir = path.join(tmpDir, 'data');
+    const artifactDir = path.join(dataDir, 'artifacts');
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.mkdir(wtDir, { recursive: true });
+    await fs.mkdir(dataDir, { recursive: true });
+
+    const bigLine = 'INCREMENTAL_ACP_STREAM_CHUNK_0123456789_PAYLOAD';
+    const mockAcpScript = path.join(tmpDir, 'mock-incremental-acp.mjs');
+    await fs.writeFile(
+      mockAcpScript,
+      `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'inc_acp_sess_1' } });
+  } else if (msg.method === 'session/prompt') {
+    const bigChunk1 = Array.from({ length: 60 }, (_, i) => '${bigLine}_A_' + i).join('\\n');
+    const bigChunk2 = Array.from({ length: 60 }, (_, i) => '${bigLine}_B_' + i).join('\\n');
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'inc_acp_sess_1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'inc_c1',
+          title: 'stream_patch',
+          rawInput: { target: 'multi' }
+        }
+      }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'inc_acp_sess_1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'inc_c1',
+          status: 'in_progress',
+          content: [
+            { type: 'content', content: { type: 'text', text: bigChunk1 } },
+            { type: 'diff', path: 'src/inc-a.ts', oldText: 'const x = 1;', newText: 'const x = 2;' }
+          ]
+        }
+      }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'inc_acp_sess_1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'inc_c1',
+          status: 'in_progress',
+          content: [
+            { type: 'content', content: { type: 'text', text: bigChunk2 } },
+            { type: 'diff', path: 'src/inc-b.ts', oldText: 'const y = 1;', newText: 'const y = 3;' }
+          ]
+        }
+      }
+    });
+    // Terminal completed frame carries ONLY toolCallId + status!
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'inc_acp_sess_1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'inc_c1',
+          status: 'completed'
+        }
+      }
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'inc_acp_sess_1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Incremental patch finished.' }
+        }
+      }
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', usage: { inputTokens: 30, outputTokens: 15 } } });
+  }
+});
+`,
+      'utf8'
+    );
+
+    const store = new OrchestratorStore(':memory:');
+    const orchestrator = new LocalWorkspaceOrchestrator({ store });
+    const acpBridge = new AcpBridge({
+      engineType: 'acp:dsh',
+      command: process.execPath,
+      args: [mockAcpScript],
+      timeoutMs: 15_000,
+      initializeTimeoutMs: 10_000
+    });
+    const claudeBridge = makeFakeBridge('acp:claude-code', async function* (params) {
+      let seq = params.initialSeq ?? 0;
+      const next = <T extends EventEnvelope['payload']>(payload: T) =>
+        createEventEnvelope({
+          projectId: params.projectId,
+          agentId: params.agentId,
+          runId: params.runId,
+          seq: ++seq,
+          payload
+        });
+      yield next({ type: 'run.started', modelId: 'claude-sonnet-4', workspaceRoot: params.workspaceRoot });
+      yield next({ type: 'message.delta', turn: 1, channel: 'text', delta: 'Turn 2 by Claude' });
+      yield next({
+        type: 'run.finished',
+        status: 'completed',
+        totalUsage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 }
+      });
+    });
+
+    const host = new AgentSessionHost({
+      orchestrator,
+      bridges: { 'acp:dsh': acpBridge, 'acp:claude-code': claudeBridge },
+      enableBridgeFallbackToNative: false,
+      kernelOptions: { artifactDir }
+    });
+
+    try {
+      const project = await orchestrator.registerProject('Round2Repo', workspaceDir);
+      const agent = await orchestrator.createAgent({
+        projectId: project.projectId,
+        displayName: 'Round2 Agent',
+        engineType: 'acp:dsh',
+        modelId: 'deepseek-chat'
+      });
+
+      // P1-4: Real AcpBridge incremental in_progress tool_call_update archival + multi-file diffs
+      await host.runAgent({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: 'Run incremental patch'
+      });
+      const msgsAfterT1 = store.listAgentMessages(agent.agentId);
+      const toolBlock = msgsAfterT1
+        .find((m) => m.role === 'tool')
+        ?.blocks.find((b) => b.type === 'tool_result');
+      expect(toolBlock?.type).toBe('tool_result');
+      if (toolBlock?.type === 'tool_result') {
+        const idMatch = /artifact=([a-f0-9]+)/.exec(toolBlock.content);
+        expect(idMatch?.[1]).toBeTruthy();
+        const recallTool = createRecallSessionHistoryTool({
+          getMessages: () => msgsAfterT1,
+          getArtifactDirs: () => [artifactDir]
+        });
+        const recalled = await recallTool.execute(
+          { artifactId: idMatch![1]! },
+          {
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            runId: 'inc_recall',
+            workspaceRoot: workspaceDir,
+            artifactDir,
+            snapshotDir: path.join(dataDir, 'snap')
+          }
+        );
+        expect(recalled.ok).toBe(true);
+        expect(recalled.output).toContain(`${bigLine}_A_59`);
+        expect(recalled.output).toContain(`${bigLine}_B_59`);
+        expect(recalled.output).toContain('[file.diff | path=src/inc-a.ts]');
+        expect(recalled.output).toContain('[file.diff | path=src/inc-b.ts]');
+      }
+      const cardAfterT1 = await host.anchors.loadStateCard?.(project.projectId, agent.agentId);
+      const paths = cardAfterT1?.slot3_modifiedFilesLedger.map((f) => f.path) ?? [];
+      expect(paths).toContain('src/inc-a.ts');
+      expect(paths).toContain('src/inc-b.ts');
+
+      // P1-3b: Switch to claude-code for Turn 2, rewind Turn 2, then run acp:dsh again:
+      // session.lastEngineType must be recomputed back to 'acp:dsh' (NO bogus claude -> dsh switch!)
+      store.updateAgentConfig({
+        agentId: agent.agentId,
+        engineType: 'acp:claude-code',
+        modelId: 'claude-sonnet-4'
+      });
+      await host.runAgent({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: 'Turn 2 on Claude'
+      });
+      const turn2UserMsg = store
+        .listAgentMessages(agent.agentId)
+        .filter((m) => m.role === 'user')
+        .at(-1);
+      expect(turn2UserMsg).toBeDefined();
+      await host.rewindToMessage({
+        agentId: agent.agentId,
+        messageId: turn2UserMsg!.id,
+        restoreFiles: false
+      });
+
+      store.updateAgentConfig({
+        agentId: agent.agentId,
+        engineType: 'acp:dsh',
+        modelId: 'deepseek-chat'
+      });
+      await host.runAgent({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: 'Turn 2 redone on DSH'
+      });
+      const cardAfterRewindRedo = await host.anchors.loadStateCard?.(
+        project.projectId,
+        agent.agentId
+      );
+      const bogusSwitch = (cardAfterRewindRedo?.slot2_architecturalConsensus ?? []).some((line) =>
+        line.includes('acp:claude-code -> acp:dsh')
+      );
+      expect(bogusSwitch).toBe(false);
+
+      // P1-3a: Direct store.updateAgentConfig isolationMode change atomically invalidates handles & syncs cwd
+      store.updateAgentWorktree(agent.agentId, {
+        isolationMode: 'git_worktree',
+        worktreePath: wtDir,
+        worktreeBranch: 'fugue/r2'
+      });
+      store.upsertEngineHandle({
+        agentId: agent.agentId,
+        engineType: 'acp:dsh',
+        acpSessionId: 'sess_in_wt',
+        cwd: wtDir,
+        lastSyncedTurn: 5
+      });
+      store.updateAgentConfig({
+        agentId: agent.agentId,
+        isolationMode: 'shared_tree'
+      });
+      const handleAfterConfig = store.getEngineHandle(agent.agentId, 'acp:dsh');
+      expect(handleAfterConfig?.acpSessionId).toBeUndefined();
+      expect(handleAfterConfig?.lastSyncedTurn).toBe(0);
+      expect(handleAfterConfig?.cwd).toBe(project.workspaceRoot);
+
+      // P2-2: NaN maxValidTurn safely invalidates active handle (treated as 0)
+      store.upsertEngineHandle({
+        agentId: agent.agentId,
+        engineType: 'acp:dsh',
+        acpSessionId: 'sess_nan_guard',
+        cwd: project.workspaceRoot,
+        lastSyncedTurn: 3
+      });
+      expect(store.invalidateEngineHandlesAfterTurn(agent.agentId, Number.NaN)).toBe(1);
+      expect(store.getEngineHandle(agent.agentId, 'acp:dsh')?.acpSessionId).toBeUndefined();
+
+      // P2-2: Pre-JSON scrubbing removes Windows username/workspaceRoot before JSON escaping & stays surrogate-safe
+      const winRoot = 'C:\\Users\\Alice\\repo';
+      const sigs = extractDeterministicSignals({
+        workspaceRoot: winRoot,
+        sinceTurn: 0,
+        prevRuledOut: [],
+        messages: [
+          {
+            id: 'm_u1',
+            role: 'user',
+            turnIndex: 1,
+            createdAt: 1,
+            blocks: [{ type: 'text', text: `${'🚀'.repeat(120)}` }]
+          },
+          {
+            id: 'm_a1',
+            role: 'assistant',
+            turnIndex: 1,
+            createdAt: 2,
+            blocks: [
+              {
+                type: 'tool_call',
+                callId: 'c_win',
+                toolName: 'edit_file',
+                args: { path: 'C:\\Users\\Alice\\repo\\src\\win.ts', note: '🚀'.repeat(40) }
+              }
+            ]
+          },
+          {
+            id: 'm_t1',
+            role: 'tool',
+            turnIndex: 1,
+            createdAt: 3,
+            blocks: [
+              {
+                type: 'tool_result',
+                callId: 'c_win',
+                toolName: 'edit_file',
+                content: 'ENOENT C:\\Users\\Alice\\repo\\src\\win.ts',
+                isError: true
+              }
+            ]
+          }
+        ]
+      });
+      expect(sigs.newRuledOut[0]?.failedAttempt).toContain('src/win.ts');
+      expect(sigs.newRuledOut[0]?.failedAttempt).not.toContain('Alice');
+      expect(sigs.newRuledOut[0]?.failedAttempt).not.toContain('C:\\');
+    } finally {
+      host.close();
+      store.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

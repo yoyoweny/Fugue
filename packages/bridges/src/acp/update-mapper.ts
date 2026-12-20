@@ -5,7 +5,13 @@ import type {
   PlanStepStatus
 } from '@fugue/protocol';
 import { type BridgeEventSequencer, isRecord } from '../bridge-utils.js';
-import { extractAcpTextFromBlock, extractToolOutputPreview } from './diff-tracker.js';
+import {
+  appendAcpToolUpdatePayload,
+  createAcpToolOutputAccumulator,
+  extractAcpTextFromBlock,
+  finalizeAcpToolOutput,
+  type AcpToolOutputAccumulator
+} from './diff-tracker.js';
 
 export class AsyncEventQueue<T> implements AsyncIterable<T> {
   private readonly buffer: T[] = [];
@@ -78,10 +84,16 @@ export function mapAcpPlanEntries(
   };
 }
 
+export interface ActiveAcpToolState {
+  startMs: number;
+  toolName: string;
+  output?: AcpToolOutputAccumulator;
+}
+
 export interface AcpSessionStreamMetrics {
   firstTokenMs: number | undefined;
   sawContentDelta: boolean;
-  activeToolStartTimes: Map<string, { startMs: number; toolName: string }>;
+  activeToolStartTimes: Map<string, ActiveAcpToolState>;
 }
 
 export function handleAcpSessionUpdate(
@@ -135,15 +147,20 @@ export function handleAcpSessionUpdate(
       typeof update['toolCallId'] === 'string' && update['toolCallId'].length > 0
         ? update['toolCallId']
         : `acp_tool_${Date.now()}`;
-    const existing = metrics.activeToolStartTimes.get(callId);
+    let active = metrics.activeToolStartTimes.get(callId);
     const toolName =
       (typeof update['title'] === 'string' && update['title'].trim().length > 0
         ? update['title'].trim()
-        : existing?.toolName) ??
+        : active?.toolName) ??
       (typeof update['kind'] === 'string' ? update['kind'] : 'acp_tool');
 
-    if (!existing) {
-      metrics.activeToolStartTimes.set(callId, { startMs: Date.now(), toolName });
+    if (!active) {
+      active = {
+        startMs: Date.now(),
+        toolName,
+        output: createAcpToolOutputAccumulator()
+      };
+      metrics.activeToolStartTimes.set(callId, active);
       queue.push(
         sequencer.next({
           type: 'tool.started',
@@ -152,20 +169,26 @@ export function handleAcpSessionUpdate(
           args: isRecord(update['rawInput']) ? update['rawInput'] : {}
         })
       );
+    } else if (typeof update['title'] === 'string' && update['title'].trim().length > 0) {
+      active.toolName = update['title'].trim();
     }
 
+    if (!active.output) {
+      active.output = createAcpToolOutputAccumulator();
+    }
+    appendAcpToolUpdatePayload(active.output, update);
+
     if (update['status'] === 'completed' || update['status'] === 'failed') {
-      const meta = metrics.activeToolStartTimes.get(callId);
       metrics.activeToolStartTimes.delete(callId);
-      const extracted = extractToolOutputPreview(update);
+      const extracted = finalizeAcpToolOutput(active.output);
       queue.push(
         sequencer.next({
           type: 'tool.finished',
           callId,
-          toolName: meta?.toolName ?? toolName,
+          toolName: active.toolName,
           ok: update['status'] === 'completed',
           outputPreview: extracted.preview,
-          durationMs: meta ? Math.max(0, Date.now() - meta.startMs) : 0,
+          durationMs: Math.max(0, Date.now() - active.startMs),
           ...(extracted.filePath !== undefined ? { filePath: extracted.filePath } : {}),
           ...(extracted.diffPreview !== undefined ? { diffPreview: extracted.diffPreview } : {}),
           ...(extracted.fullOutput.length > extracted.preview.length

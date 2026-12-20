@@ -161,6 +161,10 @@ export async function executeRewindToMessage(
   orchestrator.store.invalidateEngineHandlesAfterTurn(agent.agentId, maxRemainingTurn, now());
 
   session.messages = deps.cloneMessages(remainingCanonical);
+  const lastSurvivingOrigin = [...remainingCanonical]
+    .reverse()
+    .find((m) => m.role === 'assistant' && m.originEngineType !== undefined)?.originEngineType;
+  session.lastEngineType = lastSurvivingOrigin === 'direct' ? 'native' : lastSurvivingOrigin;
   session.inbox.length = 0;
   session.pendingSteeringFollowup = false;
   session.pendingSteeringOptions = undefined;

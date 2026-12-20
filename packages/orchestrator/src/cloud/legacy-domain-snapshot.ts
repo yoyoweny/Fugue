@@ -80,13 +80,25 @@ export async function captureDomainSnapshot(
     const stripped = stripCanonicalMessagesForSync(
       ctx.orchestrator.store.listAgentMessages(agent.agentId)
     );
-    const cleanMessages: CanonicalMessage[] = stripped.map((entry, idx) => ({
-      id: entry.messageId,
-      role: entry.role,
-      turnIndex: idx,
-      blocks: [{ type: 'text', text: entry.text }],
-      createdAt: entry.createdAtMs
-    }));
+    let turnCursor = 0;
+    const cleanMessages: CanonicalMessage[] = stripped.map((entry) => {
+      if (entry.role === 'user') {
+        turnCursor += 1;
+      } else if (turnCursor === 0) {
+        turnCursor = 1;
+      }
+      return {
+        id: entry.messageId,
+        role: entry.role,
+        turnIndex: turnCursor,
+        blocks: [{ type: 'text', text: entry.text }],
+        createdAt: entry.createdAtMs,
+        ...(entry.originEngineType !== undefined
+          ? { originEngineType: entry.originEngineType }
+          : {}),
+        ...(entry.originModelId !== undefined ? { originModelId: entry.originModelId } : {})
+      };
+    });
     return {
       agent,
       messages: cleanMessages
@@ -243,13 +255,26 @@ export async function applyDomainSnapshot(
         ctx.orchestrator.store.getAgent(remoteAgent.agentId) &&
         remoteMessages.length > localMessages.length
       ) {
+        const normalizedRemote: CanonicalMessage[] = remoteMessages.some((m) => m.turnIndex <= 0)
+          ? (() => {
+              let turnCursor = 0;
+              return remoteMessages.map((m) => {
+                if (m.role === 'user') {
+                  turnCursor += 1;
+                } else if (turnCursor === 0) {
+                  turnCursor = 1;
+                }
+                return { ...m, turnIndex: turnCursor };
+              });
+            })()
+          : remoteMessages;
         ctx.orchestrator.store.replaceAgentMessages({
           projectId: GENERAL_WORKSPACE_PROJECT_ID,
           agentId: remoteAgent.agentId,
-          messages: remoteMessages,
+          messages: normalizedRemote,
           modelId: remoteAgent.modelId
         });
-        ctx.onStandaloneSessionSynced?.(remoteAgent.agentId, remoteMessages);
+        ctx.onStandaloneSessionSynced?.(remoteAgent.agentId, normalizedRemote);
       }
     }
   }

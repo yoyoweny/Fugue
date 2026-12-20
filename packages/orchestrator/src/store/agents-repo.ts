@@ -151,6 +151,38 @@ export class AgentsRepo {
     return this.getAgent(agentId);
   }
 
+  private resolveEffectiveWorkspaceCwd(
+    projectId: string,
+    isolationMode: WorkspaceIsolationMode,
+    worktreePath: string | null | undefined
+  ): string | null {
+    if (isolationMode === 'git_worktree' && worktreePath) {
+      return worktreePath;
+    }
+    const projRow = this.conn
+      .prepare('SELECT workspace_root FROM projects WHERE project_id = ?')
+      .get(projectId) as SqlRow | undefined;
+    return projRow && typeof projRow.workspace_root === 'string' ? projRow.workspace_root : null;
+  }
+
+  private invalidateEngineHandlesForWorkspaceChange(
+    agentId: string,
+    effectiveCwd: string | null,
+    now: number
+  ): void {
+    // Atomically invalidate stale ACP session handles & sync cwd to the new effective workspace root.
+    this.conn
+      .prepare(
+        `UPDATE session_engine_handles
+            SET acp_session_id = NULL,
+                last_synced_turn = 0,
+                cwd = COALESCE(?, cwd),
+                updated_at = ?
+          WHERE agent_id = ?`
+      )
+      .run(effectiveCwd, now, agentId);
+  }
+
   updateAgentWorktree(
     agentId: string,
     params: {
@@ -179,29 +211,12 @@ export class AgentsRepo {
           agentId
         );
 
-      let effectiveCwd: string | null = null;
-      if (params.isolationMode === 'git_worktree' && params.worktreePath) {
-        effectiveCwd = params.worktreePath;
-      } else {
-        const projRow = this.conn
-          .prepare('SELECT workspace_root FROM projects WHERE project_id = ?')
-          .get(existing.projectId) as SqlRow | undefined;
-        if (projRow && typeof projRow.workspace_root === 'string') {
-          effectiveCwd = projRow.workspace_root;
-        }
-      }
-
-      // Atomically invalidate stale ACP session handles & sync cwd to the new effective workspace root.
-      this.conn
-        .prepare(
-          `UPDATE session_engine_handles
-              SET acp_session_id = NULL,
-                  last_synced_turn = 0,
-                  cwd = COALESCE(?, cwd),
-                  updated_at = ?
-            WHERE agent_id = ?`
-        )
-        .run(effectiveCwd, Date.now(), agentId);
+      const effectiveCwd = this.resolveEffectiveWorkspaceCwd(
+        existing.projectId,
+        params.isolationMode,
+        params.worktreePath
+      );
+      this.invalidateEngineHandlesForWorkspaceChange(agentId, effectiveCwd, Date.now());
 
       return this.getAgent(agentId);
     });
@@ -211,54 +226,65 @@ export class AgentsRepo {
     params: AgentUpdateConfigRpcParams,
     now = Date.now()
   ): AgentInstanceSummary | undefined {
-    const existing = this.getAgent(params.agentId);
-    if (!existing) {
-      return undefined;
-    }
+    return this.conn.withTransaction(() => {
+      const existing = this.getAgent(params.agentId);
+      if (!existing) {
+        return undefined;
+      }
 
-    const nextDisplayName = params.displayName ?? existing.displayName;
-    const nextEngineType = params.engineType ?? existing.engineType;
-    const nextModelId = params.modelId ?? existing.modelId;
-    const nextIsolationMode = params.isolationMode ?? existing.isolationMode;
-    const nextReasoningEffort: ReasoningEffortLevel | undefined =
-      params.reasoningEffort !== undefined
-        ? normalizeReasoningEffort(params.reasoningEffort)
-        : existing.reasoningEffort;
-    const nextPermissionMode: ExecutionPermissionMode | undefined =
-      params.permissionMode !== undefined
-        ? normalizeExecutionPermissionMode(params.permissionMode)
-        : existing.permissionMode;
-    const nextArchivedAt: number | null =
-      params.archived === true
-        ? (existing.archivedAt ?? now)
-        : params.archived === false
-          ? null
-          : (existing.archivedAt ?? null);
+      const nextDisplayName = params.displayName ?? existing.displayName;
+      const nextEngineType = params.engineType ?? existing.engineType;
+      const nextModelId = params.modelId ?? existing.modelId;
+      const nextIsolationMode = params.isolationMode ?? existing.isolationMode;
+      const nextReasoningEffort: ReasoningEffortLevel | undefined =
+        params.reasoningEffort !== undefined
+          ? normalizeReasoningEffort(params.reasoningEffort)
+          : existing.reasoningEffort;
+      const nextPermissionMode: ExecutionPermissionMode | undefined =
+        params.permissionMode !== undefined
+          ? normalizeExecutionPermissionMode(params.permissionMode)
+          : existing.permissionMode;
+      const nextArchivedAt: number | null =
+        params.archived === true
+          ? (existing.archivedAt ?? now)
+          : params.archived === false
+            ? null
+            : (existing.archivedAt ?? null);
 
-    this.conn
-      .prepare(
-        `UPDATE agents
-            SET display_name = ?,
-                engine_type = ?,
-                model_id = ?,
-                isolation_mode = ?,
-                reasoning_effort = ?,
-                permission_mode = ?,
-                archived_at = ?
-          WHERE agent_id = ?`
-      )
-      .run(
-        nextDisplayName,
-        nextEngineType,
-        nextModelId,
-        nextIsolationMode,
-        nextReasoningEffort ?? null,
-        nextPermissionMode ?? null,
-        nextArchivedAt,
-        params.agentId
-      );
+      this.conn
+        .prepare(
+          `UPDATE agents
+              SET display_name = ?,
+                  engine_type = ?,
+                  model_id = ?,
+                  isolation_mode = ?,
+                  reasoning_effort = ?,
+                  permission_mode = ?,
+                  archived_at = ?
+            WHERE agent_id = ?`
+        )
+        .run(
+          nextDisplayName,
+          nextEngineType,
+          nextModelId,
+          nextIsolationMode,
+          nextReasoningEffort ?? null,
+          nextPermissionMode ?? null,
+          nextArchivedAt,
+          params.agentId
+        );
 
-    return this.getAgent(params.agentId);
+      if (nextIsolationMode !== existing.isolationMode) {
+        const effectiveCwd = this.resolveEffectiveWorkspaceCwd(
+          existing.projectId,
+          nextIsolationMode,
+          existing.worktreePath
+        );
+        this.invalidateEngineHandlesForWorkspaceChange(params.agentId, effectiveCwd, now);
+      }
+
+      return this.getAgent(params.agentId);
+    });
   }
 
   deleteAgent(agentId: string): boolean {

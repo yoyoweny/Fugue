@@ -1,5 +1,6 @@
 import type { RuntimeKernelOptions } from '@fugue/core';
 import type {
+  AgentEngineType,
   AgentInstanceSummary,
   CanonicalMessage,
   EventEnvelope,
@@ -115,6 +116,8 @@ export async function executeBridgeRun(
   let finished = false;
   let bridgeFinalStatus: 'completed' | 'aborted' | 'failed' = 'completed';
   let bridgeTokensDelta = 0;
+  let transcriptFinalized = false;
+  let finalizedPreviousEngine: AgentEngineType | undefined;
   const transcript = createBridgeTranscriptAccumulator();
   let retry: { native: NativeRun; failure: BridgeFailure } | undefined;
   const emittedBridgeApprovalResolutions = new Set<string>();
@@ -152,6 +155,16 @@ export async function executeBridgeRun(
   };
 
   await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
+  const finalizeTranscriptOnce = (terminalStatus: BridgeTerminalStatus): void => {
+    if (transcriptFinalized) return;
+    transcriptFinalized = true;
+    finalizedPreviousEngine = finalizeBridgeSessionTranscript({
+      orchestrator: deps.orchestrator, context, engineType, baseTurn, userMessage, transcript,
+      ...(deps.kernelOptions?.artifactDir !== undefined ? { artifactDir: deps.kernelOptions.artifactDir } : {}),
+      terminalStatus, nativeCompleted, bridgeTokensDelta, nowFn: deps.nowFn
+    }).previousEngineType;
+  };
+
   try {
     if (deps.enableBridgeFallbackToNative && !controller.signal.aborted) {
       const failure = await deps.bridges.bridgePreflight(engineType, bridge, controller.signal);
@@ -265,10 +278,9 @@ export async function executeBridgeRun(
           await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
         } else if (payload.type === 'run.paused') {
           endedPaused = true;
+          finalizeTranscriptOnce('paused');
           await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'PAUSED');
-        }
-        await record(persistedPayload, env.timestamp, env.groupId);
-        if (payload.type === 'run.finished') {
+        } else if (payload.type === 'run.finished') {
           finished = true;
           bridgeFinalStatus = payload.status;
           bridgeTokensDelta =
@@ -276,8 +288,12 @@ export async function executeBridgeRun(
             payload.totalUsage.cacheReadTokens +
             payload.totalUsage.cacheWriteTokens +
             payload.totalUsage.outputTokens;
-          break;
+          // Persist canonical transcript BEFORE emitting `run.finished` so synchronous/microtask
+          // observers (e.g. CloudConnector) read the freshly persisted turn without racing.
+          finalizeTranscriptOnce(payload.status);
         }
+        await record(persistedPayload, env.timestamp, env.groupId);
+        if (payload.type === 'run.finished') break;
       }
     }
 
@@ -286,6 +302,7 @@ export async function executeBridgeRun(
       endedPaused = false;
       bridgeFinalStatus = 'aborted';
       if (recordedEvents.length > 0) await ensureUserMessageRecorded();
+      finalizeTranscriptOnce('aborted');
       await record({
         type: 'run.finished',
         status: 'aborted',
@@ -295,6 +312,7 @@ export async function executeBridgeRun(
       // Unexpected bridge stream EOF without a terminal `run.finished` or `run.paused`.
       bridgeFinalStatus = 'failed';
       if (recordedEvents.length > 0) await ensureUserMessageRecorded();
+      finalizeTranscriptOnce('failed');
       await record({
         type: 'run.finished',
         status: 'failed',
@@ -337,21 +355,7 @@ export async function executeBridgeRun(
           : controller.signal.aborted
             ? 'aborted'
             : 'failed';
-      const { previousEngineType } = finalizeBridgeSessionTranscript({
-        orchestrator: deps.orchestrator,
-        context,
-        engineType,
-        baseTurn,
-        userMessage,
-        transcript,
-        ...(deps.kernelOptions?.artifactDir !== undefined
-          ? { artifactDir: deps.kernelOptions.artifactDir }
-          : {}),
-        terminalStatus: effectiveTerminalStatus,
-        nativeCompleted,
-        bridgeTokensDelta,
-        nowFn: deps.nowFn
-      });
+      finalizeTranscriptOnce(effectiveTerminalStatus);
       if (effectiveTerminalStatus === 'completed' && session.messages.length > 0) {
         const activePlan = deps.orchestrator.store.getAgentPlan(agent.agentId);
         await updateDeterministicStateCard({
@@ -362,7 +366,9 @@ export async function executeBridgeRun(
           anchors: deps.anchors,
           ...(activePlan !== undefined ? { activePlan } : {}),
           currentEngineType: engineType,
-          ...(previousEngineType !== undefined ? { previousEngineType } : {}),
+          ...(finalizedPreviousEngine !== undefined
+            ? { previousEngineType: finalizedPreviousEngine }
+            : {}),
           ...(agent.modelId ? { currentModelId: agent.modelId } : {}),
           now: deps.nowFn()
         }).catch(() => {});

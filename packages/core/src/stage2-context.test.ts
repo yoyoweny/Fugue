@@ -1165,4 +1165,107 @@ describe('Stage 2 Four-Tier Anti-Drift Context Engine & PostToolVerificationHook
       rmSync(tempArtifactDir, { recursive: true, force: true });
     }
   });
+
+  it('P1-5: post-restart auto-compaction with empty SessionProjectionCache preserves prior Gen-2 StateCard generations & slots', async () => {
+    const tightModel: ModelProfile = {
+      id: 'tight-restart-model',
+      displayName: 'Tight Restart Model',
+      provider: 'openai-compat',
+      dialect: 'openai-standard',
+      maxContextWindow: 1_200,
+      effectiveContextLimit: 1_200,
+      maxOutputTokens: 200,
+      capabilities: { tools: true, thinking: false, vision: false, promptCaching: false }
+    };
+
+    const persistedGen2Card: AnchoredStateCard = {
+      compactionGeneration: 2,
+      coveredThroughTurn: 3,
+      topicCue: 'Prior Gen-2 topic',
+      slot1_goalAndHardConstraintsRef: ['Ship restart-safe compaction'],
+      slot2_architecturalConsensus: ['Locked Gen-2 architectural consensus'],
+      slot3_modifiedFilesLedger: [
+        {
+          path: 'packages/core/src/kernel/compaction-driver.ts',
+          symbolsChanged: ['prepareTurnContextProjection'],
+          changeSummary: 'Separated persistedStateCard from baseUnscopedStateCard'
+        }
+      ],
+      slot4_ruledOutHypothesesAndFixes: [
+        {
+          issue: 'Gen-2 stale cache bug',
+          failedAttempt: 'Dropped covered card on restart',
+          rootCauseOrResolution: 'Pass persistedStateCard as previousCard'
+        }
+      ],
+      slot5_keyUserDirectivesVerbatim: ['Never drop prior compaction generations'],
+      slot6_currentActiveFocus: 'Post-restart recovery',
+      slot7_pendingNextSteps: ['Run Gen-3 compaction']
+    };
+
+    const anchors = new InMemoryStage2AnchorStore([]);
+    await anchors.saveStateCard('proj_restart', 'sess_restart', persistedGen2Card);
+
+    const priorMessages: CanonicalMessage[] = Array.from({ length: 8 }, (_, idx) => ({
+      id: `restart_msg_${idx}`,
+      role: idx % 2 === 0 ? 'user' : 'assistant',
+      turnIndex: Math.floor(idx / 2) + 1,
+      createdAt: 1_000 + idx * 10,
+      blocks: [
+        {
+          type: 'text',
+          text: `Historical turn ${idx + 1}: ${'Detailed engineering discussion payload '.repeat(22)}`
+        }
+      ]
+    }));
+
+    const provider: ModelProviderAdapter = {
+      family: 'openai-compat',
+      async *streamInference(): AsyncIterable<ProviderStreamChunk> {
+        yield { type: 'text_delta', delta: 'Compacted cleanly after restart.' };
+        yield {
+          type: 'usage',
+          usage: { inputTokens: 150, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 20 }
+        };
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    };
+
+    // Fresh kernel with brand-new empty SessionProjectionCache simulating daemon restart
+    const kernel = new NativeRuntimeKernel({
+      provider,
+      tools: [],
+      trace: new InMemoryStage2Trace(),
+      anchors
+    });
+
+    const events: EventEnvelope[] = [];
+    for await (const env of kernel.runTurnLoop({
+      projectId: 'proj_restart',
+      agentId: 'agent_restart',
+      runId: 'run_restart_1',
+      sessionId: 'sess_restart',
+      workspaceRoot: '/workspace/restart-demo',
+      model: tightModel,
+      initialMessages: priorMessages,
+      userPrompt: 'Continue post-restart task and trigger auto-compaction cleanly.'
+    })) {
+      events.push(env);
+    }
+
+    const compactedEv = events.find((e) => e.payload.type === 'context.compacted');
+    expect(compactedEv?.payload.type).toBe('context.compacted');
+    if (compactedEv?.payload.type === 'context.compacted') {
+      expect(compactedEv.payload.previousStateCard?.compactionGeneration).toBe(2);
+      expect(compactedEv.payload.stateCard.compactionGeneration).toBe(3);
+      expect(compactedEv.payload.stateCard.slot2_architecturalConsensus).toContain(
+        'Locked Gen-2 architectural consensus'
+      );
+      expect(
+        compactedEv.payload.stateCard.slot4_ruledOutHypothesesAndFixes.some(
+          (e) => e.issue === 'Gen-2 stale cache bug'
+        )
+      ).toBe(true);
+    }
+  });
 });

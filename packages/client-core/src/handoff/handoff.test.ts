@@ -399,4 +399,53 @@ describe('@fugue/client-core cross-engine handoff & projection engine', () => {
     expect(nanDelta.handoffMode).toBe('delta_catchup');
     expect(nanDelta.recentTurnCount).toBe(2);
   });
+
+  it('P0-2 + P2-2: scrubs multi-path Windows sentences without leaking usernames or corrupting URLs, guards NaN maxBytes, and sorts custom engines by UTF-16 code units', () => {
+    const twoUsers = 'Check C:\\Users\\Alice and C:\\Users\\Bob\\src\\app.ts';
+    const semiSentence = 'Home C:\\Users\\Alice; see src/app.ts';
+    const urlSentence = 'Home C:\\Users\\Alice docs https://example.com/api';
+    const spacedUser = 'See C:\\Users\\John Doe\\my repo\\src\\app.ts';
+    const quotedThreeWord = 'Open "C:\\Users\\John A. Doe\\my repo\\src\\app.ts" now';
+
+    const scrubbedTwo = scrubPersonalPathsInText(twoUsers);
+    expect(scrubbedTwo).toBe('Check ~ and src/app.ts');
+    expect(scrubbedTwo).not.toContain('Alice');
+    expect(scrubbedTwo).not.toContain('Bob');
+
+    expect(scrubPersonalPathsInText(semiSentence)).toBe('Home ~; see src/app.ts');
+    expect(scrubPersonalPathsInText(urlSentence)).toBe('Home ~ docs https://example.com/api');
+    expect(scrubPersonalPathsInText(spacedUser)).toBe('See my repo/src/app.ts');
+    expect(scrubPersonalPathsInText(spacedUser, 'C:\\Users\\John Doe\\my repo')).toBe(
+      'See src/app.ts'
+    );
+    expect(scrubPersonalPathsInText(quotedThreeWord)).toBe('Open "my repo/src/app.ts" now');
+    expect(scrubPersonalPathsInText(quotedThreeWord, 'C:\\Users\\John A. Doe\\my repo')).toBe(
+      'Open "src/app.ts" now'
+    );
+
+    // P2-2: NaN / Infinity maxBytes safely falls back to 16 KB instead of collapsing
+    const card: AnchoredStateCard = {
+      compactionGeneration: 1,
+      slot1_goalAndHardConstraintsRef: ['Keep card valid'],
+      slot2_architecturalConsensus: [],
+      slot3_modifiedFilesLedger: [],
+      slot4_ruledOutHypothesesAndFixes: [],
+      slot5_keyUserDirectivesVerbatim: [],
+      slot6_currentActiveFocus: 'Testing NaN maxBytes guard',
+      slot7_pendingNextSteps: []
+    };
+    const nanSerialized = serializeStateCardJson(card, { maxBytes: Number.NaN });
+    expect(nanSerialized.byteLength).toBeGreaterThan(0);
+    expect(nanSerialized.byteLength).toBeLessThanOrEqual(MAX_STATE_CARD_UTF8_BYTES);
+    expect(nanSerialized.card.slot6_currentActiveFocus).toBe('Testing NaN maxBytes guard');
+
+    // P2-2: Custom ACP tie-break uses UTF-16 code-unit order ('Z-win' < 'a-mac')
+    const picked = pickDefaultReadyEngine({
+      acpAgents: [
+        { engineType: 'acp:custom:a-mac', enabled: true, available: true },
+        { engineType: 'acp:custom:Z-win', enabled: true, available: true }
+      ]
+    });
+    expect(picked?.engineType).toBe('acp:custom:Z-win');
+  });
 });

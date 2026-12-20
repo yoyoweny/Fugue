@@ -1,4 +1,5 @@
 import type {
+  CloudSyncItemKind,
   CloudSyncItemRecord,
   EmbeddingProviderConfig,
   ExecutionPermissionPolicy,
@@ -33,11 +34,23 @@ export interface DeltaApplyItemsContext {
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => void;
 }
 
+const IMPLEMENTED_REMOTE_ITEM_KINDS = new Set<CloudSyncItemKind>([
+  'provider',
+  'model',
+  'skill',
+  'memory',
+  'preference',
+  'conversation_meta'
+]);
+
 export async function applyIncomingLwwItem(
   ctx: DeltaApplyItemsContext,
   record: CloudSyncItemRecord,
   payload: unknown
 ): Promise<void> {
+  if (!IMPLEMENTED_REMOTE_ITEM_KINDS.has(record.itemKind)) {
+    return;
+  }
   const meta = ctx.stateStore.current;
   const composite = itemCompositeKey(record.itemKind, record.itemKey);
   const incomingStamp: LwwVersionStamp = {

@@ -132,17 +132,42 @@ export function observeLocalStandaloneConversationEvent(
       if (!agent) {
         return;
       }
-      const stripped = stripCanonicalMessagesForSync(
-        ctx.orchestrator.store.listAgentMessages(agent.agentId)
+      const runMessages = ctx.orchestrator.store
+        .listAgentMessagesWithMeta(agent.agentId)
+        .filter(
+          (entry) =>
+            entry.runId === envelope.runId ||
+            entry.message.id.startsWith(`${envelope.runId}_msg_`)
+        )
+        .map((entry) => entry.message);
+      const strippedRunAssistants = stripCanonicalMessagesForSync(runMessages).filter(
+        (m) => m.role === 'assistant'
       );
-      const lastAssistant = [...stripped].reverse().find((m) => m.role === 'assistant');
-      const cleanText = lastAssistant?.text ?? tracked?.text.trim() ?? '';
-      if (!cleanText) {
+
+      const toStage =
+        strippedRunAssistants.length > 0
+          ? strippedRunAssistants.map((m) => ({
+              messageId: m.messageId,
+              text: m.text,
+              originEngineType: m.originEngineType ?? agent.engineType,
+              originModelId: m.originModelId ?? agent.modelId
+            }))
+          : tracked?.text.trim()
+            ? [
+                {
+                  messageId: `${envelope.runId}_assistant_result`,
+                  text: tracked.text.trim(),
+                  originEngineType: agent.engineType,
+                  originModelId: agent.modelId
+                }
+              ]
+            : [];
+
+      if (toStage.length === 0) {
         return;
       }
-      const messageId = lastAssistant?.messageId ?? `${envelope.runId}_assistant_result`;
-      const ts = ctx.stateStore.nextCalibratedTimestampMs();
 
+      const ts = ctx.stateStore.nextCalibratedTimestampMs();
       const metaPayload = captureConversationMetaPayload(ctx.orchestrator, agent);
       if (metaPayload) {
         stageItemIfChanged(
@@ -154,27 +179,29 @@ export function observeLocalStandaloneConversationEvent(
           { explicitTsMs: ts }
         );
       }
-      const originEngineType = lastAssistant?.originEngineType ?? agent.engineType;
-      const originModelId = lastAssistant?.originModelId ?? agent.modelId;
-      const assistantSyncPayload: SyncedConversationMessagePayload = {
-        messageId,
-        conversationId: agent.agentId,
-        role: 'assistant',
-        text: cleanText,
-        modelId: originModelId,
-        originEngineType,
-        originModelId,
-        calibratedTsMs: ts,
-        sourceDeviceId: meta.deviceId
-      };
-      stageConversationEvent(ctx.stateStore, ctx.outbox, {
-        eventId: messageId,
-        conversationId: agent.agentId,
-        eventType: 'message.assistant_result',
-        calibratedTsMs: ts,
-        deviceId: meta.deviceId,
-        payload: assistantSyncPayload
-      });
+
+      for (const item of toStage) {
+        const eventTs = ctx.stateStore.nextCalibratedTimestampMs();
+        const assistantSyncPayload: SyncedConversationMessagePayload = {
+          messageId: item.messageId,
+          conversationId: agent.agentId,
+          role: 'assistant',
+          text: item.text,
+          modelId: item.originModelId,
+          originEngineType: item.originEngineType,
+          originModelId: item.originModelId,
+          calibratedTsMs: eventTs,
+          sourceDeviceId: meta.deviceId
+        };
+        stageConversationEvent(ctx.stateStore, ctx.outbox, {
+          eventId: item.messageId,
+          conversationId: agent.agentId,
+          eventType: 'message.assistant_result',
+          calibratedTsMs: eventTs,
+          deviceId: meta.deviceId,
+          payload: assistantSyncPayload
+        });
+      }
 
       ctx.flushRealtimeOutboxIfUnlocked();
     });

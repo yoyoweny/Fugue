@@ -201,7 +201,7 @@ export class EngineHandlesRepo {
    * forcing a fresh `full_projection` while preserving model/config preferences.
    */
   invalidateAfterTurn(agentId: string, maxValidTurn: number, now = Date.now()): number {
-    const safeTurn = Math.max(0, Math.floor(maxValidTurn));
+    const safeTurn = Number.isFinite(maxValidTurn) ? Math.max(0, Math.floor(maxValidTurn)) : 0;
     const res = this.conn
       .prepare(
         `UPDATE session_engine_handles
@@ -229,7 +229,7 @@ export class EngineHandlesRepo {
     cloudSeq: number,
     now = Date.now()
   ): boolean {
-    const safeSeq = Math.max(0, Math.floor(cloudSeq));
+    const safeSeq = Number.isFinite(cloudSeq) ? Math.max(0, Math.floor(cloudSeq)) : 0;
     const res = this.conn
       .prepare(
         `UPDATE session_engine_handles

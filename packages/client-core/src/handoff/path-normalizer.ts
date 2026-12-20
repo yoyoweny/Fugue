@@ -14,12 +14,25 @@ const LINUX_USER_HOME_RE = /^\/home\/[^/]+(?:\/|$)/i;
 const UNC_SHARE_PREFIX_RE = /^\/\/[^/]+\/[^/]+(?:\/|$)/;
 
 const FREE_TEXT_FILE_URI_RE = /file:\/\/(?:localhost)?\/[^\s"'`<>|)\],;]+/gi;
-const FREE_TEXT_WIN_EXT_UNC_RE = /\\\\[?.]\\UNC\\[^\\/\s"'`<>|]+\\[^\\/\s"'`<>|]+(?:\\[^\s"'`<>|)\],;]*)?/gi;
-const FREE_TEXT_UNC_RE = /(?<!:)\\\\[^\\/\s"'`<>|.?][^\\/\s"'`<>|]*\\[^\\/\s"'`<>|]+(?:\\[^\s"'`<>|)\],;]*)?/g;
-const FREE_TEXT_WIN_USER_WITH_CHILD_RE =
-  /(?:\\\\[?.]\\)?[A-Za-z]:[\\/]+Users[\\/]+[^\\/\r\n"'`<>|]+[\\/]+([^\s"'`<>|)\],;]*)/gi;
+const FREE_TEXT_QUOTED_PATH_RE = /(["'`])([^\r\n"'`]+)\1/g;
+const QUOTED_PATH_PREFIX_RE =
+  /^(?:file:\/\/(?:localhost)?\/|\\\\[?.]\\|\\\\[^\\/\s]+\\[^\\/\s]+|[A-Za-z]:[\\/]|\/(?:private\/)?Users\/|\/home\/)/i;
+const QUOTED_MULTI_PATH_OR_URL_RE =
+  /(?:https?:\/\/|;|\s(?:[A-Za-z]:[\\/]|\\\\[?.]\\|file:\/\/|\/(?:private\/)?Users\/|\/home\/))/i;
+const FREE_TEXT_WIN_EXT_UNC_RE =
+  /\\\\[?.]\\UNC\\[^\\/\s"'`<>|]+\\[^\\/\s"'`<>|]+(?:\\[^\s"'`<>|)\],;]*)?/gi;
+const FREE_TEXT_UNC_RE =
+  /(?<!:)\\\\[^\\/\s"'`<>|.?][^\\/\s"'`<>|]*\\[^\\/\s"'`<>|]+(?:\\[^\s"'`<>|)\],;]*)?/g;
+const WIN_BACKSLASH_CHILD_PATTERN =
+  '(?:[^\\s\\\\/:;,?!*"\'`<>|()\\[\\]{}]+(?: (?!(?:and|or|to|in|at|on|for|from|with|see|via|by|of|the)\\b)[^\\s\\\\/:;,?!*"\'`<>|()\\[\\]{}]+){0,2}\\\\+)*[^\\s"\'`<>|)\\],;]*';
+const FREE_TEXT_WIN_BACKSLASH_USER_WITH_CHILD_RE = new RegExp(
+  `(?:\\\\\\\\[?.]\\\\)?[A-Za-z]:\\\\+Users\\\\+(?:[^\\s\\\\/:;,?!*"'\`<>|()\\[\\]{}]+(?: (?!(?:and|or|to|in|at|on|for|from|with|see|via|by|of|the|docs?)\\b)[^\\s\\\\/:;,?!*"'\`<>|()\\[\\]{}]+)?)\\\\+(${WIN_BACKSLASH_CHILD_PATTERN})`,
+  'gi'
+);
+const FREE_TEXT_WIN_SLASH_USER_WITH_CHILD_RE =
+  /(?:\/\/[?.]\/)?[A-Za-z]:\/+Users\/+[^\s\\/:;,?!*"'`<>|()[\]{}]+\/+([^\s"'`<>|)\],;]*)/gi;
 const FREE_TEXT_WIN_USER_BARE_RE =
-  /(?:\\\\[?.]\\)?[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'`<>|)\],;]+/gi;
+  /(?:\\\\[?.]\\|\/\/[?.]\/)?[A-Za-z]:[\\/]+Users[\\/]+[^\s\\/:;,?!*"'`<>|()[\]{}]+/gi;
 const FREE_TEXT_WIN_DRIVE_PATH_RE =
   /(?:\\\\[?.]\\)?\b[A-Za-z]:[\\/]+([^\s"'`<>|)\],;]*)/g;
 const FREE_TEXT_POSIX_USER_WITH_CHILD_RE =
@@ -255,7 +268,15 @@ export function scrubPersonalPathsInText(text: string, workspaceRoot?: string): 
   if (!text) {
     return '';
   }
-  let result = text.replace(FREE_TEXT_FILE_URI_RE, (match) => {
+  let result = text.replace(FREE_TEXT_QUOTED_PATH_RE, (full, quote: string, inner: string) => {
+    const trimmed = inner.trim();
+    if (!QUOTED_PATH_PREFIX_RE.test(trimmed) || QUOTED_MULTI_PATH_OR_URL_RE.test(trimmed)) {
+      return full;
+    }
+    const rel = normalizeRepoRelativePosixPath(trimmed, workspaceRoot);
+    return `${quote}${rel === '.' ? '~' : rel}${quote}`;
+  });
+  result = result.replace(FREE_TEXT_FILE_URI_RE, (match) => {
     const { core, trailing } = splitTrailingSentencePunct(match);
     const rel = normalizeRepoRelativePosixPath(core, workspaceRoot);
     return `${rel === '.' ? '~' : rel}${trailing}`;
@@ -274,7 +295,7 @@ export function scrubPersonalPathsInText(text: string, workspaceRoot?: string): 
       );
       if (escapedWin !== escapedPosix) {
         result = result.replace(
-          new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedWin}[\\\\/]([^\\s"'` + '`' + `<>|)\\],;]*)`, flags),
+          new RegExp(`(?:\\\\\\\\[?.]\\\\)?${escapedWin}\\\\+(${WIN_BACKSLASH_CHILD_PATTERN})`, flags),
           (_m, rest: string) => normalizeInlinePosixRemainder(rest)
         );
       }
@@ -295,7 +316,10 @@ export function scrubPersonalPathsInText(text: string, workspaceRoot?: string): 
     const rel = normalizeRepoRelativePosixPath(core, workspaceRoot);
     return `${rel === '.' ? '~' : rel}${trailing}`;
   });
-  result = result.replace(FREE_TEXT_WIN_USER_WITH_CHILD_RE, (_m, rest: string) =>
+  result = result.replace(FREE_TEXT_WIN_BACKSLASH_USER_WITH_CHILD_RE, (_m, rest: string) =>
+    rest ? normalizeInlinePosixRemainder(rest) : '~'
+  );
+  result = result.replace(FREE_TEXT_WIN_SLASH_USER_WITH_CHILD_RE, (_m, rest: string) =>
     rest ? normalizeInlinePosixRemainder(rest) : '~'
   );
   result = result.replace(FREE_TEXT_WIN_USER_BARE_RE, (match) => {

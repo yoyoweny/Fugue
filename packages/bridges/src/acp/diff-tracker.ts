@@ -109,15 +109,42 @@ export interface ExtractedAcpToolOutput {
   fileDiffs: ExtractedAcpFileDiff[];
 }
 
-export function extractToolOutputPreview(update: Record<string, unknown>): ExtractedAcpToolOutput {
-  let filePath: string | undefined;
-  const fileDiffs: ExtractedAcpFileDiff[] = [];
-  const textParts: string[] = [];
+export interface AcpToolOutputAccumulator {
+  textChunks: string[];
+  totalTextChars: number;
+  filePath?: string;
+  fileDiffs: ExtractedAcpFileDiff[];
+  seenDiffKeys: Set<string>;
+  rawOutput?: unknown;
+}
 
+export function createAcpToolOutputAccumulator(): AcpToolOutputAccumulator {
+  return {
+    textChunks: [],
+    totalTextChars: 0,
+    fileDiffs: [],
+    seenDiffKeys: new Set<string>()
+  };
+}
+
+function appendCappedTextChunk(acc: AcpToolOutputAccumulator, text: string): void {
+  if (!text || acc.totalTextChars >= MAX_ACP_FULL_OUTPUT_CHARS) {
+    return;
+  }
+  const remaining = MAX_ACP_FULL_OUTPUT_CHARS - acc.totalTextChars;
+  const slice = text.length > remaining ? text.slice(0, remaining) : text;
+  acc.textChunks.push(slice);
+  acc.totalTextChars += slice.length;
+}
+
+export function appendAcpToolUpdatePayload(
+  acc: AcpToolOutputAccumulator,
+  update: Record<string, unknown>
+): void {
   if (Array.isArray(update['locations'])) {
     const firstLoc = update['locations'][0];
-    if (isRecord(firstLoc) && typeof firstLoc['path'] === 'string') {
-      filePath = firstLoc['path'];
+    if (isRecord(firstLoc) && typeof firstLoc['path'] === 'string' && !acc.filePath) {
+      acc.filePath = firstLoc['path'];
     }
   }
 
@@ -126,58 +153,72 @@ export function extractToolOutputPreview(update: Record<string, unknown>): Extra
       if (!isRecord(item)) continue;
       if (item['type'] === 'diff' && typeof item['path'] === 'string') {
         const diffPath = item['path'];
-        filePath = filePath ?? diffPath;
+        acc.filePath = acc.filePath ?? diffPath;
         const oldText = typeof item['oldText'] === 'string' ? item['oldText'] : '';
         const newText = typeof item['newText'] === 'string' ? item['newText'] : '';
+        let diffText = '';
         if (oldText.length > 0 || newText.length > 0) {
           const oldLines = oldText.length > 0 ? oldText.split(/\r?\n/).map((l) => `-${l}`).join('\n') : '';
           const newLines = newText.length > 0 ? newText.split(/\r?\n/).map((l) => `+${l}`).join('\n') : '';
           const body = [oldLines, newLines].filter((s) => s.length > 0).join('\n');
-          fileDiffs.push({
-            path: diffPath,
-            diff: `--- ${diffPath}\n+++ ${diffPath}\n${body}`
-          });
-        } else {
-          fileDiffs.push({ path: diffPath, diff: '' });
+          diffText = `--- ${diffPath}\n+++ ${diffPath}\n${body}`;
+        }
+        const dedupKey = `${diffPath}\0${diffText}`;
+        if (!acc.seenDiffKeys.has(dedupKey)) {
+          acc.seenDiffKeys.add(dedupKey);
+          acc.fileDiffs.push({ path: diffPath, diff: diffText });
         }
       } else if (item['type'] === 'content' && item['content'] !== undefined) {
         const t = extractAcpTextFromBlock(item['content']);
-        if (t.length > 0) textParts.push(t);
+        if (t.length > 0) appendCappedTextChunk(acc, t);
       } else if (typeof item['text'] === 'string' && item['text'].length > 0) {
-        textParts.push(item['text']);
+        appendCappedTextChunk(acc, item['text']);
       }
     }
   }
 
-  if (textParts.length === 0 && update['rawOutput'] !== undefined) {
-    const raw = update['rawOutput'];
+  if (update['rawOutput'] !== undefined) {
+    acc.rawOutput = update['rawOutput'];
+  }
+}
+
+export function finalizeAcpToolOutput(acc: AcpToolOutputAccumulator): ExtractedAcpToolOutput {
+  const parts = [...acc.textChunks];
+  if (parts.length === 0 && acc.rawOutput !== undefined) {
+    const raw = acc.rawOutput;
     if (typeof raw === 'string') {
-      textParts.push(raw);
+      parts.push(raw);
     } else {
       try {
-        textParts.push(JSON.stringify(raw));
+        parts.push(JSON.stringify(raw));
       } catch {
-        textParts.push(String(raw));
+        parts.push(String(raw));
       }
     }
   }
 
-  const joined = textParts.join('\n');
+  const joined = parts.join('\n');
   const fullOutput =
     joined.length > MAX_ACP_FULL_OUTPUT_CHARS
       ? joined.slice(0, MAX_ACP_FULL_OUTPUT_CHARS)
       : joined;
-  const nonEmptyDiffs = fileDiffs.map((d) => d.diff).filter((d) => d.length > 0);
+  const nonEmptyDiffs = acc.fileDiffs.map((d) => d.diff).filter((d) => d.length > 0);
   const diffPreview =
     nonEmptyDiffs.length > 0 ? truncatePreview(nonEmptyDiffs.join('\n\n'), 1_600) : undefined;
 
   return {
     preview: truncatePreview(fullOutput, 400),
     fullOutput,
-    fileDiffs,
-    ...(filePath !== undefined ? { filePath } : {}),
+    fileDiffs: [...acc.fileDiffs],
+    ...(acc.filePath !== undefined ? { filePath: acc.filePath } : {}),
     ...(diffPreview !== undefined ? { diffPreview } : {})
   };
+}
+
+export function extractToolOutputPreview(update: Record<string, unknown>): ExtractedAcpToolOutput {
+  const acc = createAcpToolOutputAccumulator();
+  appendAcpToolUpdatePayload(acc, update);
+  return finalizeAcpToolOutput(acc);
 }
 
 export async function handleAcpFsReadTextFile(

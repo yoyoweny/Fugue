@@ -187,7 +187,7 @@ export function pickDefaultReadyEngine(
 
   const customReady = readyAcp
     .filter((a) => !DEFAULT_ACP_ENGINE_PRIORITY.includes(a.engineType))
-    .sort((a, b) => a.engineType.localeCompare(b.engineType));
+    .sort((a, b) => (a.engineType === b.engineType ? 0 : a.engineType > b.engineType ? 1 : -1));
   if (customReady[0]) {
     const firstCustom = customReady[0];
     const modelId = firstCustom.defaultModel?.trim();

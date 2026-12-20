@@ -12,7 +12,11 @@ import {
 } from './delta-apply-events.js';
 import { applyIncomingLwwItem, type DeltaApplyItemsContext } from './delta-apply-items.js';
 import type { DeltaOutboxBuffers } from './delta-local-diff.js';
-import { decryptE2eeEnvelope, encryptE2eeEnvelope } from './e2ee-helpers.js';
+import {
+  compareLwwTimestamps,
+  decryptE2eeEnvelope,
+  encryptE2eeEnvelope
+} from './e2ee-helpers.js';
 import type { CloudHttpClient } from './http-client.js';
 import type { CloudStateStore } from './state-store.js';
 import { itemCompositeKey, type UnlockedE2eeState } from './types.js';
@@ -91,14 +95,11 @@ export async function decryptAndApplyDeltaBatch(
     await applyIncomingLwwItem(ctx.applyItemsCtx, record, payload);
   }
 
-  // Pass 3: Sort conversation events by `(calibratedTsMs, deviceId, seq)` and apply idempotently.
+  // Pass 3: Sort conversation events by locale-independent `(calibratedTsMs, deviceId, seq)` and apply idempotently.
   const orderedEvents = [...decryptedEvents].sort((a, b) => {
-    if (a.record.calibratedTsMs !== b.record.calibratedTsMs) {
-      return a.record.calibratedTsMs - b.record.calibratedTsMs;
-    }
-    const devCmp = a.record.deviceId.localeCompare(b.record.deviceId);
-    if (devCmp !== 0) {
-      return devCmp;
+    const lwwCmp = compareLwwTimestamps(a.record, b.record);
+    if (lwwCmp !== 0) {
+      return lwwCmp;
     }
     return a.record.seq - b.record.seq;
   });
