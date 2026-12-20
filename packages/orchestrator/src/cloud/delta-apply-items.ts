@@ -59,24 +59,14 @@ type RemoteItemApplyOutcome =
   | { applied: false; retryable: boolean };
 
 function isCloudAbortError(err: unknown): boolean {
-  return err instanceof Error && (
-    err.message.includes('CLOUD_CLOSED') ||
-    err.message.includes('E2EE_LOCKED') ||
-    err.message.includes('CLOUD_AUTH_ABORTED')
-  );
+  return err instanceof Error && (err.message.includes('CLOUD_CLOSED') || err.message.includes('E2EE_LOCKED') || err.message.includes('CLOUD_AUTH_ABORTED'));
 }
 
 function commitRemoteLwwMetadata(
-  ctx: DeltaApplyItemsContext,
-  composite: string,
-  incomingStamp: LwwVersionStamp,
-  deleted: boolean,
-  digest: string,
-  pendingLocal: PendingOutboxItemEntry | undefined
+  ctx: DeltaApplyItemsContext, composite: string, incomingStamp: LwwVersionStamp,
+  deleted: boolean, digest: string, pendingLocal: PendingOutboxItemEntry | undefined
 ): void {
-  if (pendingLocal && ctx.pendingItemOutbox.get(composite) === pendingLocal) {
-    ctx.pendingItemOutbox.delete(composite);
-  }
+  if (pendingLocal && ctx.pendingItemOutbox.get(composite) === pendingLocal) ctx.pendingItemOutbox.delete(composite);
   const liveMeta = ctx.stateStore.current;
   const latestStamp = Object.hasOwn(liveMeta.itemVersions, composite) ? liveMeta.itemVersions[composite] : undefined;
   if (!latestStamp || compareLwwTimestamps(incomingStamp, latestStamp) > 0) {
@@ -87,14 +77,7 @@ function commitRemoteLwwMetadata(
 }
 
 const IMPLEMENTED_REMOTE_ITEM_KINDS = new Set<CloudSyncItemKind>([
-  'provider',
-  'model',
-  'skill',
-  'memory',
-  'preference',
-  'conversation_meta',
-  'conversation_state',
-  'conversation_plan'
+  'provider', 'model', 'skill', 'memory', 'preference', 'conversation_meta', 'conversation_state', 'conversation_plan'
 ]);
 
 export async function applyIncomingLwwItem(
@@ -143,26 +126,16 @@ export async function applyIncomingLwwItem(
   };
   if (
     record.itemKind === 'conversation_state' &&
-    !shouldAcceptConversationStateTimestamp(ctx.stateStore, normalizedItemKey, incomingStamp)
+    !shouldAcceptConversationStateTimestamp(ctx.stateStore, normalizedItemKey, incomingStamp, ctx.pendingItemOutbox)
   ) {
     return;
   }
 
   const localStamp = meta.itemVersions[composite];
-  if (localStamp && compareLwwTimestamps(incomingStamp, localStamp) <= 0) {
-    return;
-  }
+  if (localStamp && compareLwwTimestamps(incomingStamp, localStamp) <= 0) return;
 
   const pendingLocal = ctx.pendingItemOutbox.get(composite);
-  if (pendingLocal) {
-    const pendingStamp: LwwVersionStamp = {
-      calibratedTsMs: pendingLocal.calibratedTsMs,
-      deviceId: pendingLocal.deviceId
-    };
-    if (compareLwwTimestamps(incomingStamp, pendingStamp) <= 0) {
-      return;
-    }
-  }
+  if (pendingLocal && compareLwwTimestamps(incomingStamp, { calibratedTsMs: pendingLocal.calibratedTsMs, deviceId: pendingLocal.deviceId }) <= 0) return;
 
   // For `conversation_state`, delegate LWW metadata updates to `applyRemoteConversationStateItem`
   // so cross-granularity whole/section/tombstone clocks stay monotonic and never poison each other.
@@ -195,6 +168,11 @@ export async function applyIncomingLwwItem(
 
   if (record.deviceId === meta.deviceId) {
     commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, computePayloadDigest(payload), pendingLocal);
+    if (record.itemKind === 'conversation_meta') {
+      const liveMeta = ctx.stateStore.current;
+      if (deleted) liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter((id) => id !== normalizedItemKey);
+      else if (!liveMeta.syncedConversationIds.includes(normalizedItemKey)) liveMeta.syncedConversationIds.push(normalizedItemKey);
+    }
     return;
   }
 

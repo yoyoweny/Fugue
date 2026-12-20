@@ -305,23 +305,54 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
     }
   }
 
+  const liveMeta = stateStore.current;
+  const syncedConvSet = new Set(liveMeta.syncedConversationIds);
+  for (let i = outbox.pendingEventOutbox.length - 1; i >= 0; i -= 1) {
+    const ev = outbox.pendingEventOutbox[i]!;
+    if (ev.eventType !== 'conversation.deleted' && !activeConvIds.has(ev.conversationId)) {
+      outbox.pendingEventOutbox.splice(i, 1);
+      outbox.pendingOutboxEventIds.delete(ev.eventId);
+    }
+  }
+  const ackedDeletedConvIds = new Set<string>(
+    liveMeta.syncedConversationIds.filter((id) => !activeConvIds.has(id))
+  );
+  for (const [composite, entry] of [...outbox.pendingItemOutbox.entries()]) {
+    let convId: string | undefined;
+    if (entry.itemKind === 'conversation_meta') convId = entry.itemKey;
+    else if (entry.itemKind === 'conversation_state') {
+      const raw = entry.itemKey.startsWith('card:') ? entry.itemKey.slice('card:'.length) : entry.itemKey;
+      convId = raw.split(':')[0];
+    } else if (entry.itemKind === 'conversation_plan') {
+      convId = entry.itemKey.startsWith('plan:') ? entry.itemKey.slice('plan:'.length) : entry.itemKey;
+    }
+    if (!convId || activeConvIds.has(convId)) continue;
+    const wasAcked =
+      syncedConvSet.has(convId) ||
+      Object.hasOwn(liveMeta.itemDigests, composite) ||
+      Object.hasOwn(liveMeta.itemVersions, composite);
+    if (!wasAcked) {
+      outbox.pendingItemOutbox.delete(composite);
+    } else {
+      ackedDeletedConvIds.add(convId);
+    }
+  }
+
   const deviceId = stateStore.getDeviceId();
-  for (const prevConvId of [...stateStore.current.syncedConversationIds]) {
-    if (!activeConvIds.has(prevConvId)) {
-      const delTs = stateStore.nextCalibratedTimestampMs();
-      stageItemIfChanged(stateStore, outbox, 'conversation_meta', prevConvId, { conversationId: prevConvId, deleted: true }, { deleted: true, explicitTsMs: delTs });
-      stageItemIfChanged(stateStore, outbox, 'conversation_state', `card:${prevConvId}`, { conversationId: prevConvId, deleted: true }, { deleted: true, explicitTsMs: delTs });
-      stageItemIfChanged(stateStore, outbox, 'conversation_plan', `plan:${prevConvId}`, { conversationId: prevConvId, deleted: true }, { deleted: true, explicitTsMs: delTs });
-      const alreadyQueuedDelete = outbox.pendingEventOutbox.some(
-        (ev) => ev.conversationId === prevConvId && ev.eventType === 'conversation.deleted'
-      );
-      if (!alreadyQueuedDelete) {
-        stageConversationEvent(stateStore, outbox, {
-          eventId: `conv_del_${prevConvId}_${delTs}`, conversationId: prevConvId,
-          eventType: 'conversation.deleted', calibratedTsMs: delTs, deviceId,
-          payload: { conversationId: prevConvId, calibratedTsMs: delTs }
-        });
-      }
+  for (const prevConvId of ackedDeletedConvIds) {
+    const delTs = stateStore.nextCalibratedTimestampMs();
+    stageItemIfChanged(stateStore, outbox, 'conversation_meta', prevConvId, { conversationId: prevConvId, deleted: true }, { deleted: true, explicitTsMs: delTs });
+    stageItemIfChanged(stateStore, outbox, 'conversation_state', `card:${prevConvId}`, { conversationId: prevConvId, deleted: true }, { deleted: true, explicitTsMs: delTs });
+    stageItemIfChanged(stateStore, outbox, 'conversation_plan', `plan:${prevConvId}`, { conversationId: prevConvId, deleted: true }, { deleted: true, explicitTsMs: delTs });
+    const alreadyQueuedDelete = outbox.pendingEventOutbox.some(
+      (ev) => ev.conversationId === prevConvId && ev.eventType === 'conversation.deleted'
+    );
+    if (!alreadyQueuedDelete) {
+      stageConversationEvent(stateStore, outbox, {
+        eventId: `conv_del_${prevConvId}_${delTs}`, conversationId: prevConvId,
+        eventType: 'conversation.deleted', calibratedTsMs: delTs, deviceId,
+        payload: { conversationId: prevConvId, calibratedTsMs: delTs }
+      });
     }
   }
 }

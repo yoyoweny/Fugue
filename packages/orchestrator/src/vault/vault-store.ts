@@ -314,14 +314,12 @@ export class LocalProviderVault {
     );
   }
 
-  async clearCloudSession(): Promise<void> {
+  async clearCloudSession(options?: { shouldProceed?: () => boolean }): Promise<void> {
     await this.mutateVault((draft) => {
-      if (!draft.cloudSession) {
-        return false;
-      }
+      if (!draft.cloudSession) return false;
       delete draft.cloudSession;
       return true;
-    });
+    }, options);
   }
 
   exportSyncCredentials(): {

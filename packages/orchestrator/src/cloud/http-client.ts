@@ -105,6 +105,12 @@ export class CloudHttpClient {
   private readonly nowFn: () => number;
   private readonly isClosedFn?: () => boolean;
   private readonly getAuthEpochFn?: () => number;
+  private inFlightRefresh?: {
+    epoch: number;
+    userId: string;
+    refreshToken: string;
+    promise: Promise<CloudAuthSession>;
+  };
 
   constructor(options: {
     providerVault: LocalProviderVault;
@@ -160,34 +166,54 @@ export class CloudHttpClient {
     if (!this.isRefreshStillValid(session, startEpoch)) {
       return this.resolveRotatedOrFallback(session, startEpoch);
     }
-    try {
-      const res = await this.fetchImpl(`${normalizeServerUrl(session.serverUrl)}/v1/auth/refresh`, {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          refreshToken: session.refreshToken,
-          deviceId: this.stateStore.getDeviceId()
-        })
-      });
-      if (!res.ok || !this.isRefreshStillValid(session, startEpoch)) {
-        return this.resolveRotatedOrFallback(session, startEpoch);
-      }
-      const next = extractCloudAuthSession(await res.json(), session.serverUrl);
-      if (!this.isRefreshStillValid(session, startEpoch)) {
-        return this.resolveRotatedOrFallback(session, startEpoch);
-      }
-      await this.providerVault.setCloudSession(next, {
-        shouldProceed: () => this.isRefreshStillValid(session, startEpoch)
-      });
-      return this.isRefreshStillValid(next, startEpoch)
-        ? next
-        : this.resolveRotatedOrFallback(session, startEpoch);
-    } catch {
-      return this.resolveRotatedOrFallback(session, startEpoch);
+    const userId = session.user?.userId ?? '';
+    const existing = this.inFlightRefresh;
+    if (
+      existing &&
+      existing.epoch === startEpoch &&
+      existing.userId === userId &&
+      existing.refreshToken === session.refreshToken
+    ) {
+      return existing.promise;
     }
+
+    const promise = (async (): Promise<CloudAuthSession> => {
+      try {
+        const res = await this.fetchImpl(`${normalizeServerUrl(session.serverUrl)}/v1/auth/refresh`, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            refreshToken: session.refreshToken,
+            deviceId: this.stateStore.getDeviceId()
+          })
+        });
+        if (!res.ok || !this.isRefreshStillValid(session, startEpoch)) {
+          return this.resolveRotatedOrFallback(session, startEpoch);
+        }
+        const next = extractCloudAuthSession(await res.json(), session.serverUrl);
+        if (!this.isRefreshStillValid(session, startEpoch)) {
+          return this.resolveRotatedOrFallback(session, startEpoch);
+        }
+        await this.providerVault.setCloudSession(next, {
+          shouldProceed: () => this.isRefreshStillValid(session, startEpoch)
+        });
+        return this.isRefreshStillValid(next, startEpoch)
+          ? next
+          : this.resolveRotatedOrFallback(session, startEpoch);
+      } catch {
+        return this.resolveRotatedOrFallback(session, startEpoch);
+      }
+    })().finally(() => {
+      if (this.inFlightRefresh?.promise === promise) {
+        this.inFlightRefresh = undefined;
+      }
+    });
+
+    this.inFlightRefresh = { epoch: startEpoch, userId, refreshToken: session.refreshToken, promise };
+    return promise;
   }
 
   async requestJson<T>(params: {

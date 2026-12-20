@@ -319,12 +319,15 @@ export class CloudConnector {
 
   async setHostRelay(params: CloudSetHostRelayRpcParams): Promise<CloudSetHostRelayRpcResult> {
     const trimmedName = params.deviceName?.trim();
-    await this.stateStore.persistMetadata((draft) => {
-      draft.hostRelayEnabled = Boolean(params.enabled);
-      if (trimmedName && trimmedName.length > 0) {
-        draft.deviceName = trimmedName.slice(0, 80);
-      }
-    });
+    await this.stateStore.persistMetadata(
+      (draft) => {
+        draft.hostRelayEnabled = Boolean(params.enabled);
+        if (trimmedName && trimmedName.length > 0) {
+          draft.deviceName = trimmedName.slice(0, 80);
+        }
+      },
+      { shouldProceed: () => !this.closed }
+    );
 
     const startEpoch = this.authEpoch;
     const session = this.httpClient.safeGetCloudSession();

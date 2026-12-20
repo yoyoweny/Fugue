@@ -337,20 +337,43 @@ export class CloudAuthClient {
   }
 
   async logout(): Promise<CloudLogoutRpcResult> {
+    if (this.deps.isClosed?.()) {
+      return { status: await this.deps.buildStatusSnapshot() };
+    }
+    const vaultState = this.deps.providerVault.getVaultState();
+    if (vaultState === 'locked' || vaultState === 'corrupt') {
+      throw new OrchestratorValidationError(
+        `VAULT_${vaultState.toUpperCase()}: Local provider vault is ${vaultState}; cannot clear cloud session.`
+      );
+    }
     this.loginAttemptSeq += 1;
     const existing = this.deps.httpClient.safeGetCloudSession();
-    this.deps.bumpAuthEpoch?.();
+    const logoutEpoch = this.deps.bumpAuthEpoch
+      ? this.deps.bumpAuthEpoch()
+      : (this.deps.getAuthEpoch?.() ?? 0);
     this.deps.onLogoutReset();
     this.deps.setLastError(undefined);
-    await this.deps.providerVault.clearCloudSession().catch(() => undefined);
-    await this.deps.stateStore.resetAccountSyncState().catch(() => undefined);
+    const clearVaultP = this.deps.providerVault
+      .clearCloudSession({
+        shouldProceed: () =>
+          !this.deps.isClosed?.() &&
+          (!this.deps.getAuthEpoch || this.deps.getAuthEpoch() === logoutEpoch)
+      })
+      .catch(() => undefined);
+    const resetStateP = this.deps.stateStore
+      .resetAccountSyncState({ shouldProceed: () => !this.deps.isClosed?.() })
+      .catch(() => undefined);
+    await Promise.all([clearVaultP, resetStateP]);
     if (existing && !this.deps.isClosed?.()) {
       await this.deps.httpClient
         .requestJson<unknown>({
           serverUrl: existing.serverUrl,
           path: '/v1/auth/logout',
           method: 'POST',
-          body: { deviceId: this.deps.stateStore.getDeviceId() },
+          body: {
+            deviceId: this.deps.stateStore.getDeviceId(),
+            ...(existing.refreshToken ? { refreshToken: existing.refreshToken } : {})
+          },
           bearerToken: existing.accessToken
         })
         .catch(() => undefined);
