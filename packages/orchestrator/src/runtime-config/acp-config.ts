@@ -7,7 +7,18 @@ import {
 } from '@fugue/protocol';
 import { OrchestratorValidationError } from '../orchestrator.js';
 import { sanitizeMcpHeaders } from './mcp-sanitizer.js';
-import type { StoredAcpAgentConfig, StoredBridgeConfig } from './types.js';
+import type {
+  StoredAcpAgentConfig,
+  StoredAcpLastKnownStatus,
+  StoredBridgeConfig
+} from './types.js';
+
+const VALID_LAST_KNOWN_STATUS = new Set<StoredAcpLastKnownStatus>([
+  'ready',
+  'auth_required',
+  'missing_binary',
+  'error'
+]);
 
 export function cloneAcpAgentConfig(item: StoredAcpAgentConfig): StoredAcpAgentConfig {
   return {
@@ -21,7 +32,9 @@ export function cloneAcpAgentConfig(item: StoredAcpAgentConfig): StoredAcpAgentC
     args: [...item.args],
     ...(item.env !== undefined ? { env: { ...item.env } } : {}),
     ...(item.defaultModel !== undefined ? { defaultModel: item.defaultModel } : {}),
-    ...(item.fallbackModelId !== undefined ? { fallbackModelId: item.fallbackModelId } : {})
+    ...(item.fallbackModelId !== undefined ? { fallbackModelId: item.fallbackModelId } : {}),
+    ...(item.lastKnownStatus !== undefined ? { lastKnownStatus: item.lastKnownStatus } : {}),
+    ...(item.lastKnownDetail !== undefined ? { lastKnownDetail: item.lastKnownDetail } : {})
   };
 }
 
@@ -90,6 +103,15 @@ export function normalizeStoredAcpAgent(raw: unknown): StoredAcpAgentConfig | un
     typeof obj.fallbackModelId === 'string' && obj.fallbackModelId.trim().length > 0
       ? obj.fallbackModelId.trim()
       : undefined;
+  const lastKnownStatus =
+    typeof obj.lastKnownStatus === 'string' &&
+    VALID_LAST_KNOWN_STATUS.has(obj.lastKnownStatus as StoredAcpLastKnownStatus)
+      ? (obj.lastKnownStatus as StoredAcpLastKnownStatus)
+      : undefined;
+  const lastKnownDetail =
+    typeof obj.lastKnownDetail === 'string' && obj.lastKnownDetail.trim().length > 0
+      ? obj.lastKnownDetail.trim().slice(0, 400)
+      : undefined;
 
   return {
     id,
@@ -102,7 +124,9 @@ export function normalizeStoredAcpAgent(raw: unknown): StoredAcpAgentConfig | un
     args,
     ...(env !== undefined ? { env } : {}),
     ...(defaultModel !== undefined ? { defaultModel } : {}),
-    ...(fallbackModelId !== undefined ? { fallbackModelId } : {})
+    ...(fallbackModelId !== undefined ? { fallbackModelId } : {}),
+    ...(lastKnownStatus !== undefined ? { lastKnownStatus } : {}),
+    ...(lastKnownDetail !== undefined ? { lastKnownDetail } : {})
   };
 }
 
@@ -199,6 +223,14 @@ export function buildUpsertedAcpAgent(
         ? params.fallbackModelId.trim() || undefined
         : existing?.fallbackModelId;
 
+  const commandChanged =
+    existing !== undefined &&
+    (existing.command !== command ||
+      JSON.stringify(existing.args) !== JSON.stringify(args) ||
+      JSON.stringify(existing.env ?? {}) !== JSON.stringify(env ?? {}));
+  const preservedStatus = commandChanged ? undefined : existing?.lastKnownStatus;
+  const preservedDetail = commandChanged ? undefined : existing?.lastKnownDetail;
+
   return {
     id,
     presetId: preset ? preset.presetId : 'custom',
@@ -210,7 +242,9 @@ export function buildUpsertedAcpAgent(
     args,
     ...(env !== undefined ? { env } : {}),
     ...(defaultModel !== undefined ? { defaultModel } : {}),
-    ...(fallbackModelId !== undefined ? { fallbackModelId } : {})
+    ...(fallbackModelId !== undefined ? { fallbackModelId } : {}),
+    ...(preservedStatus !== undefined ? { lastKnownStatus: preservedStatus } : {}),
+    ...(preservedDetail !== undefined ? { lastKnownDetail: preservedDetail } : {})
   };
 }
 

@@ -21,51 +21,128 @@ export function createIncrementalMessageUpdater(params: {
   context: RunContext;
   model: ModelProfile;
   outboundPriorMessages: readonly CanonicalMessage[];
+  shareCrossEngineMemory?: boolean;
+  isolatedForeignHistory?: boolean;
 }): (updatedMessages: readonly CanonicalMessage[]) => void {
-  const { orchestrator, context, model, outboundPriorMessages } = params;
+  const {
+    orchestrator,
+    context,
+    model,
+    outboundPriorMessages,
+    shareCrossEngineMemory = true,
+    isolatedForeignHistory = false
+  } = params;
   const { project, agent, session, runId, priorCanonicalMessages } = context;
   const priorLen = priorCanonicalMessages.length;
+  const outboundBaseLen = outboundPriorMessages.length;
 
   let incrementalTailCursor = priorLen;
+  let isolatedRunTailCursor = outboundBaseLen;
   let lastPersistedTotal = priorLen + (context.prePersistedUserMessageId ? 1 : 0);
   let prefixReplacedByCompaction = false;
   let attachedNativeHandoff = false;
 
-  const priorAssistant = [...priorCanonicalMessages]
+  const relevantPrior = shareCrossEngineMemory ? priorCanonicalMessages : outboundPriorMessages;
+  const priorAssistant = [...relevantPrior]
     .reverse()
     .find((msg) => msg.role === 'assistant');
-  const priorTurnCount = priorCanonicalMessages.reduce(
-    (max, msg) => Math.max(max, msg.turnIndex),
-    0
-  );
+  const priorTurnCount = relevantPrior.reduce((max, msg) => Math.max(max, msg.turnIndex), 0);
   const priorEngine = priorAssistant?.originEngineType;
-  const nativeHandoffSummary =
-    priorAssistant && priorEngine && priorEngine !== 'native' && priorEngine !== 'direct'
+  const isCrossEngineSwitch = Boolean(
+    shareCrossEngineMemory &&
+      priorAssistant &&
+      priorEngine &&
+      priorEngine !== 'native' &&
+      priorEngine !== 'direct'
+  );
+  const isSameEngineModelSwitch = Boolean(
+    !isCrossEngineSwitch &&
+      priorAssistant &&
+      priorAssistant.originModelId &&
+      priorAssistant.originModelId !== model.id
+  );
+
+  const buildHandoffSummary = (compacted: boolean) =>
+    isCrossEngineSwitch
       ? {
           syncedTurnCount: Math.max(0, priorTurnCount),
           fromEngineType: priorEngine,
-          ...(priorAssistant.originModelId ? { fromModelId: priorAssistant.originModelId } : {}),
-          handoffMode: 'full_projection' as const
+          ...(priorAssistant?.originModelId ? { fromModelId: priorAssistant.originModelId } : {}),
+          handoffMode: compacted ? ('full_projection' as const) : ('delta_catchup' as const)
         }
-      : priorAssistant &&
-          priorAssistant.originModelId &&
-          priorAssistant.originModelId !== model.id
+      : isSameEngineModelSwitch
         ? {
             syncedTurnCount: Math.max(0, priorTurnCount),
             fromEngineType: priorEngine ?? ('native' as const),
-            fromModelId: priorAssistant.originModelId,
+            fromModelId: priorAssistant!.originModelId,
             handoffMode: 'reuse_warm' as const
           }
         : undefined;
 
+  const annotateMessage = (m: CanonicalMessage, compacted: boolean): CanonicalMessage => {
+    const summary = buildHandoffSummary(compacted);
+    const attachHandoff =
+      m.role === 'assistant' &&
+      !attachedNativeHandoff &&
+      m.handoffSummary === undefined &&
+      summary !== undefined;
+    if (attachHandoff) {
+      attachedNativeHandoff = true;
+    }
+    return {
+      ...m,
+      ...(m.role === 'assistant' && m.originEngineType === undefined
+        ? { originEngineType: 'native' as const }
+        : {}),
+      ...(m.role === 'assistant' && m.originModelId === undefined
+        ? { originModelId: model.id }
+        : {}),
+      ...(attachHandoff ? { handoffSummary: summary } : {}),
+      blocks: m.blocks.map(cloneCanonicalBlock)
+    };
+  };
+
   return (updatedMessages) => {
+    // Isolated cross-engine history (`shareCrossEngineMemory: false`): append ONLY the newly
+    // produced Native run messages at `priorLen` so untouched foreign-engine history stays intact.
+    if (isolatedForeignHistory) {
+      const newFromRun = updatedMessages.slice(Math.max(outboundBaseLen, isolatedRunTailCursor));
+      if (newFromRun.length === 0) return;
+      const dirtyTail = newFromRun.map((m) => annotateMessage(m, false));
+      const appendAt = priorLen + (isolatedRunTailCursor - outboundBaseLen);
+      if (session.messages.length > appendAt) {
+        session.messages.length = appendAt;
+      }
+      session.messages.push(...dirtyTail);
+      try {
+        orchestrator.store.appendOrUpdateAgentMessages({
+          projectId: project.projectId,
+          agentId: agent.agentId,
+          startIndex: appendAt,
+          messages: dirtyTail,
+          runId,
+          modelId: model.id
+        });
+      } catch {
+        // Best-effort persistence if agent/project was concurrently deleted.
+      }
+      isolatedRunTailCursor = Math.max(outboundBaseLen, updatedMessages.length - 1);
+      lastPersistedTotal = Math.max(lastPersistedTotal, priorLen + (updatedMessages.length - outboundBaseLen));
+      return;
+    }
+
     if (
       prefixReplacedByCompaction ||
       updatedMessages.length < priorLen ||
       (priorLen > 0 && updatedMessages[0]?.id !== outboundPriorMessages[0]?.id)
     ) {
       prefixReplacedByCompaction = true;
-      const fullClone = cloneCanonicalMessages(updatedMessages);
+      const existingIds = new Set(priorCanonicalMessages.map((m) => m.id));
+      const fullClone = updatedMessages.map((m) =>
+        existingIds.has(m.id)
+          ? { ...m, blocks: m.blocks.map(cloneCanonicalBlock) }
+          : annotateMessage(m, true)
+      );
       session.messages = fullClone;
       try {
         orchestrator.store.replaceAgentMessages({
@@ -88,25 +165,7 @@ export function createIncrementalMessageUpdater(params: {
     for (let i = startIdx; i < updatedMessages.length; i += 1) {
       const m = updatedMessages[i];
       if (m) {
-        const attachHandoff =
-          m.role === 'assistant' &&
-          !attachedNativeHandoff &&
-          m.handoffSummary === undefined &&
-          nativeHandoffSummary !== undefined;
-        if (attachHandoff) {
-          attachedNativeHandoff = true;
-        }
-        dirtyTail.push({
-          ...m,
-          ...(m.role === 'assistant' && m.originEngineType === undefined
-            ? { originEngineType: 'native' as const }
-            : {}),
-          ...(m.role === 'assistant' && m.originModelId === undefined
-            ? { originModelId: model.id }
-            : {}),
-          ...(attachHandoff ? { handoffSummary: nativeHandoffSummary } : {}),
-          blocks: m.blocks.map(cloneCanonicalBlock)
-        });
+        dirtyTail.push(annotateMessage(m, false));
       }
     }
 

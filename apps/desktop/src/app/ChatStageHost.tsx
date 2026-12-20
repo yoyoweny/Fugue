@@ -346,6 +346,9 @@ export function ChatStageHost({
       onDraftIsolationChange={(mode) => store.setDraftIsolationMode(mode)}
       onDraftModelChange={(engineType, modelId) => store.setDraftModel(engineType, modelId)}
       onDraftEffortChange={(effort) => store.setDraftReasoningEffort(effort)}
+      onDraftAcpConfigOptionChange={(engineType, configId, value, targetModelId, maybeEffort) =>
+        store.setDraftAcpConfigOption(engineType, configId, value, targetModelId, maybeEffort)
+      }
     />
   );
 }

@@ -126,6 +126,9 @@ export function restorePersistedBridges(params: {
       const acpInstance = params.acpBridgeFactory(acpCfg);
       params.sessionHost.registerBridge(acpInstance, toAcpBridgeMetadata(acpCfg));
       params.sessionHost.setBridgeFallbackModelId(acpCfg.engineType, acpCfg.fallbackModelId ?? null);
+      const knownAvailable =
+        acpCfg.lastKnownStatus !== undefined ? acpCfg.lastKnownStatus === 'ready' : true;
+      params.sessionHost.setBridgeKnownAvailability(acpCfg.engineType, knownAvailable);
     }
   }
 }

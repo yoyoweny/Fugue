@@ -19,6 +19,8 @@ import {
 
 export type StoredBridgeEngineType = 'bridge:opencode' | 'bridge:codex';
 
+export type StoredAcpLastKnownStatus = 'ready' | 'auth_required' | 'missing_binary' | 'error';
+
 export interface StoredAcpAgentConfig {
   id: string;
   presetId: AcpPresetId | 'custom';
@@ -31,6 +33,8 @@ export interface StoredAcpAgentConfig {
   env?: Record<string, string>;
   defaultModel?: string;
   fallbackModelId?: string;
+  lastKnownStatus?: StoredAcpLastKnownStatus;
+  lastKnownDetail?: string;
 }
 
 export interface ConfiguredModelLookupScope {

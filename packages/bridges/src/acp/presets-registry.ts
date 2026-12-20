@@ -90,11 +90,11 @@ export const ACP_PRESETS: Readonly<Record<AcpPresetId, AcpPresetSpec>> = {
     presetId: 'dsh',
     engineType: 'acp:dsh',
     id: 'dsh',
-    displayName: 'DeepSeek Harness',
-    description: 'DeepSeek Harness CLI via ACP (`dsh --profile acp`).',
+    displayName: 'DSH',
+    description: 'DSH local CLI agent via ACP (`dsh --profile acp`).',
     command: 'dsh',
     args: ['--profile', 'acp'],
-    installHint: 'Install DeepSeek Harness CLI (dsh) and ensure "dsh" is on PATH',
+    installHint: 'Install DSH CLI (dsh) and ensure "dsh" is on PATH',
     authHint: 'dsh login'
   },
   opencode: {

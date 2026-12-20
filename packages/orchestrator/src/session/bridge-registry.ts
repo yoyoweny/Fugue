@@ -132,6 +132,10 @@ export class SessionBridgeRegistry {
     return this.fallbackModelId;
   }
 
+  setBridgeKnownAvailability(engineType: BridgedAgentEngineType, available: boolean): void {
+    this.lastKnownBridgeAvailability.set(engineType, available);
+  }
+
   markQuotaExhausted(engine: BridgedAgentEngineType): void {
     if (!this.cooldownUntil.has(engine)) {
       this.cooldownUntil.set(engine, this.nowFn() + this.bridgeCooldownMs);
@@ -159,9 +163,9 @@ export class SessionBridgeRegistry {
     bridge: SessionBridge | undefined,
     signal: AbortSignal
   ): Promise<BridgeFailure | undefined> {
-    if (!bridge) return { reason: 'unavailable', detail: 'Bridge is not registered.' };
+    if (!bridge) return { reason: 'unavailable', detail: 'Local CLI agent is not enabled.' };
     if (this.isQuotaExhausted(engine, bridge)) {
-      return { reason: 'quota_exhausted', detail: 'Bridge quota exhausted or cooling down.' };
+      return { reason: 'quota_exhausted', detail: 'Quota reached or cooling down.' };
     }
     let onAbort!: () => void;
     const aborted = new Promise<boolean>((resolve) => {
@@ -181,7 +185,7 @@ export class SessionBridgeRegistry {
     } finally {
       signal.removeEventListener('abort', onAbort);
     }
-    return { reason: 'unavailable', detail: 'Bridge availability check failed.' };
+    return { reason: 'unavailable', detail: 'Local CLI agent availability check failed.' };
   }
 
   async probeBridgeStatus(
@@ -223,16 +227,16 @@ export class SessionBridgeRegistry {
         const isAvailable = await bridge.isAvailable();
         this.lastKnownBridgeAvailability.set(engineType, isAvailable);
         status.available = isAvailable;
-        if (status.quotaExhausted) status.detail = 'Bridge quota exhausted.';
-        else if (!status.available) status.detail = 'Bridge unavailable.';
+        if (status.quotaExhausted) status.detail = 'Quota reached.';
+        else if (!status.available) status.detail = 'Local CLI agent unavailable.';
       } else {
         const cachedAvailability = this.lastKnownBridgeAvailability.get(engineType);
-        status.available = cachedAvailability ?? false;
-        if (status.quotaExhausted) status.detail = 'Bridge quota exhausted.';
-        else if (cachedAvailability === false) status.detail = 'Bridge unavailable.';
+        status.available = cachedAvailability ?? true;
+        if (status.quotaExhausted) status.detail = 'Quota reached.';
+        else if (cachedAvailability === false) status.detail = 'Local CLI agent unavailable.';
       }
     } catch {
-      status.detail = 'Bridge status probe failed.';
+      status.detail = 'Local CLI agent check failed.';
     }
 
     return status;

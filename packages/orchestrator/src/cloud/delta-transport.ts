@@ -90,8 +90,20 @@ export async function decryptAndApplyDeltaBatch(
     decryptedEvents.push({ record, payload: dec.payload });
   }
 
-  // Pass 2: Apply LWW items strictly when `(incoming.calibratedTsMs, incoming.deviceId)` wins.
-  for (const { record, payload } of decryptedItems) {
+  // Pass 2: Apply non-conversation & `conversation_meta` items first so standalone threads exist
+  // before events, `conversation_state`, and `conversation_plan` arrive in out-of-order batches.
+  const preEventItems = decryptedItems.filter(
+    ({ record }) =>
+      record.itemKind !== 'conversation_state' && record.itemKind !== 'conversation_plan'
+  );
+  const postEventStateItems = decryptedItems.filter(
+    ({ record }) => record.itemKind === 'conversation_state'
+  );
+  const postEventPlanItems = decryptedItems.filter(
+    ({ record }) => record.itemKind === 'conversation_plan'
+  );
+
+  for (const { record, payload } of preEventItems) {
     await applyIncomingLwwItem(ctx.applyItemsCtx, record, payload);
   }
 
@@ -105,6 +117,14 @@ export async function decryptAndApplyDeltaBatch(
   });
   for (const { record, payload } of orderedEvents) {
     await applyIncomingConversationEvent(ctx.applyEventsCtx, record, payload);
+  }
+
+  // Pass 4: Apply `conversation_state` and `conversation_plan` after `conversation_meta` & events.
+  for (const { record, payload } of postEventStateItems) {
+    await applyIncomingLwwItem(ctx.applyItemsCtx, record, payload);
+  }
+  for (const { record, payload } of postEventPlanItems) {
+    await applyIncomingLwwItem(ctx.applyItemsCtx, record, payload);
   }
 }
 

@@ -47,7 +47,8 @@ export interface UnifiedEngineSwitcherProps {
     engineType: AgentEngineType,
     configId: string,
     value: string,
-    category?: string
+    category?: string,
+    targetModelId?: string
   ) => void;
   onEffortChange?: (effort: ReasoningEffortLevel) => void;
   onOpenSettings: () => void;
@@ -192,7 +193,17 @@ export function UnifiedEngineSwitcher({
   };
 
   const handleRightKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
-    if (ev.key === 'ArrowLeft') {
+    const buttons = Array.from(
+      ev.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')
+    );
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (ev.key === 'ArrowDown' && buttons.length > 0) {
+      ev.preventDefault();
+      buttons[(idx + 1 + buttons.length) % buttons.length]?.focus();
+    } else if (ev.key === 'ArrowUp' && buttons.length > 0) {
+      ev.preventDefault();
+      buttons[(idx - 1 + buttons.length) % buttons.length]?.focus();
+    } else if (ev.key === 'ArrowLeft') {
       ev.preventDefault();
       rootRef.current
         ?.querySelector<HTMLButtonElement>(`button[data-left-key="${hoveredKey}"]`)
@@ -235,7 +246,7 @@ export function UnifiedEngineSwitcher({
           role="dialog"
           aria-label={m.composer.modelAndEffort}
           data-testid="unified-engine-switcher-popover"
-          className="fg-popover-menu absolute bottom-[calc(100%+8px)] left-0 z-40 grid w-[388px] grid-cols-[168px_220px] overflow-hidden rounded-[12px] bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)]"
+          className="fg-popover-menu absolute bottom-[calc(100%+8px)] left-0 z-40 grid w-[min(388px,calc(100vw-24px))] max-w-[calc(100vw-24px)] grid-cols-[minmax(136px,168px)_minmax(0,1fr)] overflow-hidden rounded-[12px] bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)]"
         >
           {/* Left Column (168px): Pinned Local CLI Agents + Direct Models below */}
           <div
@@ -265,7 +276,7 @@ export function UnifiedEngineSwitcher({
                         (isSelected && effectiveModelId) ||
                         agent.models[0]?.modelId ||
                         agent.defaultModel ||
-                        agent.id;
+                        agent.key;
                       onSelectEngineModel(agent.key, nextModel);
                       setOpen(false);
                     } else {

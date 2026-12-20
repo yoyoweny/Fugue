@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   ALL_CLOUD_DEVICE_PLATFORMS,
+  type AccessClearanceTier,
   type AgentInstanceSummary,
   type AnchoredStateCard,
   type CanonicalMessage,
@@ -78,6 +79,14 @@ export interface LwwVersionStamp {
 export interface CloudStateCardAnchorAccess {
   loadStateCard?(projectId: string, agentId: string): Promise<AnchoredStateCard | undefined>;
   saveStateCard?(projectId: string, agentId: string, card: AnchoredStateCard): Promise<void>;
+  deleteStateCard?(projectId: string, agentId: string): Promise<void>;
+}
+
+export interface CloudKnowledgeClearanceReader {
+  listCollections?(filter?: { projectId?: string }): Promise<Array<{ collectionId: string }>>;
+  listDocuments?(
+    collectionId: string
+  ): Promise<Array<{ docId: string; lineageId: string; accessTier: AccessClearanceTier }>>;
 }
 
 export interface StrippedSyncTranscriptEntry {
@@ -184,6 +193,7 @@ export interface CloudConnectorOptions {
   runtimeSettings?: RuntimeSettingsStore;
   skillsManager?: SkillsManager;
   anchors?: CloudStateCardAnchorAccess;
+  knowledge?: CloudKnowledgeClearanceReader;
   appVersion?: string;
   defaultServerUrl?: string;
   /** Supplies live engine capabilities advertised in `relay.hello` (`acp:*`, `native`, etc.). */

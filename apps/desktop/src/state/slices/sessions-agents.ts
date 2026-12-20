@@ -7,6 +7,7 @@ import {
 } from '@fugue/protocol';
 import { trackEngineSelected } from '../../services/desktop-diagnostics';
 import { STORAGE_KEYS, writeStoredValue } from '../helpers/preferences-storage';
+import { mergeOptimisticAcpConfigOptions } from './acp-scan-ops';
 import type { WorkbenchStoreContext } from './context';
 import {
   GENERAL_PROJECT_ID,
@@ -220,6 +221,8 @@ export async function renameAgent(
   await updateAgentConfig(ctx, agentId, { displayName: cleanName });
 }
 
+const updateConfigSeqByAgent = new Map<string, number>();
+
 export async function updateAgentConfig(
   ctx: WorkbenchStoreContext,
   agentId: string,
@@ -230,6 +233,11 @@ export async function updateAgentConfig(
   if (!existing) {
     return;
   }
+  const prevEffortMap = state.reasoningEffortByAgent;
+  const prevHandleState = state.acpHandleStateByAgent[agentId];
+  const prevLastSelectedEngine = state.lastSelectedEngine;
+  const reqSeq = (updateConfigSeqByAgent.get(agentId) ?? 0) + 1;
+  updateConfigSeqByAgent.set(agentId, reqSeq);
 
   const cleanName = patch.displayName?.trim();
   const cleanModelId = patch.modelId?.trim();
@@ -253,53 +261,34 @@ export async function updateAgentConfig(
       ? { archivedAt: patch.archived ? (existing.archivedAt ?? Date.now()) : undefined }
       : {})
   };
+  const switchedEngine = optimistic.engineType !== existing.engineType;
 
-  if (patch.engineType !== undefined && patch.engineType !== existing.engineType) {
-    trackEngineSelected(patch.engineType);
+  if (switchedEngine) {
+    trackEngineSelected(optimistic.engineType);
   }
 
   const nextLastEngine =
     patch.engineType !== undefined || cleanModelId
       ? {
-          engineType: patch.engineType ?? existing.engineType,
+          engineType: optimistic.engineType,
           modelId: cleanModelId ?? existing.modelId
         }
       : undefined;
 
   ctx.setState((prev) => {
     let nextHandleStateByAgent = prev.acpHandleStateByAgent;
+    if (switchedEngine) {
+      const { [agentId]: _stale, ...restHandles } = prev.acpHandleStateByAgent;
+      nextHandleStateByAgent = restHandles;
+    }
     if (patch.acpConfigOptions !== undefined && optimistic.engineType !== 'native') {
-      const currentHandle = prev.acpHandleStateByAgent[agentId];
-      const existingOpts = currentHandle?.configOptions ?? [];
-      const mergedOpts = existingOpts.map((opt) =>
-        patch.acpConfigOptions?.[opt.id] !== undefined
-          ? { ...opt, currentValue: patch.acpConfigOptions[opt.id]! }
-          : opt
-      );
-      const seenIds = new Set(mergedOpts.map((opt) => opt.id));
-      for (const [configId, value] of Object.entries(patch.acpConfigOptions)) {
-        if (!seenIds.has(configId)) {
-          mergedOpts.push({
-            id: configId,
-            name: configId,
-            currentValue: value,
-            options: [{ value, name: value }]
-          });
-        }
-      }
-      nextHandleStateByAgent = {
-        ...prev.acpHandleStateByAgent,
-        [agentId]: {
-          ...currentHandle,
-          engineType: optimistic.engineType,
-          warm: currentHandle?.warm ?? false,
-          ...(currentHandle?.currentModelId ? { currentModelId: currentHandle.currentModelId } : {}),
-          ...(currentHandle?.availableModels
-            ? { availableModels: currentHandle.availableModels }
-            : {}),
-          configOptions: mergedOpts
-        }
-      };
+      nextHandleStateByAgent = mergeOptimisticAcpConfigOptions({
+        prevHandles: nextHandleStateByAgent,
+        acpAgents: prev.acpAgents,
+        agentId,
+        engineType: optimistic.engineType,
+        patchOptions: patch.acpConfigOptions
+      });
     }
     return {
       ...prev,
@@ -326,11 +315,40 @@ export async function updateAgentConfig(
       ...(patch.acpConfigOptions !== undefined ? { acpConfigOptions: patch.acpConfigOptions } : {}),
       ...(patch.archived !== undefined ? { archived: patch.archived } : {})
     };
-    const updated = await client.updateAgentConfig(rpcParams);
-    ctx.setState((prev) => ({
-      ...prev,
-      agents: prev.agents.map((agent) => (agent.agentId === agentId ? updated : agent))
-    }));
+    try {
+      const updated = await client.updateAgentConfig(rpcParams);
+      if (updateConfigSeqByAgent.get(agentId) !== reqSeq || ctx.isDisposed()) {
+        return;
+      }
+      ctx.setState((prev) => ({
+        ...prev,
+        agents: prev.agents.map((agent) => (agent.agentId === agentId ? updated : agent))
+      }));
+      if (switchedEngine && updated.engineType !== 'native') {
+        void ctx.hydrateAgentHistory(updated.projectId, updated.agentId).catch(() => undefined);
+      }
+    } catch (err) {
+      if (updateConfigSeqByAgent.get(agentId) === reqSeq && !ctx.isDisposed()) {
+        if (patch.reasoningEffort !== undefined) {
+          writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(prevEffortMap));
+        }
+        ctx.setState((prev) => {
+          const restoredHandles = { ...prev.acpHandleStateByAgent };
+          if (prevHandleState) restoredHandles[agentId] = prevHandleState;
+          else delete restoredHandles[agentId];
+          return {
+            ...prev,
+            agents: prev.agents.map((agent) => (agent.agentId === agentId ? existing : agent)),
+            acpHandleStateByAgent: restoredHandles,
+            reasoningEffortByAgent: prevEffortMap,
+            ...(prevLastSelectedEngine !== undefined
+              ? { lastSelectedEngine: prevLastSelectedEngine }
+              : {})
+          };
+        });
+      }
+      throw err;
+    }
   }
 }
 

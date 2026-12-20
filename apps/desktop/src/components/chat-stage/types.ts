@@ -177,6 +177,13 @@ export interface ChatStageProps {
   onDraftIsolationChange?: (mode: WorkspaceIsolationMode) => void;
   onDraftModelChange?: (engineType: AgentEngineType, modelId: string) => void;
   onDraftEffortChange?: (effort: ReasoningEffortLevel) => void;
+  onDraftAcpConfigOptionChange?: (
+    engineType: AgentEngineType,
+    configId: string,
+    value: string,
+    targetModelId?: string,
+    maybeEffort?: ReasoningEffortLevel
+  ) => void;
 }
 
 export interface BuildGroupedModelSelectorOptionsInput {

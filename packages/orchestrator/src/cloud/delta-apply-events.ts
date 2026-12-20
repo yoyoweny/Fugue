@@ -142,6 +142,7 @@ export function captureConversationMetaPayload(
   return {
     conversationId: agent.agentId,
     title: agent.displayName,
+    engineType: agent.engineType,
     modelId: agent.modelId,
     ...(agent.reasoningEffort !== undefined ? { reasoningEffort: agent.reasoningEffort } : {}),
     createdAtMs: agent.createdAt,
@@ -181,6 +182,11 @@ export async function applyRemoteConversationMetaItem(
     typeof convMeta.modelId === 'string' && convMeta.modelId.trim().length > 0
       ? convMeta.modelId.trim()
       : 'gpt-4.1';
+  const rawEngine = typeof convMeta.engineType === 'string' ? convMeta.engineType.trim() : '';
+  const validIncomingEngine =
+    rawEngine === 'native' || rawEngine.startsWith('acp:') || rawEngine.startsWith('bridge:')
+      ? (rawEngine as AgentInstanceSummary['engineType'])
+      : undefined;
 
   const existing = ctx.orchestrator.store.getAgent(conversationId);
   if (!existing) {
@@ -189,7 +195,7 @@ export async function applyRemoteConversationMetaItem(
         agentId: conversationId,
         projectId: GENERAL_WORKSPACE_PROJECT_ID,
         displayName: title,
-        engineType: 'native',
+        engineType: validIncomingEngine ?? 'native',
         modelId,
         isolationMode: 'shared_tree',
         lifecycleState: 'WAITING',
@@ -207,10 +213,16 @@ export async function applyRemoteConversationMetaItem(
       );
     }
   } else if (existing.projectId === GENERAL_WORKSPACE_PROJECT_ID) {
+    const alignedEngine =
+      validIncomingEngine ??
+      (existing.engineType !== 'native' && modelId !== existing.modelId
+        ? 'native'
+        : existing.engineType);
     ctx.orchestrator.store.updateAgentConfig(
       {
         agentId: conversationId,
         displayName: title,
+        engineType: alignedEngine,
         modelId,
         ...(typeof convMeta.archived === 'boolean' ? { archived: convMeta.archived } : {})
       },

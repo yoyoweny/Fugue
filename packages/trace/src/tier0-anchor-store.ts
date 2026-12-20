@@ -124,6 +124,11 @@ export class FileTier0AnchorStore implements Tier0AnchorStore {
     await atomicWriteJson(targetPath, payload);
   }
 
+  async deleteStateCard(projectId: string, sessionId: string): Promise<void> {
+    const targetPath = this.getStateCardPath(projectId, sessionId);
+    await rm(targetPath, { force: true });
+  }
+
   /**
    * Loads the on-demand Tier-0 `collab-group-snapshot.md` anchor for an agent
    * participating in a `CollabGroup`. Returns `undefined` for standalone peers.

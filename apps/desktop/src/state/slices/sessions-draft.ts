@@ -146,7 +146,41 @@ export function setDraftModel(
         ...prev.newChatDraft,
         engineType,
         modelId: cleanModelId,
-        reasoningEffort: nextEffort
+        reasoningEffort: nextEffort,
+        ...(prev.newChatDraft.engineType !== engineType ? { acpConfigOptions: undefined } : {})
+      }
+    };
+  });
+  ctx.scheduleWorkspaceSnapshotPersist();
+}
+
+export function setDraftAcpConfigOption(
+  ctx: WorkbenchStoreContext,
+  engineType: AgentEngineType,
+  configId: string,
+  value: string,
+  targetModelId?: string,
+  maybeEffort?: ReasoningEffortLevel
+): void {
+  const cleanId = configId.trim();
+  const cleanValue = value.trim();
+  if (!cleanId || !cleanValue) return;
+  ctx.setState((prev) => {
+    if (!prev.newChatDraft) return prev;
+    const switchedEngine = prev.newChatDraft.engineType !== engineType;
+    const nextModelId = switchedEngine
+      ? targetModelId?.trim() || engineType
+      : prev.newChatDraft.modelId;
+    const baseOpts = switchedEngine ? {} : (prev.newChatDraft.acpConfigOptions ?? {});
+    return {
+      ...prev,
+      ...(switchedEngine ? { lastSelectedEngine: { engineType, modelId: nextModelId } } : {}),
+      newChatDraft: {
+        ...prev.newChatDraft,
+        engineType,
+        modelId: nextModelId,
+        acpConfigOptions: { ...baseOpts, [cleanId]: cleanValue },
+        ...(maybeEffort !== undefined ? { reasoningEffort: maybeEffort } : {})
       }
     };
   });

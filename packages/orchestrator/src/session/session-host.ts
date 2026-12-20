@@ -219,6 +219,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   setFallbackModelId(modelId: string | undefined): void { this.state.bridgeRegistry.setFallbackModelId(modelId); }
   setBridgeFallbackModelId(engineType: BridgedAgentEngineType, modelId: string | null | undefined): void { this.state.bridgeRegistry.setBridgeFallbackModelId(engineType, modelId); }
   resetBridgeFallback(engineType?: BridgedAgentEngineType): void { this.state.bridgeRegistry.resetBridgeFallback(engineType); }
+  setBridgeKnownAvailability(engineType: BridgedAgentEngineType, available: boolean): void { this.state.bridgeRegistry.setBridgeKnownAvailability(engineType, available); }
   async probeBridgeStatus(engineType: BridgedAgentEngineType, probeNow = true): Promise<BridgeStatusSummary> { return this.state.bridgeRegistry.probeBridgeStatus(engineType, probeNow); }
   async listBridgeStatuses(): Promise<BridgeStatusSummary[]> { return this.state.bridgeRegistry.listBridgeStatuses(); }
   setAgentModelProfile(agentId: string, profile: ModelProfile): void { this.state.agentModelOverrides.set(agentId, profile); void this.evictBridgeSessions(agentId); }

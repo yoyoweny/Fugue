@@ -37,7 +37,21 @@ export function createDaemonAcpController(deps: {
     const fallbackModelId = status.fallbackModelId ?? cfg.fallbackModelId;
     const discovered = deps.sessionHost.getBridgeDiscoveredMetadata(cfg.engineType);
     const cachedDiag = cachedDiagnostics.get(cfg.engineType);
-    const resolvedDetail = status.detail ?? cachedDiag?.detail;
+    const resolvedDetail = status.quotaExhausted
+      ? (status.detail ?? cachedDiag?.detail ?? cfg.lastKnownDetail)
+      : (cachedDiag?.detail ??
+          (!probeNow ? cfg.lastKnownDetail : undefined) ??
+          status.detail ??
+          cfg.lastKnownDetail);
+    const knownBlocked =
+      cachedDiag !== undefined
+        ? cachedDiag.status !== 'available'
+        : cfg.lastKnownStatus !== undefined && cfg.lastKnownStatus !== 'ready';
+    const effectiveAvailable = effectiveEnabled
+      ? probeNow
+        ? status.available && !knownBlocked
+        : !knownBlocked && status.available
+      : false;
 
     return {
       engineType: cfg.engineType,
@@ -46,7 +60,7 @@ export function createDaemonAcpController(deps: {
       displayName: cfg.displayName,
       ...(cfg.description !== undefined ? { description: cfg.description } : {}),
       enabled: effectiveEnabled,
-      available: effectiveEnabled ? status.available : false,
+      available: effectiveAvailable,
       command: cfg.command,
       args: [...cfg.args],
       ...(cfg.env !== undefined ? { env: { ...cfg.env } } : {}),
@@ -101,9 +115,13 @@ export function createDaemonAcpController(deps: {
             displayName: cfg.displayName,
             command: cfg.command
           },
-          { probe: true }
+          {
+            probe: true,
+            ...(cfg.env ? { env: { ...process.env, ...cfg.env } } : {})
+          }
         );
         cachedDiagnostics.set(cfg.engineType, diag);
+        const persistedStatus = diag.status === 'available' ? 'ready' : diag.status;
 
         if (diag.status === 'available' && (enableReady || cfg.enabled)) {
           let activeCfg = cfg;
@@ -120,6 +138,11 @@ export function createDaemonAcpController(deps: {
               ...(cfg.fallbackModelId !== undefined ? { fallbackModelId: cfg.fallbackModelId } : {})
             });
           }
+          await deps.runtimeSettings.recordStoredAcpAgentProbe(
+            activeCfg.id,
+            'ready',
+            diag.detail
+          );
           const existingStatus = await deps.sessionHost.probeBridgeStatus(
             activeCfg.engineType,
             false
@@ -132,19 +155,28 @@ export function createDaemonAcpController(deps: {
               activeCfg.fallbackModelId ?? null
             );
           }
-          const desc = await toAcpAgentDescriptor(activeCfg, true);
+          deps.sessionHost.setBridgeKnownAvailability(activeCfg.engineType, true);
+          const desc = await toAcpAgentDescriptor(
+            { ...activeCfg, lastKnownStatus: 'ready', lastKnownDetail: diag.detail },
+            false
+          );
           descriptors.push({
             ...desc,
-            available: desc.available || diag.status === 'available',
+            available: true,
             ...(diag.detail ? { detail: diag.detail } : {})
           });
           continue;
         }
 
-        const desc = await toAcpAgentDescriptor(cfg, cfg.enabled);
+        await deps.runtimeSettings.recordStoredAcpAgentProbe(cfg.id, persistedStatus, diag.detail);
+        deps.sessionHost.setBridgeKnownAvailability(cfg.engineType, false);
+        const desc = await toAcpAgentDescriptor(
+          { ...cfg, lastKnownStatus: persistedStatus, lastKnownDetail: diag.detail },
+          false
+        );
         descriptors.push({
           ...desc,
-          available: diag.status === 'available' ? desc.available : false,
+          available: false,
           detail: diag.detail
         });
       }
@@ -175,6 +207,13 @@ export function createDaemonAcpController(deps: {
       deps.sessionHost.registerBridge(bridgeInstance, toAcpBridgeMetadata(saved));
       deps.sessionHost.setBridgeFallbackModelId(saved.engineType, saved.fallbackModelId ?? null);
       const descriptor = await toAcpAgentDescriptor(saved, params.probeNow !== false);
+      if (params.probeNow !== false) {
+        await deps.runtimeSettings.recordStoredAcpAgentProbe(
+          saved.id,
+          descriptor.available ? 'ready' : 'error',
+          descriptor.detail
+        );
+      }
       deps.onCapabilitiesChanged();
       return descriptor;
     },

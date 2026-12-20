@@ -145,12 +145,26 @@ export async function executeNativeRun(
   });
 
   await refreshKnownDocClearances(deps.knowledge, project.projectId, session);
+  const shareCrossEngineMemory = deps.getGeneralPreferences?.().shareCrossEngineMemory !== false;
   const priorCanonical = context.priorCanonicalMessages;
+  const foreignTurnIndices = new Set<number>();
+  if (!shareCrossEngineMemory) {
+    for (const msg of priorCanonical) {
+      const origin = msg.originEngineType;
+      if (origin && origin !== 'native' && origin !== 'direct') {
+        foreignTurnIndices.add(msg.turnIndex);
+      }
+    }
+  }
   const priorLen = priorCanonical.length;
+  const eligiblePriorMessages =
+    !shareCrossEngineMemory && foreignTurnIndices.size > 0
+      ? priorCanonical.filter((msg) => !foreignTurnIndices.has(msg.turnIndex))
+      : priorCanonical;
   const outboundPriorMessages =
-    priorLen > 0
+    eligiblePriorMessages.length > 0
       ? sanitizeMessagesForModelClearance({
-          messages: priorCanonical,
+          messages: eligiblePriorMessages,
           allowedTiers,
           activeModelId: model.id,
           docClearances: session.observedDocClearance,
@@ -163,7 +177,9 @@ export async function executeNativeRun(
     orchestrator: deps.orchestrator,
     context,
     model,
-    outboundPriorMessages
+    outboundPriorMessages,
+    shareCrossEngineMemory,
+    isolatedForeignHistory: !shareCrossEngineMemory && foreignTurnIndices.size > 0
   });
 
   const runInput: AgentRunInput = {
@@ -214,7 +230,9 @@ export async function executeNativeRun(
       persistAgentSessionAllowRules(deps.orchestrator, agent.agentId, session);
     },
     tokenEstimator: deps.getTokenEstimatorForModel(model.id),
-    projectionCache: session.projectionCache
+    ...(shareCrossEngineMemory
+      ? { projectionCache: session.projectionCache }
+      : { disableSharedStateCard: true })
   };
 
   await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');

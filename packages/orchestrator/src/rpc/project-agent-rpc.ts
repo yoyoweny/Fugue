@@ -215,7 +215,8 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
     }
 
     if (acpConfigOptions && updated.engineType !== 'native') {
-      persistAgentAcpConfigOptions(ctx.orchestrator, updated, acpConfigOptions);
+      const discovered = ctx.sessionHost?.getBridgeDiscoveredMetadata?.(updated.engineType)?.configOptions;
+      persistAgentAcpConfigOptions(ctx.orchestrator, updated, acpConfigOptions, discovered);
     }
 
     if (modelId !== undefined) {

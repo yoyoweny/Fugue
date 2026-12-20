@@ -112,7 +112,7 @@ export function detectExceedingClearanceTier(
   }
   if (
     !allowedTierSet.has('confidential') &&
-    /(?:\btier\s*[:=]\s*["']?confidential\b|\baccessTier["']?\s*[:=]\s*["']?confidential["']?|\[clearance\s*[:=]\s*confidential\])/i.test(
+    /(?:\btier\s*[:=]\s*["']?confidential\b|\baccessTier["']?\s*[:=]\s*["']?confidential["']?|\[(?:clearance|kb)\s*[:=]\s*confidential\])/i.test(
       text
     )
   ) {
@@ -120,7 +120,7 @@ export function detectExceedingClearanceTier(
   }
   if (
     !allowedTierSet.has('internal') &&
-    /(?:\btier\s*[:=]\s*["']?internal\b|\baccessTier["']?\s*[:=]\s*["']?internal["']?|\[clearance\s*[:=]\s*internal\])/i.test(
+    /(?:\btier\s*[:=]\s*["']?internal\b|\baccessTier["']?\s*[:=]\s*["']?internal["']?|\[(?:clearance|kb)\s*[:=]\s*internal\])/i.test(
       text
     )
   ) {

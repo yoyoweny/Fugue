@@ -10,13 +10,19 @@ import {
 import type { LocalProviderVault } from '../provider-vault.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
+import { withStateCardLock } from '../session/deterministic-state-card.js';
 import { captureConversationMetaPayload } from './delta-apply-events.js';
-import { sanitizePlanForCloudSync, sanitizeStateCardForCloudSync } from './delta-state-plan.js';
+import {
+  loadCloudClearanceMaps,
+  sanitizePlanForCloudSync,
+  sanitizeStateCardForCloudSync
+} from './delta-state-plan.js';
 import { compareLwwTimestamps, stripCanonicalMessagesForSync } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
 import {
   computePayloadDigest,
   itemCompositeKey,
+  type CloudKnowledgeClearanceReader,
   type CloudStateCardAnchorAccess,
   type LwwVersionStamp,
   type PendingOutboxEventEntry,
@@ -35,6 +41,7 @@ export interface DeltaLocalDiffContext {
   runtimeSettings?: RuntimeSettingsStore;
   skillsManager?: SkillsManager;
   anchors?: CloudStateCardAnchorAccess;
+  knowledge?: CloudKnowledgeClearanceReader;
   stateStore: CloudStateStore;
   outbox: DeltaOutboxBuffers;
 }
@@ -196,6 +203,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
 
   // 5. Standalone Conversations, StateCards, Plans & Stripped Messages (`__general__`)
   const generalWorkspaceRoot = orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)?.workspaceRoot;
+  const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
   const standaloneAgents = orchestrator.store.listProjectAgents(GENERAL_WORKSPACE_PROJECT_ID);
   const activeConvIds = new Set<string>();
   for (const agent of standaloneAgents) {
@@ -209,25 +217,53 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
     }
 
     if (ctx.anchors?.loadStateCard) {
-      const rawCard = await ctx.anchors
-        .loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, agent.agentId)
-        .catch(() => undefined);
+      const cardItemKey = `card:${agent.agentId}`;
+      const cardComposite = itemCompositeKey('conversation_state', cardItemKey);
+      const rawCard = await withStateCardLock(
+        GENERAL_WORKSPACE_PROJECT_ID,
+        agent.agentId,
+        () => ctx.anchors!.loadStateCard!(GENERAL_WORKSPACE_PROJECT_ID, agent.agentId)
+      ).catch(() => undefined);
       if (rawCard) {
-        const sanitizedCard = sanitizeStateCardForCloudSync(rawCard, generalWorkspaceRoot);
-        stageItemIfChanged(stateStore, outbox, 'conversation_state', `card:${agent.agentId}`, {
+        const sanitizedCard = sanitizeStateCardForCloudSync(
+          rawCard,
+          generalWorkspaceRoot,
+          clearance
+        );
+        stageItemIfChanged(stateStore, outbox, 'conversation_state', cardItemKey, {
           conversationId: agent.agentId,
           card: sanitizedCard
         });
+      } else if (meta.itemDigests[cardComposite] !== undefined) {
+        stageItemIfChanged(
+          stateStore,
+          outbox,
+          'conversation_state',
+          cardItemKey,
+          { conversationId: agent.agentId, deleted: true },
+          { deleted: true }
+        );
       }
     }
 
+    const planItemKey = `plan:${agent.agentId}`;
+    const planComposite = itemCompositeKey('conversation_plan', planItemKey);
     const rawPlan = orchestrator.store.getAgentPlan(agent.agentId);
     if (rawPlan && rawPlan.steps.length > 0) {
-      const sanitizedPlan = sanitizePlanForCloudSync(rawPlan, generalWorkspaceRoot);
-      stageItemIfChanged(stateStore, outbox, 'conversation_plan', `plan:${agent.agentId}`, {
+      const sanitizedPlan = sanitizePlanForCloudSync(rawPlan, generalWorkspaceRoot, clearance);
+      stageItemIfChanged(stateStore, outbox, 'conversation_plan', planItemKey, {
         conversationId: agent.agentId,
         plan: sanitizedPlan
       });
+    } else if (meta.itemDigests[planComposite] !== undefined) {
+      stageItemIfChanged(
+        stateStore,
+        outbox,
+        'conversation_plan',
+        planItemKey,
+        { conversationId: agent.agentId, deleted: true },
+        { deleted: true }
+      );
     }
 
     const stripped = stripCanonicalMessagesForSync(

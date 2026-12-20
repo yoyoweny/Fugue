@@ -339,6 +339,11 @@ export function ChatComposer(props: ChatComposerProps) {
                   acpAgents={props.acpAgents}
                   acpHealthById={props.acpHealthById}
                   acpHandleState={props.acpHandleState}
+                  draftAcpConfigOptions={
+                    props.isDraftMode && props.newChatDraft?.engineType === props.effectiveEngineType
+                      ? props.newChatDraft.acpConfigOptions
+                      : undefined
+                  }
                   enabledBridges={props.enabledBridges}
                   enabledModels={props.enabledModels}
                   models={props.models}

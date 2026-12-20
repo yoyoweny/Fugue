@@ -28,6 +28,7 @@ import { runLegacyDomainSync } from './legacy-domain-sync.js';
 import type { CloudStateStore } from './state-store.js';
 import {
   CloudHttpStatusError,
+  type CloudKnowledgeClearanceReader,
   type CloudStateCardAnchorAccess,
   type UnlockedE2eeState
 } from './types.js';
@@ -38,6 +39,7 @@ export interface CloudE2eeSyncEngineDeps {
   runtimeSettings?: RuntimeSettingsStore;
   skillsManager?: SkillsManager;
   anchors?: CloudStateCardAnchorAccess;
+  knowledge?: CloudKnowledgeClearanceReader;
   stateStore: CloudStateStore;
   httpClient: CloudHttpClient;
   isClosed: () => boolean;
@@ -200,6 +202,7 @@ export class CloudE2eeSyncEngine {
       runtimeSettings: this.deps.runtimeSettings,
       skillsManager: this.deps.skillsManager,
       anchors: this.deps.anchors,
+      knowledge: this.deps.knowledge,
       stateStore: this.deps.stateStore,
       outbox: this.outbox
     };
@@ -266,6 +269,7 @@ export class CloudE2eeSyncEngine {
           runtimeSettings: this.deps.runtimeSettings,
           skillsManager: this.deps.skillsManager,
           anchors: this.deps.anchors,
+          knowledge: this.deps.knowledge,
           stateStore: this.deps.stateStore,
           pendingItemOutbox: this.outbox.pendingItemOutbox,
           onStandaloneAgentDeleted: this.deps.onStandaloneAgentDeleted,
@@ -321,6 +325,8 @@ export class CloudE2eeSyncEngine {
       {
         isClosed: this.deps.isClosed,
         orchestrator: this.deps.orchestrator,
+        anchors: this.deps.anchors,
+        knowledge: this.deps.knowledge,
         stateStore: this.deps.stateStore,
         outbox: this.outbox,
         activeStandaloneRunText: this.activeStandaloneRunText,

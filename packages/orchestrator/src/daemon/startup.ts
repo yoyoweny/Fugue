@@ -257,6 +257,7 @@ export async function startLocalDaemonFromEnv(
     resourceGovernor,
     acpController,
     sessionHost,
+    knowledge: kbRuntime.knowledgeEngine,
     getGateway: () => gatewayRef
   });
   cloudConnectorRef = cloudConnector;

@@ -264,6 +264,15 @@ export class WorkbenchStoreWorkspaceLayer extends WorkbenchStoreBase {
   setDraftReasoningEffort(effort: ReasoningEffortLevel): void {
     sessionsSlice.setDraftReasoningEffort(this.ctx, effort);
   }
+  setDraftAcpConfigOption(
+    engineType: AgentEngineType,
+    configId: string,
+    value: string,
+    targetModelId?: string,
+    maybeEffort?: ReasoningEffortLevel
+  ): void {
+    sessionsSlice.setDraftAcpConfigOption(this.ctx, engineType, configId, value, targetModelId, maybeEffort);
+  }
   setDraftPermissionMode(mode?: ExecutionPermissionMode): void {
     sessionsSlice.setDraftPermissionMode(this.ctx, mode);
   }

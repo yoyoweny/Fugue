@@ -55,6 +55,7 @@ export async function submitDraftPrompt(
     engineType: draft.engineType,
     modelId: draft.modelId,
     reasoningEffort: normalizeReasoningEffort(draft.reasoningEffort) ?? 'default',
+    acpConfigOptions: draft.acpConfigOptions ? { ...draft.acpConfigOptions } : undefined,
     permissionMode: normalizeExecutionPermissionMode(draft.permissionMode),
     swarmMode: Boolean(draft.swarmMode)
   };
@@ -168,6 +169,22 @@ export async function submitDraftPrompt(
     [created.agentId]: draftSnapshot.reasoningEffort
   };
   writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(nextEffortMap));
+
+  if (
+    draftSnapshot.acpConfigOptions &&
+    Object.keys(draftSnapshot.acpConfigOptions).length > 0 &&
+    created.engineType !== 'native' &&
+    currentState.connectionMode === 'live' &&
+    client
+  ) {
+    await client
+      .updateAgentConfig({
+        agentId: created.agentId,
+        engineType: created.engineType,
+        acpConfigOptions: draftSnapshot.acpConfigOptions
+      })
+      .catch(() => undefined);
+  }
 
   ctx.setState((prev) => {
     const stillOnSubmittedDraft =

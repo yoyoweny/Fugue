@@ -186,7 +186,7 @@ export const EN_SETTINGS: SettingsDomainMessages = {
     autoProbeOnBootLabel: 'Auto-refresh local CLI agents on launch',
     autoProbeOnBootDesc: 'Automatically refresh health status for enabled local CLI agents on launch',
     scanLocalAgentsNow: 'Scan Now',
-    shareCrossEngineMemoryLabel: 'Share Conversation Memory Across Engines (On by default)',
+    shareCrossEngineMemoryLabel: 'Share Conversation Memory Across Engines',
     shareCrossEngineMemoryDesc:
       'Automatically carry over conversation context and key conclusions when switching agents or models',
     configured: 'Configured',

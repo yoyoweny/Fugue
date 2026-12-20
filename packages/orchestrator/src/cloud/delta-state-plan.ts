@@ -1,83 +1,44 @@
-import {
-  MAX_STATE_CARD_UTF8_BYTES,
-  scrubPersonalPathsInText,
-  serializeStateCardJson
-} from '@fugue/client-core';
-import type {
-  AgentPlanSnapshot,
-  AgentPlanStep,
-  AnchoredStateCard,
-  PlanStepStatus
-} from '@fugue/protocol';
+import type { AgentPlanSnapshot, AgentPlanStep, AnchoredStateCard } from '@fugue/protocol';
 import {
   GENERAL_WORKSPACE_PROJECT_ID,
   type LocalWorkspaceOrchestrator
 } from '../orchestrator.js';
+import { withStateCardLock } from '../session/deterministic-state-card.js';
+import {
+  ALL_STATE_CARD_SECTIONS,
+  isValidRemoteConversationPlanPayload,
+  isValidRemoteConversationStatePayload,
+  isValidSectionValue,
+  loadCloudClearanceMaps,
+  parseConversationPlanItemKey,
+  parseConversationStateItemKey,
+  sanitizePlanForCloudSync,
+  sanitizeStateCardForCloudSync,
+  type CloudClearanceMaps,
+  type StateCardSectionName
+} from './delta-state-plan-validation.js';
+import { compareLwwTimestamps } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
 import {
   computePayloadDigest,
   isRecord,
   itemCompositeKey,
-  type CloudStateCardAnchorAccess
+  type CloudKnowledgeClearanceReader,
+  type CloudStateCardAnchorAccess,
+  type LwwVersionStamp
 } from './types.js';
 
-export type StateCardSectionName =
-  | 'goal'
-  | 'consensus'
-  | 'files'
-  | 'ruled_out'
-  | 'directives'
-  | 'focus'
-  | 'next_steps';
-
-const VALID_CARD_SECTIONS = new Set<string>([
-  'goal',
-  'consensus',
-  'files',
-  'ruled_out',
-  'directives',
-  'focus',
-  'next_steps'
-]);
-
-const VALID_PLAN_STATUSES = new Set<PlanStepStatus>([
-  'pending',
-  'in_progress',
-  'completed',
-  'skipped'
-]);
-
-export interface ParsedConversationStateKey {
-  conversationId: string;
-  section?: StateCardSectionName;
-}
-
-export function parseConversationStateItemKey(itemKey: string): ParsedConversationStateKey | null {
-  const trimmed = itemKey.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('card:')) {
-    const rest = trimmed.slice('card:'.length);
-    const lastColon = rest.lastIndexOf(':');
-    if (lastColon > 0) {
-      const maybeSection = rest.slice(lastColon + 1);
-      if (VALID_CARD_SECTIONS.has(maybeSection)) {
-        const convId = rest.slice(0, lastColon).trim();
-        return convId
-          ? { conversationId: convId, section: maybeSection as StateCardSectionName }
-          : null;
-      }
-    }
-    return rest.trim() ? { conversationId: rest.trim() } : null;
-  }
-  return { conversationId: trimmed };
-}
-
-export function parseConversationPlanItemKey(itemKey: string): string | null {
-  const trimmed = itemKey.trim();
-  if (!trimmed) return null;
-  const raw = trimmed.startsWith('plan:') ? trimmed.slice('plan:'.length).trim() : trimmed;
-  return raw || null;
-}
+export {
+  isValidRemoteConversationPlanPayload,
+  isValidRemoteConversationStatePayload,
+  loadCloudClearanceMaps,
+  parseConversationPlanItemKey,
+  parseConversationStateItemKey,
+  sanitizePlanForCloudSync,
+  sanitizeStateCardForCloudSync,
+  type CloudClearanceMaps,
+  type StateCardSectionName
+};
 
 function emptyAnchoredStateCard(): AnchoredStateCard {
   return {
@@ -92,99 +53,23 @@ function emptyAnchoredStateCard(): AnchoredStateCard {
   };
 }
 
-function isWholeStateCardLike(raw: unknown): raw is AnchoredStateCard {
-  if (!isRecord(raw)) return false;
-  return (
-    Array.isArray(raw.slot1_goalAndHardConstraintsRef) ||
-    Array.isArray(raw.slot2_architecturalConsensus) ||
-    Array.isArray(raw.slot3_modifiedFilesLedger) ||
-    Array.isArray(raw.slot4_ruledOutHypothesesAndFixes) ||
-    Array.isArray(raw.slot5_keyUserDirectivesVerbatim) ||
-    typeof raw.slot6_currentActiveFocus === 'string' ||
-    Array.isArray(raw.slot7_pendingNextSteps)
-  );
+const SECTION_TO_FIELD: Readonly<Record<StateCardSectionName, keyof AnchoredStateCard>> = {
+  goal: 'slot1_goalAndHardConstraintsRef',
+  consensus: 'slot2_architecturalConsensus',
+  files: 'slot3_modifiedFilesLedger',
+  ruled_out: 'slot4_ruledOutHypothesesAndFixes',
+  directives: 'slot5_keyUserDirectivesVerbatim',
+  focus: 'slot6_currentActiveFocus',
+  next_steps: 'slot7_pendingNextSteps'
+};
+
+function getCardSectionValue(card: AnchoredStateCard, section: StateCardSectionName): unknown {
+  return card[SECTION_TO_FIELD[section]];
 }
 
-/**
- * Validates incoming `conversation_state` LWW payload BEFORE LWW metadata mutation so malformed
- * or stub payloads never poison `itemVersions` / `itemDigests`.
- */
-export function isValidRemoteConversationStatePayload(
-  itemKey: string,
-  payload: unknown,
-  deleted: boolean
-): boolean {
-  const parsedKey = parseConversationStateItemKey(itemKey);
-  if (!parsedKey) return false;
-  if (deleted) return true;
-  if (!isRecord(payload)) return false;
-  if (parsedKey.section) {
-    return 'value' in payload;
-  }
-  const candidate = isRecord(payload.card) ? payload.card : payload;
-  return isWholeStateCardLike(candidate);
-}
-
-/**
- * Validates incoming `conversation_plan` LWW payload BEFORE LWW metadata mutation.
- */
-export function isValidRemoteConversationPlanPayload(
-  itemKey: string,
-  payload: unknown,
-  deleted: boolean
-): boolean {
-  if (!parseConversationPlanItemKey(itemKey)) return false;
-  if (deleted) return true;
-  if (!isRecord(payload)) return false;
-  const candidate = isRecord(payload.plan) ? payload.plan : payload;
-  return isRecord(candidate) && Array.isArray(candidate.steps);
-}
-
-export function sanitizeStateCardForCloudSync(
-  card: AnchoredStateCard,
-  workspaceRoot?: string
-): AnchoredStateCard {
-  return serializeStateCardJson(card, {
-    ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
-    maxBytes: MAX_STATE_CARD_UTF8_BYTES
-  }).card;
-}
-
-export function sanitizePlanForCloudSync(
-  plan: AgentPlanSnapshot,
-  workspaceRoot?: string
-): AgentPlanSnapshot {
-  const steps: AgentPlanStep[] = [];
-  for (let i = 0; i < plan.steps.length; i += 1) {
-    const raw = plan.steps[i];
-    if (!raw || typeof raw.title !== 'string') continue;
-    const title = scrubPersonalPathsInText(raw.title, workspaceRoot).trim();
-    if (!title) continue;
-    const status: PlanStepStatus = VALID_PLAN_STATUSES.has(raw.status)
-      ? raw.status
-      : 'pending';
-    steps.push({
-      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `step_${i + 1}`,
-      title: title.slice(0, 280),
-      status
-    });
-  }
-  const title =
-    typeof plan.title === 'string' && plan.title.trim().length > 0
-      ? scrubPersonalPathsInText(plan.title, workspaceRoot).trim().slice(0, 240)
-      : undefined;
-  return {
-    agentId: plan.agentId,
-    ...(title !== undefined ? { title } : {}),
-    ...(typeof plan.awaitingApproval === 'boolean'
-      ? { awaitingApproval: plan.awaitingApproval }
-      : {}),
-    steps,
-    updatedAt:
-      typeof plan.updatedAt === 'number' && Number.isFinite(plan.updatedAt)
-        ? plan.updatedAt
-        : Date.now()
-  };
+function clearCardSection(card: AnchoredStateCard, section: StateCardSectionName): AnchoredStateCard {
+  const field = SECTION_TO_FIELD[section];
+  return { ...card, [field]: section === 'focus' ? '' : [] };
 }
 
 function applySectionPatchToCard(
@@ -196,55 +81,82 @@ function applySectionPatchToCard(
 ): AnchoredStateCard {
   const next: AnchoredStateCard = {
     ...base,
-    ...(typeof compactionGeneration === 'number' &&
-    compactionGeneration > base.compactionGeneration
+    ...(typeof compactionGeneration === 'number' && compactionGeneration > base.compactionGeneration
       ? { compactionGeneration: Math.floor(compactionGeneration) }
       : {}),
-    ...(typeof coveredThroughTurn === 'number' &&
-    coveredThroughTurn > (base.coveredThroughTurn ?? 0)
+    ...(typeof coveredThroughTurn === 'number' && coveredThroughTurn > (base.coveredThroughTurn ?? 0)
       ? { coveredThroughTurn: Math.floor(coveredThroughTurn) }
       : {})
   };
-  switch (section) {
-    case 'goal':
-      if (Array.isArray(value)) next.slot1_goalAndHardConstraintsRef = value.map(String);
-      break;
-    case 'consensus':
-      if (Array.isArray(value)) next.slot2_architecturalConsensus = value.map(String);
-      break;
-    case 'files':
-      if (Array.isArray(value)) {
-        next.slot3_modifiedFilesLedger = value as AnchoredStateCard['slot3_modifiedFilesLedger'];
-      }
-      break;
-    case 'ruled_out':
-      if (Array.isArray(value)) {
-        next.slot4_ruledOutHypothesesAndFixes =
-          value as AnchoredStateCard['slot4_ruledOutHypothesesAndFixes'];
-      }
-      break;
-    case 'directives':
-      if (Array.isArray(value)) next.slot5_keyUserDirectivesVerbatim = value.map(String);
-      break;
-    case 'focus':
-      if (typeof value === 'string') next.slot6_currentActiveFocus = value;
-      break;
-    case 'next_steps':
-      if (Array.isArray(value)) next.slot7_pendingNextSteps = value.map(String);
-      break;
+  if (!isValidSectionValue(section, value)) return next;
+  if (section === 'files') {
+    next.slot3_modifiedFilesLedger = (
+      value as Array<{ path: string; symbolsChanged?: string[]; changeSummary?: string }>
+    ).map((e) => ({ path: e.path, symbolsChanged: e.symbolsChanged ? [...e.symbolsChanged] : [], changeSummary: e.changeSummary ?? '' }));
+  } else if (section === 'ruled_out') {
+    next.slot4_ruledOutHypothesesAndFixes = (
+      value as Array<{ issue: string; failedAttempt?: string; rootCauseOrResolution?: string }>
+    ).map((e) => ({ issue: e.issue, failedAttempt: e.failedAttempt ?? '', rootCauseOrResolution: e.rootCauseOrResolution ?? '' }));
+  } else if (section === 'focus') {
+    next.slot6_currentActiveFocus = value as string;
+  } else {
+    (next as unknown as Record<string, unknown>)[SECTION_TO_FIELD[section]] = [...(value as string[])];
   }
   return next;
+}
+
+function readSectionFromPartialCard(
+  incoming: Partial<AnchoredStateCard>,
+  section: StateCardSectionName
+): { present: boolean; value: unknown } {
+  const field = SECTION_TO_FIELD[section];
+  return { present: field in incoming, value: incoming[field] };
+}
+
+export function canApplyConversationStateRecord(
+  orchestrator: LocalWorkspaceOrchestrator,
+  anchors: CloudStateCardAnchorAccess | undefined,
+  itemKey: string,
+  payload: unknown,
+  deleted: boolean
+): boolean {
+  if (!anchors?.saveStateCard) return false;
+  if (!orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)) return false;
+  const parsed = parseConversationStateItemKey(itemKey);
+  if (!parsed) return false;
+  if (!isValidRemoteConversationStatePayload(itemKey, payload, deleted)) return false;
+  const existingAgent = orchestrator.store.getAgent(parsed.conversationId);
+  if (existingAgent && existingAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) {
+    return false;
+  }
+  return true;
+}
+
+export function canApplyConversationPlanRecord(
+  orchestrator: LocalWorkspaceOrchestrator,
+  itemKey: string,
+  payload: unknown,
+  deleted: boolean
+): boolean {
+  if (!orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)) return false;
+  const conversationId = parseConversationPlanItemKey(itemKey);
+  if (!conversationId) return false;
+  if (!isValidRemoteConversationPlanPayload(itemKey, payload, deleted)) return false;
+  const existingAgent = orchestrator.store.getAgent(conversationId);
+  return Boolean(existingAgent && existingAgent.projectId === GENERAL_WORKSPACE_PROJECT_ID);
 }
 
 export async function applyRemoteConversationStateItem(
   ctx: {
     orchestrator: LocalWorkspaceOrchestrator;
     anchors?: CloudStateCardAnchorAccess;
+    knowledge?: CloudKnowledgeClearanceReader;
     stateStore: CloudStateStore;
   },
   itemKey: string,
   payload: unknown,
-  deleted: boolean
+  deleted: boolean,
+  incomingStamp?: LwwVersionStamp
 ): Promise<void> {
   if (!ctx.anchors?.saveStateCard) return;
   const generalProj = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID);
@@ -252,60 +164,140 @@ export async function applyRemoteConversationStateItem(
   const parsedKey = parseConversationStateItemKey(itemKey);
   if (!parsedKey) return;
   const { conversationId, section } = parsedKey;
-
-  if (deleted) {
-    if (!section) {
-      await ctx.anchors
-        .saveStateCard(GENERAL_WORKSPACE_PROJECT_ID, conversationId, emptyAnchoredStateCard())
-        .catch(() => undefined);
-    }
+  const existingAgent = ctx.orchestrator.store.getAgent(conversationId);
+  if (existingAgent && existingAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) {
     return;
   }
-  if (!isRecord(payload)) return;
 
-  const existing =
-    (await ctx.anchors
-      .loadStateCard?.(GENERAL_WORKSPACE_PROJECT_ID, conversationId)
-      .catch(() => undefined)) ?? emptyAnchoredStateCard();
+  const meta = ctx.stateStore.current;
+  const wholeComposite = itemCompositeKey('conversation_state', `card:${conversationId}`);
+  const stamp: LwwVersionStamp = incomingStamp ?? {
+    calibratedTsMs: ctx.stateStore.calibratedNowMs(),
+    deviceId: meta.deviceId
+  };
 
-  let mergedRaw: AnchoredStateCard;
-  if (section) {
-    mergedRaw = applySectionPatchToCard(
-      existing,
-      section,
-      payload.value,
-      typeof payload.compactionGeneration === 'number' ? payload.compactionGeneration : undefined,
-      typeof payload.coveredThroughTurn === 'number' ? payload.coveredThroughTurn : undefined
+  try {
+    await withStateCardLock(GENERAL_WORKSPACE_PROJECT_ID, conversationId, async () => {
+      if (deleted && !section) {
+        if (ctx.anchors?.deleteStateCard) {
+          await ctx.anchors
+            .deleteStateCard(GENERAL_WORKSPACE_PROJECT_ID, conversationId)
+            .catch(() => undefined);
+        }
+        meta.itemVersions[wholeComposite] = stamp;
+        delete meta.itemDigests[wholeComposite];
+        for (const sec of ALL_STATE_CARD_SECTIONS) {
+          const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${sec}`);
+          meta.itemVersions[secKey] = stamp;
+          delete meta.itemDigests[secKey];
+        }
+        return;
+      }
+
+      const existing =
+        (await ctx.anchors
+          ?.loadStateCard?.(GENERAL_WORKSPACE_PROJECT_ID, conversationId)
+          .catch(() => undefined)) ?? emptyAnchoredStateCard();
+
+      let mergedRaw: AnchoredStateCard = existing;
+      if (section) {
+        const wholeStamp = meta.itemVersions[wholeComposite];
+        if (wholeStamp && compareLwwTimestamps(stamp, wholeStamp) <= 0) {
+          return;
+        }
+        if (deleted) {
+          mergedRaw = clearCardSection(existing, section);
+        } else if (isRecord(payload)) {
+          mergedRaw = applySectionPatchToCard(
+            existing,
+            section,
+            payload.value,
+            typeof payload.compactionGeneration === 'number'
+              ? payload.compactionGeneration
+              : undefined,
+            typeof payload.coveredThroughTurn === 'number'
+              ? payload.coveredThroughTurn
+              : undefined
+          );
+        }
+      } else if (isRecord(payload)) {
+        const incomingCard = (
+          'card' in payload && isRecord(payload.card) ? payload.card : payload
+        ) as Partial<AnchoredStateCard>;
+        mergedRaw = {
+          ...existing,
+          compactionGeneration: Math.max(
+            existing.compactionGeneration,
+            typeof incomingCard.compactionGeneration === 'number' &&
+              Number.isInteger(incomingCard.compactionGeneration) &&
+              incomingCard.compactionGeneration >= 0
+              ? incomingCard.compactionGeneration
+              : 0
+          ),
+          ...(typeof incomingCard.coveredThroughTurn === 'number' &&
+          incomingCard.coveredThroughTurn > (existing.coveredThroughTurn ?? 0)
+            ? { coveredThroughTurn: incomingCard.coveredThroughTurn }
+            : {}),
+          ...(typeof incomingCard.topicCue === 'string'
+            ? { topicCue: incomingCard.topicCue }
+            : {})
+        };
+        for (const sec of ALL_STATE_CARD_SECTIONS) {
+          const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${sec}`);
+          const secStamp = meta.itemVersions[secKey];
+          if (secStamp && compareLwwTimestamps(stamp, secStamp) <= 0) {
+            continue;
+          }
+          const incomingSec = readSectionFromPartialCard(incomingCard, sec);
+          if (incomingSec.present && isValidSectionValue(sec, incomingSec.value)) {
+            mergedRaw = applySectionPatchToCard(mergedRaw, sec, incomingSec.value);
+            meta.itemVersions[secKey] = stamp;
+          }
+        }
+      }
+
+      const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
+      const normalized = sanitizeStateCardForCloudSync(
+        mergedRaw,
+        generalProj.workspaceRoot,
+        clearance
+      );
+      await ctx.anchors!.saveStateCard!(GENERAL_WORKSPACE_PROJECT_ID, conversationId, normalized);
+
+      // Keep whole-card digest aligned after ANY whole or section merge so
+      // `enqueueLocalStateDiffs` never echo-pushes the merged card back in a loop.
+      // Only update `itemVersions[wholeComposite]` for whole-card writes so older
+      // whole-cards carrying other missing sections can still merge per-section LWW.
+      meta.itemDigests[wholeComposite] = computePayloadDigest({
+        conversationId,
+        card: normalized
+      });
+      if (section) {
+        const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${section}`);
+        meta.itemVersions[secKey] = stamp;
+        meta.itemDigests[secKey] = computePayloadDigest({
+          conversationId,
+          value: getCardSectionValue(normalized, section)
+        });
+      } else {
+        const prevWholeStamp = meta.itemVersions[wholeComposite];
+        if (!prevWholeStamp || compareLwwTimestamps(stamp, prevWholeStamp) > 0) {
+          meta.itemVersions[wholeComposite] = stamp;
+        }
+      }
+    });
+  } catch (err) {
+    console.warn(
+      `[cloud-sync] Skipped malformed conversation_state for "${itemKey}":`,
+      err instanceof Error ? err.message : String(err)
     );
-  } else {
-    const incomingCard = (isRecord(payload.card) ? payload.card : payload) as Partial<AnchoredStateCard>;
-    mergedRaw = {
-      ...existing,
-      ...incomingCard,
-      compactionGeneration: Math.max(
-        existing.compactionGeneration,
-        typeof incomingCard.compactionGeneration === 'number' &&
-          Number.isFinite(incomingCard.compactionGeneration)
-          ? Math.floor(incomingCard.compactionGeneration)
-          : 0
-      )
-    };
-  }
-
-  const normalized = sanitizeStateCardForCloudSync(mergedRaw, generalProj.workspaceRoot);
-  await ctx.anchors
-    .saveStateCard(GENERAL_WORKSPACE_PROJECT_ID, conversationId, normalized)
-    .catch(() => undefined);
-
-  if (!section) {
-    ctx.stateStore.current.itemDigests[itemCompositeKey('conversation_state', `card:${conversationId}`)] =
-      computePayloadDigest({ conversationId, card: normalized });
   }
 }
 
 export async function applyRemoteConversationPlanItem(
   ctx: {
     orchestrator: LocalWorkspaceOrchestrator;
+    knowledge?: CloudKnowledgeClearanceReader;
     stateStore: CloudStateStore;
   },
   itemKey: string,
@@ -321,36 +313,49 @@ export async function applyRemoteConversationPlanItem(
     return;
   }
 
-  if (deleted) {
-    const cleared: AgentPlanSnapshot = {
-      agentId: conversationId,
-      steps: [],
-      updatedAt: ctx.stateStore.calibratedNowMs()
-    };
-    ctx.orchestrator.store.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, cleared);
-    return;
+  try {
+    const composite = itemCompositeKey('conversation_plan', `plan:${conversationId}`);
+    if (deleted) {
+      const cleared: AgentPlanSnapshot = {
+        agentId: conversationId,
+        steps: [],
+        updatedAt: ctx.stateStore.calibratedNowMs()
+      };
+      ctx.orchestrator.store.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, cleared);
+      delete ctx.stateStore.current.itemDigests[composite];
+      return;
+    }
+
+    if (!isRecord(payload)) return;
+    const candidate = 'plan' in payload && isRecord(payload.plan) ? payload.plan : payload;
+    if (!Array.isArray(candidate.steps)) return;
+
+    const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
+    const normalized = sanitizePlanForCloudSync(
+      {
+        agentId: conversationId,
+        ...(typeof candidate.title === 'string' ? { title: candidate.title } : {}),
+        ...(typeof candidate.awaitingApproval === 'boolean'
+          ? { awaitingApproval: candidate.awaitingApproval }
+          : {}),
+        steps: candidate.steps as AgentPlanStep[],
+        updatedAt:
+          typeof candidate.updatedAt === 'number' && Number.isFinite(candidate.updatedAt)
+            ? candidate.updatedAt
+            : ctx.stateStore.calibratedNowMs()
+      },
+      generalProj.workspaceRoot,
+      clearance
+    );
+    ctx.orchestrator.store.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, normalized);
+    ctx.stateStore.current.itemDigests[composite] = computePayloadDigest({
+      conversationId,
+      plan: normalized
+    });
+  } catch (err) {
+    console.warn(
+      `[cloud-sync] Skipped malformed conversation_plan for "${itemKey}":`,
+      err instanceof Error ? err.message : String(err)
+    );
   }
-
-  if (!isRecord(payload)) return;
-  const candidate = isRecord(payload.plan) ? payload.plan : payload;
-  if (!Array.isArray(candidate.steps)) return;
-
-  const normalized = sanitizePlanForCloudSync(
-    {
-      agentId: conversationId,
-      ...(typeof candidate.title === 'string' ? { title: candidate.title } : {}),
-      ...(typeof candidate.awaitingApproval === 'boolean'
-        ? { awaitingApproval: candidate.awaitingApproval }
-        : {}),
-      steps: candidate.steps as AgentPlanStep[],
-      updatedAt:
-        typeof candidate.updatedAt === 'number' && Number.isFinite(candidate.updatedAt)
-          ? candidate.updatedAt
-          : ctx.stateStore.calibratedNowMs()
-    },
-    generalProj.workspaceRoot
-  );
-  ctx.orchestrator.store.upsertAgentPlan(GENERAL_WORKSPACE_PROJECT_ID, normalized);
-  ctx.stateStore.current.itemDigests[itemCompositeKey('conversation_plan', `plan:${conversationId}`)] =
-    computePayloadDigest({ conversationId, plan: normalized });
 }

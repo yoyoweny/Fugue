@@ -127,6 +127,8 @@ export interface AgentRunInput {
   tokenEstimator?: DynamicTokenEstimator;
   /** Optional per-session window-scoped projection cache for lossless multi-model switching. */
   projectionCache?: SessionProjectionCache;
+  /** When true (`shareCrossEngineMemory: false`), skips loading the shared cross-engine AnchoredStateCard. */
+  disableSharedStateCard?: boolean;
   signal?: AbortSignal;
 }
 

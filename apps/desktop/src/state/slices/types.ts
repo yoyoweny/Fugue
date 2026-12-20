@@ -75,6 +75,7 @@ export interface NewChatDraftState {
   engineType: AgentEngineType;
   modelId: string;
   reasoningEffort: ReasoningEffortLevel;
+  acpConfigOptions?: Record<string, string>;
   permissionMode?: ExecutionPermissionMode;
   swarmMode?: boolean;
 }

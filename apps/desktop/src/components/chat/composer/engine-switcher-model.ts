@@ -170,7 +170,12 @@ export function buildOrderedLocalAgentItems(params: {
       (desc ? deriveAcpAgentHealth(desc) : undefined);
     const status: AcpPresetHealthStatus = health?.status ?? (desc?.available ? 'available' : 'disabled');
     const ready = Boolean(desc?.enabled && desc?.available);
-    const liveMatch = acpHandleState && activeEngineType === engineType ? acpHandleState : undefined;
+    const liveMatch =
+      acpHandleState &&
+      acpHandleState.engineType === engineType &&
+      activeEngineType === engineType
+        ? acpHandleState
+        : undefined;
 
     const models = mergeModelInfos(
       liveMatch?.availableModels,
@@ -178,10 +183,22 @@ export function buildOrderedLocalAgentItems(params: {
       desc?.defaultModel,
       activeEngineType === engineType ? (liveMatch?.currentModelId ?? activeModelId) : undefined
     );
+    const discoveredOpts = desc?.discoveredConfigOptions ?? [];
+    const discoveredById = new Map(discoveredOpts.map((opt) => [opt.id, opt]));
     const configOptions =
       liveMatch?.configOptions && liveMatch.configOptions.length > 0
-        ? liveMatch.configOptions
-        : (desc?.discoveredConfigOptions ?? []);
+        ? [
+            ...liveMatch.configOptions.map((opt) => {
+              const fallback = discoveredById.get(opt.id);
+              return !fallback || opt.options.length >= fallback.options.length
+                ? opt
+                : { ...fallback, currentValue: opt.currentValue ?? fallback.currentValue };
+            }),
+            ...discoveredOpts.filter(
+              (opt) => !liveMatch.configOptions!.some((live) => live.id === opt.id)
+            )
+          ]
+        : discoveredOpts;
 
     items.push({
       key: engineType,

@@ -264,7 +264,7 @@ export function VirtualMessageList({
           );
           const divider = handoffDisplay.dividerBeforeMsgId.get(msg.id);
           const assistantModelLabel =
-            msg.role === 'assistant' && !msg.kind && !msg.fallbackNotice
+            msg.role === 'assistant' && (!msg.kind || msg.kind === 'chat') && !msg.fallbackNotice
               ? (handoffDisplay.attributionLabelByMsgId.get(msg.id) ??
                 resolveAssistantDisplayName(
                   msg.modelId,

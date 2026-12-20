@@ -26,6 +26,7 @@ export {
 } from './sessions-agents';
 export {
   cancelNewChatDraft,
+  setDraftAcpConfigOption,
   setDraftBranch,
   setDraftIsolationMode,
   setDraftModel,

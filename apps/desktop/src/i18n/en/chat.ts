@@ -104,7 +104,7 @@ export const EN_CHAT: ChatDomainMessages = {
     engineHandoffStatus: (engineLabel: string) => `Switched to ${engineLabel}`,
     handoffSwitchedEngine: (engineLabel: string, turns: number) =>
       turns > 0
-        ? `Switched to ${engineLabel} · Continuing ${turns} ${turns === 1 ? 'turn' : 'turns'}`
+        ? `Switched to ${engineLabel} · Synced ${turns} ${turns === 1 ? 'turn' : 'turns'}`
         : `Switched to ${engineLabel}`,
     handoffSwitchedModel: (modelLabel: string) => `Switched model to ${modelLabel}`,
     summaryHandoffStrip: (turns: number, engineLabel: string) =>

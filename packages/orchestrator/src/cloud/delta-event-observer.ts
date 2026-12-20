@@ -4,6 +4,7 @@ import {
   GENERAL_WORKSPACE_PROJECT_ID,
   type LocalWorkspaceOrchestrator
 } from '../orchestrator.js';
+import { withStateCardLock } from '../session/deterministic-state-card.js';
 import { isInternalSystemUserPromptText } from '../store.js';
 import { captureConversationMetaPayload } from './delta-apply-events.js';
 import {
@@ -11,13 +12,25 @@ import {
   stageItemIfChanged,
   type DeltaOutboxBuffers
 } from './delta-local-diff.js';
+import {
+  loadCloudClearanceMaps,
+  sanitizePlanForCloudSync,
+  sanitizeStateCardForCloudSync
+} from './delta-state-plan.js';
 import { stripCanonicalMessagesForSync } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
-import { REMOTE_SYNC_EVENT_RUN_PREFIX } from './types.js';
+import {
+  itemCompositeKey,
+  REMOTE_SYNC_EVENT_RUN_PREFIX,
+  type CloudKnowledgeClearanceReader,
+  type CloudStateCardAnchorAccess
+} from './types.js';
 
 export interface DeltaEventObserverContext {
   isClosed: () => boolean;
   orchestrator: LocalWorkspaceOrchestrator;
+  anchors?: CloudStateCardAnchorAccess;
+  knowledge?: CloudKnowledgeClearanceReader;
   stateStore: CloudStateStore;
   outbox: DeltaOutboxBuffers;
   activeStandaloneRunText: Map<string, { agentId: string; text: string }>;
@@ -117,6 +130,39 @@ export function observeLocalStandaloneConversationEvent(
     return;
   }
 
+  if (payload.type === 'plan.updated') {
+    const agent = ctx.orchestrator.store.getAgent(envelope.agentId);
+    if (!agent || agent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) {
+      return;
+    }
+    const workspaceRoot = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)?.workspaceRoot;
+    const planItemKey = `plan:${agent.agentId}`;
+    const planComposite = itemCompositeKey('conversation_plan', planItemKey);
+    void loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID)
+      .then((clearance) => {
+        if (ctx.isClosed()) return;
+        if (payload.plan.steps.length > 0) {
+          const sanitizedPlan = sanitizePlanForCloudSync(payload.plan, workspaceRoot, clearance);
+          stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_plan', planItemKey, {
+            conversationId: agent.agentId,
+            plan: sanitizedPlan
+          });
+        } else if (ctx.stateStore.current.itemDigests[planComposite] !== undefined) {
+          stageItemIfChanged(
+            ctx.stateStore,
+            ctx.outbox,
+            'conversation_plan',
+            planItemKey,
+            { conversationId: agent.agentId, deleted: true },
+            { deleted: true }
+          );
+        }
+        ctx.flushRealtimeOutboxIfUnlocked();
+      })
+      .catch(() => undefined);
+    return;
+  }
+
   if (payload.type === 'run.finished') {
     const tracked = ctx.activeStandaloneRunText.get(envelope.runId);
     ctx.activeStandaloneRunText.delete(envelope.runId);
@@ -128,7 +174,8 @@ export function observeLocalStandaloneConversationEvent(
       if (ctx.isClosed()) {
         return;
       }
-      const agent = ctx.orchestrator.store.getAgent(envelope.agentId);
+      try {
+        const agent = ctx.orchestrator.store.getAgent(envelope.agentId);
       if (!agent) {
         return;
       }
@@ -150,7 +197,8 @@ export function observeLocalStandaloneConversationEvent(
               messageId: m.messageId,
               text: m.text,
               originEngineType: m.originEngineType ?? agent.engineType,
-              originModelId: m.originModelId ?? agent.modelId
+              originModelId: m.originModelId ?? agent.modelId,
+              ...(m.handoffSummary !== undefined ? { handoffSummary: m.handoffSummary } : {})
             }))
           : tracked?.text.trim()
             ? [
@@ -190,6 +238,9 @@ export function observeLocalStandaloneConversationEvent(
           modelId: item.originModelId,
           originEngineType: item.originEngineType,
           originModelId: item.originModelId,
+          ...('handoffSummary' in item && item.handoffSummary !== undefined
+            ? { handoffSummary: item.handoffSummary }
+            : {}),
           calibratedTsMs: eventTs,
           sourceDeviceId: meta.deviceId
         };
@@ -203,7 +254,53 @@ export function observeLocalStandaloneConversationEvent(
         });
       }
 
-      ctx.flushRealtimeOutboxIfUnlocked();
+      const workspaceRoot = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)?.workspaceRoot;
+      void (async () => {
+        const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
+        if (ctx.isClosed()) return;
+        if (ctx.anchors?.loadStateCard) {
+          const rawCard = await withStateCardLock(
+            GENERAL_WORKSPACE_PROJECT_ID,
+            agent.agentId,
+            () => ctx.anchors!.loadStateCard!(GENERAL_WORKSPACE_PROJECT_ID, agent.agentId)
+          ).catch(() => undefined);
+          if (rawCard) {
+            const sanitizedCard = sanitizeStateCardForCloudSync(rawCard, workspaceRoot, clearance);
+            stageItemIfChanged(
+              ctx.stateStore,
+              ctx.outbox,
+              'conversation_state',
+              `card:${agent.agentId}`,
+              { conversationId: agent.agentId, card: sanitizedCard }
+            );
+          }
+        }
+        const rawPlan = ctx.orchestrator.store.getAgentPlan(agent.agentId);
+        const planItemKey = `plan:${agent.agentId}`;
+        const planComposite = itemCompositeKey('conversation_plan', planItemKey);
+        if (rawPlan && rawPlan.steps.length > 0) {
+          const sanitizedPlan = sanitizePlanForCloudSync(rawPlan, workspaceRoot, clearance);
+          stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_plan', planItemKey, {
+            conversationId: agent.agentId,
+            plan: sanitizedPlan
+          });
+        } else if (ctx.stateStore.current.itemDigests[planComposite] !== undefined) {
+          stageItemIfChanged(
+            ctx.stateStore,
+            ctx.outbox,
+            'conversation_plan',
+            planItemKey,
+            { conversationId: agent.agentId, deleted: true },
+            { deleted: true }
+          );
+        }
+        ctx.flushRealtimeOutboxIfUnlocked();
+      })().catch(() => {
+        ctx.flushRealtimeOutboxIfUnlocked();
+      });
+      } catch {
+        // Ignore teardown race if orchestrator store closes before microtask executes.
+      }
     });
   }
 }

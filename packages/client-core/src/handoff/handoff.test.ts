@@ -304,7 +304,7 @@ describe('@fugue/client-core cross-engine handoff & projection engine', () => {
     expect(preserved?.reason).toBe('preserved_selection');
 
     expect(formatEngineAttribution('acp:dsh', 'deepseek-reasoner')).toBe(
-      'DeepSeek Harness · deepseek-reasoner'
+      'DSH · deepseek-reasoner'
     );
     expect(formatEngineAttribution('native', 'gpt-4.1')).toBe('gpt-4.1');
   });

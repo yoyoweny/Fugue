@@ -312,7 +312,10 @@ export function SkillsSettingsPanel({
           checked={shareCrossEngineMemory}
           disabled={!onUpdateGeneralPreferences}
           onCheckedChange={(checked) => {
-            void onUpdateGeneralPreferences?.({ shareCrossEngineMemory: checked });
+            onError(null);
+            void Promise.resolve(
+              onUpdateGeneralPreferences?.({ shareCrossEngineMemory: checked })
+            ).catch((err) => onError(err instanceof Error ? err.message : String(err)));
           }}
           ariaLabel={m.settings.shareCrossEngineMemoryLabel}
         />

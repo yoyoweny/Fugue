@@ -1,6 +1,7 @@
 import type { CloudDeviceEngineCapability, EventEnvelope } from '@fugue/protocol';
 import type { ModelRegistry } from '@fugue/providers';
 import { CloudConnector } from '../cloud-connector.js';
+import type { CloudKnowledgeClearanceReader } from '../cloud/types.js';
 import type { GatewayAcpController, LocalDaemonGateway } from '../gateway.js';
 import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type { LocalProviderVault } from '../provider-vault.js';
@@ -24,6 +25,7 @@ export function createDaemonCloudConnector(params: {
   resourceGovernor: AdaptiveResourceGovernor;
   acpController: GatewayAcpController;
   sessionHost: AgentSessionHost;
+  knowledge?: CloudKnowledgeClearanceReader;
   getGateway: () => LocalDaemonGateway | undefined;
 }): CloudConnector {
   const defaultCloudUrl =
@@ -38,6 +40,7 @@ export function createDaemonCloudConnector(params: {
     runtimeSettings: params.runtimeSettings,
     skillsManager: params.skillsManager,
     anchors: params.sessionHost.anchors,
+    ...(params.knowledge !== undefined ? { knowledge: params.knowledge } : {}),
     appVersion: params.appVersion,
     ...(defaultCloudUrl ? { defaultServerUrl: defaultCloudUrl } : {}),
     getActiveRunCount: () => params.resourceGovernor.getStatus().activeRuns,

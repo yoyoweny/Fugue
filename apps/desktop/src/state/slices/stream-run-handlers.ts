@@ -288,6 +288,22 @@ export function handleRunAndTurnEnvelope(
       if (shouldRefreshAuth) {
         void ctx.refreshRuntimeSettings();
       }
+      if (payload.status === 'completed' && !ctx.isStaleHistoricalEnvelope(envelope, prevLastSeenSeq)) {
+        // Hydrate persisted originEngineType / handoffSummary & live ACP handleState (models/configOptions)
+        void ctx.hydrateAgentHistory(envelope.projectId, envelope.agentId).catch(() => undefined);
+        if (agentForTelemetry && agentForTelemetry.engineType !== 'native') {
+          const liveClient = ctx.getClient();
+          if (liveClient && ctx.getState().connectionMode === 'live') {
+            void liveClient
+              .listAcpAgents({ probeNow: false })
+              .then((res) => {
+                if (ctx.isDisposed() || !Array.isArray(res?.agents) || res.agents.length === 0) return;
+                ctx.setState((prev) => ({ ...prev, acpAgents: res.agents }));
+              })
+              .catch(() => undefined);
+          }
+        }
+      }
       if (envelope.projectId !== GENERAL_PROJECT_ID) {
         void ctx.refreshWorkspaceDiff(envelope.agentId);
       }

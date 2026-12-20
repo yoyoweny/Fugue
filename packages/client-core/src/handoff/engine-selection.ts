@@ -22,7 +22,7 @@ export const DEFAULT_ACP_ENGINE_PRIORITY: readonly Exclude<AgentEngineType, 'nat
 const ENGINE_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   native: 'Direct API',
   direct: 'Direct API',
-  'acp:dsh': 'DeepSeek Harness',
+  'acp:dsh': 'DSH',
   'acp:claude-code': 'Claude Code',
   'acp:codex': 'Codex',
   'acp:gemini': 'Gemini CLI',

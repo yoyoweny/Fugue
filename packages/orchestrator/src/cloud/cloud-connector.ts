@@ -104,6 +104,7 @@ export class CloudConnector {
       runtimeSettings: options.runtimeSettings,
       skillsManager: options.skillsManager,
       anchors: options.anchors,
+      knowledge: options.knowledge,
       stateStore: this.stateStore,
       httpClient: this.httpClient,
       isClosed: () => this.closed,

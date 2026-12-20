@@ -34,7 +34,8 @@ export interface EngineSwitcherRightPaneProps {
     engineType: AgentEngineType,
     configId: string,
     value: string,
-    category?: string
+    category?: string,
+    targetModelId?: string
   ) => void;
   onEffortChange?: (effort: ReasoningEffortLevel) => void;
   onOpenSettings: () => void;
@@ -159,7 +160,7 @@ export function EngineSwitcherRightPane({
                     onClick={() => {
                       onSelectEngineModel(
                         previewLocalAgent.key,
-                        previewLocalAgent.defaultModel || previewLocalAgent.id
+                        previewLocalAgent.defaultModel || previewLocalAgent.key
                       );
                       onClose();
                     }}
@@ -182,7 +183,14 @@ export function EngineSwitcherRightPane({
                   <hr aria-hidden="true" className="my-2 border-0 border-t border-[var(--edge-whisper)]" />
                   <div className="flex flex-col gap-2 px-1.5 pb-1">
                     {previewLocalAgent.configOptions.map((opt) => {
-                      const currentVal = activeAcpConfigOptions?.[opt.id] ?? opt.currentValue;
+                      const currentVal =
+                        effectiveEngineType === previewLocalAgent.key
+                          ? (activeAcpConfigOptions?.[opt.id] ?? opt.currentValue)
+                          : opt.currentValue;
+                      const targetModelId =
+                        previewLocalAgent.models[0]?.modelId ||
+                        previewLocalAgent.defaultModel ||
+                        previewLocalAgent.key;
                       return (
                         <div key={opt.id} className="flex flex-col gap-1">
                           <span className="px-0.5 text-[10.5px] font-medium text-[var(--ink-muted)]">
@@ -202,7 +210,8 @@ export function EngineSwitcherRightPane({
                                       previewLocalAgent.key,
                                       opt.id,
                                       choice.value,
-                                      opt.category
+                                      opt.category,
+                                      targetModelId
                                     )
                                   }
                                   className={`rounded-md px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
@@ -338,9 +347,7 @@ export function EngineSwitcherRightPane({
                         }`}
                       >
                         <span className="min-w-0 truncate">{item.displayName}</span>
-                        {isCurrent && (
-                          <Check size={12} weight="bold" className="shrink-0" aria-hidden="true" />
-                        )}
+                        {isCurrent && <Check size={12} weight="bold" className="shrink-0" aria-hidden="true" />}
                       </button>
                     );
                   })}
@@ -375,11 +382,7 @@ export function EngineSwitcherRightPane({
                               : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                           }`}
                         >
-                          {formatEffortLabel(
-                            level,
-                            locale,
-                            level === 'default' ? thinkingCapability.defaultEffort : undefined
-                          )}
+                          {formatEffortLabel(level, locale, level === 'default' ? thinkingCapability.defaultEffort : undefined)}
                         </button>
                       );
                     })}

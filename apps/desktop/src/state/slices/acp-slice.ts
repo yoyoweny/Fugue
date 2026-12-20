@@ -246,6 +246,7 @@ export async function configureAcpAgent(
     return {
       ...prev,
       acpAgents: nextAcpAgents,
+      acpHealthById: deriveAcpHealthMap(nextAcpAgents),
       statusBanner: updated.enabled
         ? `Enabled ${updated.displayName} (${updated.available ? 'ready' : 'unavailable'}).`
         : `Disabled ${updated.displayName}.`
@@ -271,10 +272,14 @@ export async function removeCustomAcpAgent(
       return false;
     }
   }
-  ctx.setState((prev) => ({
-    ...prev,
-    acpAgents: prev.acpAgents.filter((a) => a.id !== cleanId || a.presetId !== 'custom')
-  }));
+  ctx.setState((prev) => {
+    const nextAcpAgents = prev.acpAgents.filter((a) => a.id !== cleanId || a.presetId !== 'custom');
+    return {
+      ...prev,
+      acpAgents: nextAcpAgents,
+      acpHealthById: deriveAcpHealthMap(nextAcpAgents)
+    };
+  });
   return true;
 }
 

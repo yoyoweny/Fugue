@@ -111,12 +111,10 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
     () => BUILT_IN_ACP_PRESETS.find((preset) => preset.engineType === normalizedSelected),
     [normalizedSelected]
   );
-  const activeAcpDescriptor = useMemo(() => {
-    if (!isAcpSelectionId(normalizedSelected) || normalizedSelected === 'acp:new') {
-      return undefined;
-    }
-    return acpAgentByEngine.get(normalizedSelected);
-  }, [normalizedSelected, acpAgentByEngine]);
+  const activeAcpDescriptor =
+    isAcpSelectionId(normalizedSelected) && normalizedSelected !== 'acp:new'
+      ? acpAgentByEngine.get(normalizedSelected)
+      : undefined;
   const isCreatingCustomAcp = normalizedSelected === 'acp:new';
   const showAcpAgentDetail = Boolean(
     activeAcpPreset || (normalizedSelected.startsWith('acp:custom:') && activeAcpDescriptor)
@@ -192,6 +190,10 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
       })
     : undefined;
 
+  const runSafe = (action: () => Promise<unknown> | void) => {
+    onError(null);
+    void Promise.resolve(action()).catch((err) => onError(err instanceof Error ? err.message : String(err)));
+  };
   const m = getMessages(locale);
   const autoProbeOnBoot = generalPreferences?.autoProbeLocalAcpOnBoot === true;
 
@@ -226,15 +228,10 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
               type="button"
               data-testid="settings-scan-local-agents-btn"
               disabled={acpScanning}
-              onClick={() => void onScanLocalAcpAgents()}
+              onClick={() => runSafe(() => onScanLocalAcpAgents())}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-50 transition-colors cursor-pointer"
             >
-              <ArrowsClockwise
-                size={13}
-                weight="regular"
-                className={acpScanning ? 'animate-spin' : ''}
-                aria-hidden="true"
-              />
+              <ArrowsClockwise size={13} weight="regular" className={acpScanning ? 'animate-spin' : ''} aria-hidden="true" />
               <span>{acpScanning ? m.settings.detecting : m.settings.scanLocalAgentsNow}</span>
             </button>
           )}
@@ -242,9 +239,9 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
             testId="toggle-auto-probe-acp-boot"
             checked={autoProbeOnBoot}
             disabled={!onUpdateGeneralPreferences}
-            onCheckedChange={(checked) => {
-              void onUpdateGeneralPreferences?.({ autoProbeLocalAcpOnBoot: checked });
-            }}
+            onCheckedChange={(checked) =>
+              runSafe(() => onUpdateGeneralPreferences?.({ autoProbeLocalAcpOnBoot: checked }))
+            }
             ariaLabel={m.settings.autoProbeOnBootLabel}
           />
         </div>

@@ -108,7 +108,7 @@ export function MemoryEditorSection({
           disabled={!canSave || saving || memoryDraft === memoryValue}
           onClick={() => void handleSave()}
           data-testid="skills-save-memory-btn"
-          className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:bg-[var(--surface-field)] disabled:text-[var(--ink-muted)] disabled:opacity-100 disabled:cursor-not-allowed transition-colors cursor-pointer"
         >
           {saving ? (zh ? '保存中…' : 'Saving…') : zh ? '保存记忆' : 'Save Memory'}
         </button>

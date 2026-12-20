@@ -175,7 +175,7 @@ export const ZH_CN_SETTINGS: SettingsDomainMessages = {
     autoProbeOnBootLabel: '启动时自动刷新本机智能体',
     autoProbeOnBootDesc: '开启后，每次打开应用时自动检查已启用本机智能体的就绪状态',
     scanLocalAgentsNow: '立即扫描',
-    shareCrossEngineMemoryLabel: '跨引擎共享对话记忆（默认开）',
+    shareCrossEngineMemoryLabel: '跨引擎共享对话记忆',
     shareCrossEngineMemoryDesc: '切换不同智能体或模型时，自动同步对话脉络与关键结论',
     configured: '已配置',
     notConfigured: '未配置',

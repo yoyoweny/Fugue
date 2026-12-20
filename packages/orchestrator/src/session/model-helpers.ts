@@ -23,6 +23,10 @@ export const ALL_BRIDGED_ENGINES: readonly BridgedAgentEngineType[] = [
 const GENERIC_BRIDGE_MODEL_ALIASES = new Set<string>([
   'codex-default',
   'codex-cli',
+  'codex',
+  'dsh',
+  'gemini',
+  'opencode',
   'opencode-default',
   'opencode/default',
   'claude-code',

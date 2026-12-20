@@ -41,7 +41,8 @@ export function useModelSelectionState(
     onUpdateAgentConfig,
     onChangePermissionMode,
     onDraftModelChange,
-    onDraftEffortChange
+    onDraftEffortChange,
+    onDraftAcpConfigOptionChange
   } = props;
 
   const m = getMessages(locale);
@@ -291,7 +292,8 @@ export function useModelSelectionState(
     engineType: AgentEngineType,
     configId: string,
     value: string,
-    category?: string
+    category?: string,
+    targetModelId?: string
   ) => {
     if (activeRemoteTarget) {
       onRemoteTargetChange?.(composerKey, null);
@@ -301,14 +303,23 @@ export function useModelSelectionState(
         ? normalizeReasoningEffort(value)
         : undefined;
     if (isDraftMode) {
-      if (maybeEffort) {
-        onDraftEffortChange?.(maybeEffort);
+      if (onDraftAcpConfigOptionChange) {
+        onDraftAcpConfigOptionChange(engineType, configId, value, targetModelId, maybeEffort);
+      } else {
+        if (effectiveEngineType !== engineType) {
+          onDraftModelChange?.(engineType, targetModelId?.trim() || engineType);
+        }
+        if (maybeEffort) {
+          onDraftEffortChange?.(maybeEffort);
+        }
       }
       return;
     }
     if (activeAgent) {
+      const switched = activeAgent.engineType !== engineType;
       void onUpdateAgentConfig(activeAgent.agentId, {
         engineType,
+        ...(switched ? { modelId: targetModelId?.trim() || engineType } : {}),
         acpConfigOptions: {
           [configId]: value
         },

@@ -120,6 +120,15 @@ export class RuntimeSettingsStore {
     });
     return cloneAcpAgentConfig(next);
   }
+  async recordStoredAcpAgentProbe(id: string, status: StoredAcpAgentConfig['lastKnownStatus'], detail?: string): Promise<void> {
+    const base = this.getStoredAcpAgent(id);
+    if (!base) return;
+    const cleanDetail = detail?.trim().slice(0, 400) || undefined;
+    await this.mutate((draft) => {
+      draft.acpAgents = draft.acpAgents ?? {};
+      draft.acpAgents[base.id] = { ...cloneAcpAgentConfig(base), ...(status ? { lastKnownStatus: status } : {}), ...(cleanDetail ? { lastKnownDetail: cleanDetail } : {}) };
+    });
+  }
 
   async removeCustomAcpAgent(idOrEngineType: string): Promise<{
     removed: boolean;
@@ -353,13 +362,9 @@ export class RuntimeSettingsStore {
 
   getSnapshot(): PersistedRuntimeSettings {
     const configuredModels: Record<string, ProviderModelConfigItem> = {};
-    for (const [id, item] of Object.entries(this.settings.configuredModels)) {
-      configuredModels[id] = cloneModelConfig(item);
-    }
+    for (const [id, item] of Object.entries(this.settings.configuredModels)) configuredModels[id] = cloneModelConfig(item);
     const acpAgents: Record<string, StoredAcpAgentConfig> = {};
-    for (const [id, item] of Object.entries(this.settings.acpAgents ?? {})) {
-      acpAgents[id] = cloneAcpAgentConfig(item);
-    }
+    for (const [id, item] of Object.entries(this.settings.acpAgents ?? {})) acpAgents[id] = cloneAcpAgentConfig(item);
     return {
       version: 1,
       bridgeConfigs: this.getBridgeConfigs(),

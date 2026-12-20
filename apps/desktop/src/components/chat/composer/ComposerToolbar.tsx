@@ -45,6 +45,7 @@ export interface ComposerToolbarProps {
   acpAgents: readonly AcpAgentDescriptor[];
   acpHealthById?: Readonly<Record<string, AcpPresetHealthView>>;
   acpHandleState?: AcpSessionHandleState;
+  draftAcpConfigOptions?: Readonly<Record<string, string>>;
   enabledBridges: readonly BridgeStatusSummary[];
   enabledModels: readonly ProviderModelConfigItem[];
   models: readonly ModelProfile[];
@@ -58,7 +59,8 @@ export interface ComposerToolbarProps {
     engineType: AgentEngineType,
     configId: string,
     value: string,
-    category?: string
+    category?: string,
+    targetModelId?: string
   ) => void;
   onOpenSettings: () => void;
   thinkingCapability: ResolvedThinkingCapability;
@@ -100,6 +102,7 @@ export function ComposerToolbar({
   acpAgents,
   acpHealthById,
   acpHandleState,
+  draftAcpConfigOptions,
   enabledBridges,
   enabledModels,
   models,
@@ -197,13 +200,15 @@ export function ComposerToolbar({
           acpHealthById={acpHealthById}
           acpHandleState={acpHandleState}
           activeAcpConfigOptions={
-            acpHandleState?.configOptions
-              ? Object.fromEntries(
-                  acpHandleState.configOptions
-                    .filter((opt) => Boolean(opt.currentValue))
-                    .map((opt) => [opt.id, opt.currentValue!])
-                )
-              : undefined
+            !activeAgent
+              ? draftAcpConfigOptions
+              : acpHandleState?.engineType === effectiveEngineType && acpHandleState.configOptions
+                ? Object.fromEntries(
+                    acpHandleState.configOptions
+                      .filter((opt) => Boolean(opt.currentValue))
+                      .map((opt) => [opt.id, opt.currentValue!])
+                  )
+                : undefined
           }
           enabledBridges={enabledBridges}
           enabledModels={enabledModels}

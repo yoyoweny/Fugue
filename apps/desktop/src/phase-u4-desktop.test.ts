@@ -18,14 +18,19 @@ import {
   formatUnifiedSwitcherTriggerLabel,
   groupDirectModelsByProvider
 } from './components/chat/composer/engine-switcher-model';
+import { EngineSwitcherRightPane } from './components/chat/composer/EngineSwitcherRightPane';
 import { UnifiedEngineSwitcher } from './components/chat/composer/UnifiedEngineSwitcher';
 import { ChatStage } from './components/ChatStage';
-import { BUILT_IN_ACP_PRESETS } from './components/settings/shared';
+import { EmbeddingConfigSection } from './components/knowledge/EmbeddingConfigSection';
+import { AcpEngineDetail } from './components/settings/providers/AcpEngineDetail';
 import { ProvidersSettingsPanel } from './components/settings/ProvidersSettingsPanel';
+import { SettingsDialog } from './components/SettingsDialog';
+import { BUILT_IN_ACP_PRESETS } from './components/settings/shared';
 import { SkillsSettingsPanel } from './components/settings/SkillsSettingsPanel';
 import { getMessages } from './i18n';
 import { DaemonGatewayClient } from './services/daemon-client';
 import { createDemoWorkbenchSnapshot } from './state/demo-fixtures';
+import { defaultAcpAgentDescriptors } from './state/helpers/provider-defaults';
 import { GENERAL_PROJECT_ID, WorkbenchStore } from './state/workbench-store';
 import type { ChatTurnMessage } from './state/workbench-types';
 import {
@@ -365,6 +370,60 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     for (const term of FORBIDDEN_VISIBLE_TERMS) {
       expect(switcherHtml).not.toContain(term);
     }
+
+    // P1-2: Mismatched acpHandleState.engineType MUST NEVER bleed models/configOptions onto another agent
+    const crossEngineOrdered = buildOrderedLocalAgentItems({
+      locale: 'zh-CN',
+      acpAgents,
+      enabledBridges: [],
+      acpHandleState: { ...handleState, engineType: 'acp:claude-code' },
+      activeEngineType: 'acp:dsh',
+      activeModelId: 'deepseek-v3.2'
+    });
+    expect(crossEngineOrdered[0]?.key).toBe('acp:dsh');
+    expect(crossEngineOrdered[0]?.configOptions).toEqual([]);
+    expect(crossEngineOrdered[1]?.key).toBe('acp:claude-code');
+    expect(crossEngineOrdered[1]?.configOptions).toEqual([]);
+
+    // P1-2: EngineSwitcherRightPane isolates activeAcpConfigOptions to active engine only
+    const claudePreview = {
+      ...crossEngineOrdered[1]!,
+      configOptions: handleState.configOptions!
+    };
+    const rightPaneHtml = renderToStaticMarkup(
+      createElement(EngineSwitcherRightPane, {
+        paneRef: { current: null },
+        locale: 'zh-CN',
+        m: getMessages('zh-CN'),
+        hoveredKey: 'acp:claude-code',
+        effectiveEngineType: 'acp:dsh',
+        effectiveModelId: 'deepseek-v3.2',
+        previewLocalAgent: claudePreview,
+        activeAcpConfigOptions: { thought_level: 'low' },
+        directGroups: groups,
+        remoteItems: [],
+        thinkingCapability: { mode: 'none', efforts: [] },
+        validEffortValue: 'default',
+        availableEffortOptions: [],
+        onKeyDown: vi.fn(),
+        onSelectEngineModel: vi.fn(),
+        onSelectAcpConfigOption: vi.fn(),
+        onOpenSettings: vi.fn(),
+        onClose: vi.fn()
+      })
+    );
+    // For hovered acp:claude-code while active is acp:dsh, activeAcpConfigOptions ('low') must NOT override claude-code's 'high'
+    expect(rightPaneHtml).toContain(
+      'data-testid="switcher-config-thought_level-high" aria-pressed="true"'
+    );
+    expect(rightPaneHtml).toContain(
+      'data-testid="switcher-config-thought_level-low" aria-pressed="false"'
+    );
+
+    // P1-4: Real defaultAcpAgentDescriptors uses 'DSH' (never 'DeepSeek Harness')
+    const realDefaults = defaultAcpAgentDescriptors();
+    expect(realDefaults.find((a) => a.presetId === 'dsh')?.displayName).toBe('DSH');
+    expect(JSON.stringify(realDefaults)).not.toContain('DeepSeek Harness');
   });
 
   it('computes quiet cross-engine inline dividers, diff-only attribution headers, and summary-relay strip cleanly', () => {
@@ -386,6 +445,7 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     ): ChatTurnMessage => ({
       agentId: 'agent-handoff-1',
       projectId: GENERAL_PROJECT_ID,
+      kind: 'chat',
       ...partial
     });
 
@@ -533,6 +593,15 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     expect(stageHtml).toContain('已切换至 Codex · 已接续 12 轮对话');
     expect(stageHtml).toContain('data-testid="summary-handoff-strip"');
     expect(stageHtml).toContain('已整理前 12 轮要点接续给 Codex（完整记录保留）');
+    // P0-6: Real kind:'chat' messages MUST render diff-only assistant-attribution-header (a1 + a3 = 2 headers, omitting a2!)
+    const attributionHeaders = stageHtml.match(/data-testid="assistant-attribution-header"/g) ?? [];
+    expect(attributionHeaders.length).toBe(2);
+    expect(stageHtml).toContain('DSH · deepseek-v3.2');
+    expect(stageHtml).toContain('Codex · GPT-5.3 Codex');
+    // P2: English handoff copy uses "Synced N turns"
+    expect(getMessages('en').composer.handoffSwitchedEngine('Codex', 12)).toBe(
+      'Switched to Codex · Synced 12 turns'
+    );
     for (const term of FORBIDDEN_VISIBLE_TERMS) {
       expect(stageHtml).not.toContain(term);
     }
@@ -597,6 +666,8 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       availableOAuthProviders: ['github', 'google', 'apple']
     };
 
+    let failNextConfigUpdate = false;
+    let standaloneAgentList: AgentInstanceSummary[] = [remoteAgent];
     const client = new DaemonGatewayClient({
       baseUrl: 'http://127.0.0.1:55999',
       daemonToken: 't'.repeat(64),
@@ -604,7 +675,7 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
         const req = JSON.parse(String(init?.body ?? '{}')) as {
           id: number;
           method: string;
-          params?: unknown;
+          params?: Record<string, unknown>;
         };
         rpcCalls.push({ method: req.method, params: req.params });
 
@@ -616,11 +687,25 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
               dsh: {
                 enabled: true,
                 available: true,
-                discoveredModels: [{ modelId: 'deepseek-v3.2', name: 'DeepSeek V3.2' }]
+                discoveredModels: [{ modelId: 'deepseek-v3.2', name: 'DeepSeek V3.2' }],
+                discoveredConfigOptions: [
+                  {
+                    id: 'thought_level',
+                    name: '思考深度',
+                    category: 'thought_level',
+                    currentValue: 'medium',
+                    options: [
+                      { value: 'low', name: '低' },
+                      { value: 'medium', name: '中' },
+                      { value: 'high', name: '高' }
+                    ]
+                  }
+                ]
               },
               'claude-code': {
                 enabled: true,
-                available: true
+                available: true,
+                discoveredModels: [{ modelId: 'claude-sonnet-4-6', name: 'Sonnet 4.6' }]
               },
               codex: {
                 enabled: false,
@@ -629,39 +714,72 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
               }
             })
           };
+        } else if (req.method === 'acp.configureAgent') {
+          const params = req.params ?? {};
+          const id = String(params.id ?? 'codex');
+          result = {
+            agent: {
+              ...makeAcpAgents().find((a) => a.id === id)!,
+              enabled: Boolean(params.enabled),
+              available: Boolean(params.enabled),
+              detail: params.enabled ? 'Ready' : 'Disabled by user.'
+            }
+          };
         } else if (req.method === 'cloud.syncNow') {
           cloudSyncCount += 1;
           result = { status: syncedCloudStatus, pushed: 0, pulled: 2 };
         } else if (req.method === 'agent.list') {
-          result = [remoteAgent];
+          result = standaloneAgentList;
         } else if (req.method === 'session.getHistory') {
+          // Real SessionGetHistoryRpcResult shape (PersistedChatItem[] — P1-6: proves genuine remote message hydration!)
           result = {
+            projectId: GENERAL_PROJECT_ID,
             agentId: remoteAgent.agentId,
-            items: [
+            latestSeq: 2,
+            messages: [
               {
                 id: 'remote-u1',
+                projectId: GENERAL_PROJECT_ID,
+                agentId: remoteAgent.agentId,
+                runId: 'run-remote-1',
                 role: 'user',
-                turnIndex: 1,
+                kind: 'chat',
+                turn: 1,
                 createdAt: 2001,
-                blocks: [{ type: 'text', text: 'Sent from mobile while away' }]
+                text: 'Sent from mobile while away'
               },
               {
                 id: 'remote-a1',
+                projectId: GENERAL_PROJECT_ID,
+                agentId: remoteAgent.agentId,
+                runId: 'run-remote-1',
                 role: 'assistant',
-                turnIndex: 1,
+                kind: 'chat',
+                turn: 1,
                 createdAt: 2002,
                 modelId: 'claude-opus-4-6',
                 originEngineType: 'native',
-                blocks: [{ type: 'text', text: 'Mobile reply already completed.' }]
+                text: 'Mobile reply already completed.'
               }
             ],
-            totalItems: 2,
-            hasMore: false
+            inspectorTurns: [],
+            pendingApprovals: []
           };
         } else if (req.method === 'preferences.get') {
           result = { preferences: { ...DEFAULT_PREFS, autoProbeLocalAcpOnBoot: true } };
         } else if (req.method === 'agent.updateConfig') {
-          result = { ...remoteAgent, engineType: 'acp:dsh', modelId: 'deepseek-v3.2' };
+          if (failNextConfigUpdate) {
+            failNextConfigUpdate = false;
+            return new Response(
+              JSON.stringify({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: 'RPC failed' } }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          result = {
+            ...remoteAgent,
+            engineType: (req.params?.engineType as AgentInstanceSummary['engineType']) ?? 'acp:dsh',
+            modelId: String(req.params?.modelId ?? 'deepseek-v3.2')
+          };
         }
 
         return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }), {
@@ -708,13 +826,19 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       modelId: 'deepseek-v3.2'
     });
 
-    // 2. Cloud sync converges remote conversation and hydrates remote messages without clobbering
+    // 2. Cloud sync converges remote conversation and genuinely hydrates remote messages
+    internalStore.setState((prev) => ({ ...prev, activeAgentId: remoteAgent.agentId }));
     await store.syncCloudNow();
     expect(cloudSyncCount).toBe(1);
     const afterCloud = store.getSnapshot();
     expect(afterCloud.agents.some((a) => a.agentId === remoteAgent.agentId)).toBe(true);
+    expect(
+      afterCloud.messages.some(
+        (m) => m.text === 'Mobile reply already completed.' && m.originEngineType === 'native'
+      )
+    ).toBe(true);
 
-    // 3. Switching ACP configOption forwards acpConfigOptions via RPC and updates acpHandleStateByAgent
+    // 3. P1-2: Switching ACP configOption forwards acpConfigOptions via RPC, preserves discovered choices, and rolls back on RPC error
     await store.updateAgentConfig(remoteAgent.agentId, {
       engineType: 'acp:dsh',
       acpConfigOptions: { thought_level: 'high' }
@@ -725,12 +849,38 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       engineType: 'acp:dsh',
       acpConfigOptions: { thought_level: 'high' }
     });
-    expect(
-      store.getSnapshot().acpHandleStateByAgent[remoteAgent.agentId]?.configOptions?.[0]
-    ).toMatchObject({
-      id: 'thought_level',
-      currentValue: 'high'
-    });
+    const dshOpt = store.getSnapshot().acpHandleStateByAgent[remoteAgent.agentId]?.configOptions?.[0];
+    expect(dshOpt).toMatchObject({ id: 'thought_level', currentValue: 'high' });
+    expect(dshOpt?.options.map((o) => o.value)).toEqual(['low', 'medium', 'high']);
+
+    failNextConfigUpdate = true;
+    await expect(
+      store.updateAgentConfig(remoteAgent.agentId, {
+        engineType: 'acp:claude-code',
+        modelId: 'claude-sonnet-4-6'
+      })
+    ).rejects.toThrow('RPC failed');
+    // Rolled back cleanly to acp:dsh!
+    expect(store.getSnapshot().agents.find((a) => a.agentId === remoteAgent.agentId)?.engineType).toBe(
+      'acp:dsh'
+    );
+
+    // 4. P1-3: Settings re-scan preserves user's already-selected ready engine (claude-code), AND configureAcpAgent syncs acpHealthById
+    internalStore.setState((prev) => ({
+      ...prev,
+      lastSelectedEngine: { engineType: 'acp:claude-code', modelId: 'claude-sonnet-4-6' }
+    }));
+    await store.scanLocalAcpAgents();
+    expect(store.getSnapshot().lastSelectedEngine?.engineType).toBe('acp:claude-code');
+
+    await store.configureAcpAgent({ id: 'codex', presetId: 'codex', enabled: true, probeNow: true });
+    expect(store.getSnapshot().acpHealthById['codex']?.status).toBe('available');
+
+    // 5. P1-5: Remote deletion fallback updates activeProjectId cleanly
+    standaloneAgentList = [];
+    await store.syncCloudNow();
+    expect(store.getSnapshot().activeAgentId).toBe('');
+    expect(store.getSnapshot().activeProjectId).toBe('');
 
     store.dispose();
   });
@@ -792,7 +942,7 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
       expect(providersHtml).not.toContain(term);
     }
 
-    // 3. SkillsSettingsPanel includes flat single-row switch 跨引擎共享对话记忆（默认开）
+    // 3. SkillsSettingsPanel includes flat single-row switch 跨引擎共享对话记忆 + solid disabled 保存记忆
     const skillsHtml = renderToStaticMarkup(
       createElement(SkillsSettingsPanel, {
         locale: 'zh-CN',
@@ -801,13 +951,146 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
         globalMemory: '# User Notes',
         generalPreferences: { ...DEFAULT_PREFS, shareCrossEngineMemory: true },
         onUpdateGeneralPreferences: vi.fn().mockResolvedValue(undefined),
+        onUpdateMemory: vi.fn().mockResolvedValue(undefined),
         onError: vi.fn()
       })
     );
-    expect(skillsHtml).toContain('跨引擎共享对话记忆（默认开）');
+    expect(skillsHtml).toContain('跨引擎共享对话记忆');
+    expect(skillsHtml).not.toContain('跨引擎共享对话记忆（默认开）');
     expect(skillsHtml).toContain('data-testid="toggle-share-cross-engine-memory"');
+    expect(skillsHtml).toContain('disabled:bg-[var(--surface-field)]');
+    expect(skillsHtml).toContain('disabled:opacity-100');
     for (const term of FORBIDDEN_VISIBLE_TERMS) {
       expect(skillsHtml).not.toContain(term);
     }
+
+    // 4. P1-3: AcpEngineDetail binds enabled strictly to descriptor.enabled (never shows Switch when enabled=false + auth_required)
+    const disabledAuthHtml = renderToStaticMarkup(
+      createElement(AcpEngineDetail, {
+        locale: 'zh-CN',
+        engineKey: 'acp:codex',
+        preset: BUILT_IN_ACP_PRESETS.find((p) => p.id === 'codex'),
+        descriptor: makeAcpAgents({
+          codex: { enabled: false, available: false, detail: 'Not logged in — run codex login' }
+        }).find((a) => a.id === 'codex'),
+        health: {
+          id: 'codex',
+          presetId: 'codex',
+          engineType: 'acp:codex',
+          displayName: 'Codex',
+          command: 'codex',
+          status: 'auth_required',
+          ready: false,
+          detail: 'Not logged in — run codex login',
+          quotaExhausted: false
+        },
+        enabledNativeModels: [],
+        nameValue: 'Codex',
+        commandValue: 'codex',
+        argsValue: '--acp',
+        modelValue: '',
+        fallbackValue: '',
+        advancedOpen: false,
+        busy: false,
+        removing: false,
+        canConfigure: true,
+        canRemove: false,
+        onChangeName: vi.fn(),
+        onChangeCommand: vi.fn(),
+        onChangeArgs: vi.fn(),
+        onChangeModel: vi.fn(),
+        onChangeFallback: vi.fn(),
+        onToggleAdvanced: vi.fn(),
+        onConfigure: vi.fn().mockResolvedValue(undefined),
+        onRemoveCustom: vi.fn().mockResolvedValue(undefined)
+      })
+    );
+    expect(disabledAuthHtml).toContain('检测并启用');
+    expect(disabledAuthHtml).not.toContain('已在工作台中启用');
+
+    // Enabled AcpEngineDetail aligns label left and [重新检测][Switch] right
+    const enabledDshHtml = renderToStaticMarkup(
+      createElement(AcpEngineDetail, {
+        locale: 'zh-CN',
+        engineKey: 'acp:dsh',
+        preset: BUILT_IN_ACP_PRESETS.find((p) => p.id === 'dsh'),
+        descriptor: makeAcpAgents({ dsh: { enabled: true, available: true } }).find((a) => a.id === 'dsh'),
+        health: {
+          id: 'dsh',
+          presetId: 'dsh',
+          engineType: 'acp:dsh',
+          displayName: 'DSH',
+          command: 'dsh',
+          status: 'available',
+          ready: true,
+          detail: 'DSH ready',
+          quotaExhausted: false
+        },
+        enabledNativeModels: [],
+        nameValue: 'DSH',
+        commandValue: 'dsh',
+        argsValue: '--profile acp',
+        modelValue: 'deepseek-v3.2',
+        fallbackValue: '',
+        advancedOpen: false,
+        busy: false,
+        removing: false,
+        canConfigure: true,
+        canRemove: false,
+        onChangeName: vi.fn(),
+        onChangeCommand: vi.fn(),
+        onChangeArgs: vi.fn(),
+        onChangeModel: vi.fn(),
+        onChangeFallback: vi.fn(),
+        onToggleAdvanced: vi.fn(),
+        onConfigure: vi.fn().mockResolvedValue(undefined),
+        onRemoveCustom: vi.fn().mockResolvedValue(undefined)
+      })
+    );
+    expect(enabledDshHtml.indexOf('已在工作台中启用')).toBeLessThan(enabledDshHtml.indexOf('重新检测'));
+    expect(enabledDshHtml.indexOf('重新检测')).toBeLessThan(enabledDshHtml.indexOf('role="switch"'));
+
+    // 5. Full SettingsDialog renders strictly 5 canonical tabs + P1-4 EmbeddingConfigSection uses natural copy
+    const dialogHtml = renderToStaticMarkup(
+      createElement(SettingsDialog, {
+        open: true,
+        initialSection: 'models',
+        locale: 'zh-CN',
+        themePreference: 'light',
+        localePreference: 'zh-CN',
+        sendShortcut: 'enter',
+        credentials: [],
+        bridges: [],
+        acpAgents: makeAcpAgents({ dsh: { enabled: true, available: true } }),
+        configuredModels: [],
+        fetchedModelsByProvider: {},
+        generalPreferences: DEFAULT_PREFS,
+        collections: [],
+        documents: [],
+        onClose: vi.fn(),
+        onChangeTheme: vi.fn(),
+        onChangeLocale: vi.fn(),
+        onChangeSendShortcut: vi.fn(),
+        onSaveCredential: vi.fn().mockResolvedValue(undefined),
+        onClearCredential: vi.fn().mockResolvedValue(undefined),
+        onFetchProviderModels: vi.fn().mockResolvedValue({ models: [] }),
+        onUpdateModelConfig: vi.fn().mockResolvedValue(undefined),
+        onConfigureBridge: vi.fn().mockResolvedValue({} as never),
+        onConfigureAcpAgent: vi.fn().mockResolvedValue(undefined),
+        onUpdateGeneralPreferences: vi.fn().mockResolvedValue(undefined),
+        onInspectDocument: vi.fn()
+      })
+    );
+    const tabMatches = dialogHtml.match(/data-settings-tab="[^"]+"/g) ?? [];
+    expect(tabMatches).toHaveLength(5);
+
+    const embedZhHtml = renderToStaticMarkup(
+      createElement(EmbeddingConfigSection, { locale: 'zh-CN' })
+    );
+    const embedEnHtml = renderToStaticMarkup(
+      createElement(EmbeddingConfigSection, { locale: 'en' })
+    );
+    expect(embedZhHtml).not.toContain('本地哈希回退');
+    expect(embedEnHtml).not.toContain('Local Hash Fallback');
   });
 });

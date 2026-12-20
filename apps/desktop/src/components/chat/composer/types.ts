@@ -120,7 +120,8 @@ export interface ChatComposerProps {
     engineType: AgentEngineType,
     configId: string,
     value: string,
-    category?: string
+    category?: string,
+    targetModelId?: string
   ) => void;
   onEffortChange: (effort: ReasoningEffortLevel) => void;
   onPermissionModeChange?: (mode: ExecutionPermissionMode) => void;

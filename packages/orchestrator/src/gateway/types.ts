@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { AcpBridgeDiscoveredMetadata } from '@fugue/bridges';
 import type {
   EmbeddingProvider,
   KnowledgeIngestionPipeline,
@@ -12,6 +13,7 @@ import type {
   AcpProbeAgentsRpcParams,
   AcpProbeAgentsRpcResult,
   AcpRemoveCustomAgentRpcResult,
+  AgentEngineType,
   AgentForkRpcParams,
   AgentInstanceSummary,
   BridgeConfigureRpcParams,
@@ -91,6 +93,9 @@ export interface GatewaySessionController {
   clearAgentModelProfile?(agentId: string): void;
   evictBridgeSessions?(agentId: string): Promise<void> | void;
   getLiveAcpHandleOverlay?(agentId: string): LiveAcpHandleOverlay | undefined;
+  getBridgeDiscoveredMetadata?(
+    engineType: Exclude<AgentEngineType, 'native'>
+  ): AcpBridgeDiscoveredMetadata | undefined;
   attachMcpMemoryEndpoint?(endpoint: McpMemoryEndpointConfig | undefined): void;
   getMcpMemoryHostContext?(serverVersion?: string): McpMemoryHttpHandlerDeps;
   invalidateShareCrossEngineMemory?(): Promise<void> | void;

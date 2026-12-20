@@ -75,7 +75,7 @@ export function EmbeddingConfigSection({
     { value: 'auto', label: isZh ? '自动检测' : 'Auto' },
     { value: 'openai-compat', label: isZh ? 'OpenAI 兼容接口' : 'OpenAI-Compatible' },
     { value: 'gemini', label: 'Google Gemini' },
-    { value: 'hash', label: isZh ? '本地哈希回退' : 'Local Hash Fallback' }
+    { value: 'hash', label: isZh ? '本地关键词索引' : 'Local Keyword Index' }
   ];
 
   const showFallbackWarning = isEmbeddingFallbackActive(embedMode, embeddingStatus);

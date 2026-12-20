@@ -243,7 +243,8 @@ export function resolveEffortSyncFromAcpOptions(
 export function persistAgentAcpConfigOptions(
   orchestrator: LocalWorkspaceOrchestrator,
   agent: AgentInstanceSummary,
-  acpConfigOptions: Readonly<Record<string, string>>
+  acpConfigOptions: Readonly<Record<string, string>>,
+  discoveredOptions?: readonly AcpSessionConfigOption[]
 ): void {
   if (agent.engineType === 'native') {
     return;
@@ -254,22 +255,39 @@ export function persistAgentAcpConfigOptions(
     agent.isolationMode === 'git_worktree' && agent.worktreePath
       ? agent.worktreePath
       : (project?.workspaceRoot ?? existingHandle?.cwd ?? '');
-  const mergedOptions: AcpSessionConfigOption[] = (existingHandle?.configOptions ?? []).map(
-    (opt) => ({
+  const baseOptions =
+    existingHandle?.configOptions && existingHandle.configOptions.length > 0
+      ? existingHandle.configOptions
+      : (discoveredOptions ?? []);
+  const discoveredById = new Map((discoveredOptions ?? []).map((opt) => [opt.id, opt]));
+  const mergedOptions: AcpSessionConfigOption[] = baseOptions.map((opt) => {
+    const fallbackChoices = discoveredById.get(opt.id)?.options;
+    const choices =
+      opt.options.length > 0 ? opt.options : (fallbackChoices ?? []);
+    return {
       ...opt,
-      options: opt.options.map((choice) => ({ ...choice })),
+      options: choices.map((choice) => ({ ...choice })),
       ...(acpConfigOptions[opt.id] !== undefined ? { currentValue: acpConfigOptions[opt.id]! } : {})
-    })
-  );
+    };
+  });
   const existingIds = new Set(mergedOptions.map((opt) => opt.id));
   for (const [configId, value] of Object.entries(acpConfigOptions)) {
     if (!existingIds.has(configId)) {
-      mergedOptions.push({
-        id: configId,
-        name: configId,
-        currentValue: value,
-        options: [{ value, name: value }]
-      });
+      const discovered = discoveredById.get(configId);
+      mergedOptions.push(
+        discovered
+          ? {
+              ...discovered,
+              options: discovered.options.map((choice) => ({ ...choice })),
+              currentValue: value
+            }
+          : {
+              id: configId,
+              name: configId,
+              currentValue: value,
+              options: [{ value, name: value }]
+            }
+      );
     }
   }
   orchestrator.store.upsertEngineHandle({

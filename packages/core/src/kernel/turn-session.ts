@@ -176,8 +176,9 @@ export async function initializeTurnSessionLedger(params: {
     input.projectId,
     input.knowledgeAllowedTiers
   );
-  const persistedAnchorCard: AnchoredStateCard | undefined =
-    await deps.anchors.loadStateCard?.(input.projectId, sessionId);
+  const persistedAnchorCard: AnchoredStateCard | undefined = input.disableSharedStateCard
+    ? undefined
+    : await deps.anchors.loadStateCard?.(input.projectId, sessionId);
   const baseUnscopedStateCard: AnchoredStateCard | undefined =
     persistedAnchorCard !== undefined && persistedAnchorCard.coveredThroughTurn === undefined
       ? persistedAnchorCard

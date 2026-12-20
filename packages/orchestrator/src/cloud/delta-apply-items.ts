@@ -17,8 +17,8 @@ import {
 import {
   applyRemoteConversationPlanItem,
   applyRemoteConversationStateItem,
-  isValidRemoteConversationPlanPayload,
-  isValidRemoteConversationStatePayload
+  canApplyConversationPlanRecord,
+  canApplyConversationStateRecord
 } from './delta-state-plan.js';
 import { compareLwwTimestamps } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
@@ -26,6 +26,7 @@ import {
   computePayloadDigest,
   isRecord,
   itemCompositeKey,
+  type CloudKnowledgeClearanceReader,
   type CloudStateCardAnchorAccess,
   type LwwVersionStamp,
   type PendingOutboxItemEntry
@@ -37,6 +38,7 @@ export interface DeltaApplyItemsContext {
   runtimeSettings?: RuntimeSettingsStore;
   skillsManager?: SkillsManager;
   anchors?: CloudStateCardAnchorAccess;
+  knowledge?: CloudKnowledgeClearanceReader;
   stateStore: CloudStateStore;
   pendingItemOutbox: Map<string, PendingOutboxItemEntry>;
   onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
@@ -64,14 +66,24 @@ export async function applyIncomingLwwItem(
   }
   if (
     record.itemKind === 'conversation_state' &&
-    (!ctx.anchors?.saveStateCard ||
-      !isValidRemoteConversationStatePayload(record.itemKey, payload, Boolean(record.deleted)))
+    !canApplyConversationStateRecord(
+      ctx.orchestrator,
+      ctx.anchors,
+      record.itemKey,
+      payload,
+      Boolean(record.deleted)
+    )
   ) {
     return;
   }
   if (
     record.itemKind === 'conversation_plan' &&
-    !isValidRemoteConversationPlanPayload(record.itemKey, payload, Boolean(record.deleted))
+    !canApplyConversationPlanRecord(
+      ctx.orchestrator,
+      record.itemKey,
+      payload,
+      Boolean(record.deleted)
+    )
   ) {
     return;
   }
@@ -141,7 +153,13 @@ export async function applyIncomingLwwItem(
     return;
   }
   if (record.itemKind === 'conversation_state') {
-    await applyRemoteConversationStateItem(ctx, record.itemKey, payload, Boolean(record.deleted));
+    await applyRemoteConversationStateItem(
+      ctx,
+      record.itemKey,
+      payload,
+      Boolean(record.deleted),
+      incomingStamp
+    );
     return;
   }
   if (record.itemKind === 'conversation_plan') {

@@ -306,6 +306,7 @@ export interface SyncedConversationMetaPayload {
   conversationId: string;
   title: string;
   providerId?: string;
+  engineType?: AgentEngineType;
   modelId: string;
   reasoningEffort?: string;
   createdAtMs: number;

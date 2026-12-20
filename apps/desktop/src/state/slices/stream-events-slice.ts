@@ -263,6 +263,7 @@ export function applyStreamBatches(
           agentId: batch.agentId,
           ...(batch.runId !== undefined ? { runId: batch.runId } : {}),
           ...(activeAgent?.modelId ? { modelId: activeAgent.modelId } : {}),
+          ...(activeAgent?.engineType ? { originEngineType: activeAgent.engineType } : {}),
           role: 'assistant',
           kind: 'chat',
           turn: batch.turn,

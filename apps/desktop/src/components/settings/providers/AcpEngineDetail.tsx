@@ -96,7 +96,7 @@ export function AcpEngineDetail({
       (zh
         ? '本机自定义命令行引擎，可在对话与多智能体任务中统一调度。'
         : 'Custom local CLI engine available across chat and multi-agent tasks.');
-  const enabled = Boolean(descriptor?.enabled) || health.status !== 'disabled';
+  const enabled = Boolean(descriptor?.enabled);
   const badge = getAcpHealthBadgeMeta(health, locale);
   const actionableHint = getActionableAcpHint(health, locale);
 
@@ -216,19 +216,11 @@ export function AcpEngineDetail({
         </div>
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <Switch
-              checked={enabled}
-              disabled={busy || !canConfigure}
-              onCheckedChange={(checked) => void onConfigure(checked, false)}
-              ariaLabel={`${displayName} ${enabled ? m.common.enabled : m.common.disabled}`}
-            />
-            <span className="text-[13px] font-medium text-[var(--ink-primary)]">
-              {zh ? '已在工作台中启用' : 'Enabled in workbench'}
-            </span>
-          </div>
+          <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+            {zh ? '已在工作台中启用' : 'Enabled in workbench'}
+          </span>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3">
             <button
               type="button"
               disabled={busy || !canConfigure}
@@ -255,6 +247,13 @@ export function AcpEngineDetail({
                 <span>{zh ? '移除' : 'Remove'}</span>
               </button>
             )}
+
+            <Switch
+              checked={enabled}
+              disabled={busy || !canConfigure}
+              onCheckedChange={(checked) => void onConfigure(checked, false)}
+              ariaLabel={`${displayName} ${enabled ? m.common.enabled : m.common.disabled}`}
+            />
           </div>
         </div>
       )}

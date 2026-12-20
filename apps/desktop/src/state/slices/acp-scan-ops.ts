@@ -2,11 +2,64 @@ import { pickDefaultReadyEngine } from '@fugue/client-core';
 import {
   inferProviderAccountId,
   type AcpAgentDescriptor,
-  type AcpProbeAgentsRpcParams
+  type AcpProbeAgentsRpcParams,
+  type AcpSessionHandleState,
+  type AgentEngineType
 } from '@fugue/protocol';
 import { deriveAcpAgentHealth, deriveAcpHealthMap } from './acp-slice';
 import type { WorkbenchStoreContext } from './context';
 import { GENERAL_PROJECT_ID, type AcpScanSummary } from './types';
+
+export function mergeOptimisticAcpConfigOptions(params: {
+  prevHandles: Readonly<Record<string, AcpSessionHandleState>>;
+  acpAgents: readonly AcpAgentDescriptor[];
+  agentId: string;
+  engineType: Exclude<AgentEngineType, 'native'>;
+  patchOptions: Readonly<Record<string, string>>;
+}): Record<string, AcpSessionHandleState> {
+  const { prevHandles, acpAgents, agentId, engineType, patchOptions } = params;
+  const currentHandle =
+    prevHandles[agentId]?.engineType === engineType ? prevHandles[agentId] : undefined;
+  const descriptor = acpAgents.find((a) => a.engineType === engineType);
+  const discoveredById = new Map(
+    (descriptor?.discoveredConfigOptions ?? []).map((opt) => [opt.id, opt])
+  );
+  const baseOpts =
+    currentHandle?.configOptions && currentHandle.configOptions.length > 0
+      ? currentHandle.configOptions
+      : (descriptor?.discoveredConfigOptions ?? []);
+  const mergedOpts = baseOpts.map((opt) => {
+    const fallbackChoices = discoveredById.get(opt.id)?.options ?? [];
+    const choices = opt.options.length >= fallbackChoices.length ? opt.options : fallbackChoices;
+    return {
+      ...opt,
+      options: choices.map((c) => ({ ...c })),
+      ...(patchOptions[opt.id] !== undefined ? { currentValue: patchOptions[opt.id]! } : {})
+    };
+  });
+  const seenIds = new Set(mergedOpts.map((opt) => opt.id));
+  for (const [configId, value] of Object.entries(patchOptions)) {
+    if (!seenIds.has(configId)) {
+      const discovered = discoveredById.get(configId);
+      mergedOpts.push(
+        discovered
+          ? { ...discovered, options: discovered.options.map((c) => ({ ...c })), currentValue: value }
+          : { id: configId, name: configId, currentValue: value, options: [] }
+      );
+    }
+  }
+  return {
+    ...prevHandles,
+    [agentId]: {
+      ...currentHandle,
+      engineType,
+      warm: currentHandle?.warm ?? false,
+      ...(currentHandle?.currentModelId ? { currentModelId: currentHandle.currentModelId } : {}),
+      ...(currentHandle?.availableModels ? { availableModels: currentHandle.availableModels } : {}),
+      configOptions: mergedOpts
+    }
+  };
+}
 
 export async function convergeStandaloneAgentsAfterCloudSync(
   ctx: WorkbenchStoreContext
@@ -19,19 +72,35 @@ export async function convergeStandaloneAgentsAfterCloudSync(
   if (ctx.isDisposed() || !Array.isArray(standaloneAgents)) {
     return;
   }
+  let fellBackToAgentProjectId: string | undefined;
   ctx.setState((prev) => {
     const projectAgents = prev.agents.filter((a) => a.projectId !== GENERAL_PROJECT_ID);
     const mergedAgents = [...standaloneAgents, ...projectAgents];
     const activeStillExists =
       !prev.activeAgentId || mergedAgents.some((a) => a.agentId === prev.activeAgentId);
+    const fallbackAgent = activeStillExists ? undefined : mergedAgents[0];
+    const nextActiveProjectId = activeStillExists
+      ? prev.activeProjectId
+      : fallbackAgent
+        ? fallbackAgent.projectId === GENERAL_PROJECT_ID
+          ? ''
+          : fallbackAgent.projectId
+        : '';
+    if (!activeStillExists && nextActiveProjectId !== prev.activeProjectId) {
+      fellBackToAgentProjectId = fallbackAgent?.projectId ?? GENERAL_PROJECT_ID;
+    }
     return {
       ...prev,
       agents: mergedAgents,
-      activeAgentId: activeStillExists ? prev.activeAgentId : (mergedAgents[0]?.agentId ?? '')
+      activeAgentId: activeStillExists ? prev.activeAgentId : (fallbackAgent?.agentId ?? ''),
+      activeProjectId: nextActiveProjectId
     };
   });
   const latest = ctx.getState();
   const activeAgent = latest.agents.find((a) => a.agentId === latest.activeAgentId);
+  if (fellBackToAgentProjectId && latest.connectionMode === 'live') {
+    ctx.connectProjectStream(fellBackToAgentProjectId);
+  }
   if (activeAgent) {
     await ctx.hydrateAgentHistory(activeAgent.projectId, activeAgent.agentId).catch(() => undefined);
   }
@@ -137,6 +206,10 @@ export async function scanLocalAcpAgents(
         };
       });
 
+    const hadExistingReadyEngine =
+      prevState.configuredModels.some((m) => m.enabled) ||
+      prevState.acpAgents.some((a) => a.enabled && a.available) ||
+      prevState.bridgeStatuses.some((b) => b.enabled && b.available);
     const picked = pickDefaultReadyEngine({
       acpAgents: nextAgents.map((agent) => ({
         engineType: agent.engineType,
@@ -146,7 +219,10 @@ export async function scanLocalAcpAgents(
         quotaExhausted: agent.quotaExhausted,
         ...(agent.defaultModel !== undefined ? { defaultModel: agent.defaultModel } : {})
       })),
-      directModels: directCandidates
+      directModels: directCandidates,
+      ...(hadExistingReadyEngine && current.lastSelectedEngine
+        ? { preferredEngine: current.lastSelectedEngine }
+        : {})
     });
 
     const summary: AcpScanSummary = {
