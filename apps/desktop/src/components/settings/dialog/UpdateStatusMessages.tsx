@@ -124,7 +124,20 @@ export function UpdateStatusExtras({
         </div>
       )}
 
-      {updateState.status === 'error' && !updateState.isReadOnlyVolume && updateState.error && (
+      {updateState.manualInstallRequired && !updateState.isReadOnlyVolume && (
+        <div
+          role="status"
+          className="flex items-start gap-2 rounded-xl bg-[var(--tone-amber-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--tone-amber)]"
+        >
+          <WarningCircle size={15} weight="fill" className="mt-0.5 shrink-0" aria-hidden="true" />
+          <span>{m.updater.manualInstallHint}</span>
+        </div>
+      )}
+
+      {updateState.status === 'error' &&
+        !updateState.isReadOnlyVolume &&
+        !updateState.manualInstallRequired &&
+        updateState.error && (
         <div
           role="alert"
           className="flex items-start gap-2 rounded-xl bg-[var(--tone-rose-soft)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--tone-rose)]"

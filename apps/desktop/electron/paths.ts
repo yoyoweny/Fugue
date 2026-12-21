@@ -4,9 +4,41 @@ import path from 'node:path';
 import { app } from 'electron';
 
 export const APP_BUNDLE_IDENTIFIER = 'dev.fugue.workbench';
+export const APP_DISPLAY_NAME = 'Fugue';
 export const FUGUE_APP_SCHEME = 'fugue';
 export const FUGUE_APP_HOST = 'app';
 export const FUGUE_APP_ORIGIN = `${FUGUE_APP_SCHEME}://${FUGUE_APP_HOST}`;
+
+export interface ElectronAppIdentityLike {
+  getPath(name: 'appData' | 'userData'): string;
+  setName(name: string): void;
+  setPath(name: 'userData', value: string): void;
+}
+
+/**
+ * Normalizes Electron's runtime app name to `'Fugue'` (preventing internal workspace package
+ * name `@fugue/desktop` from leaking into macOS menus or OS prompts) while preserving the
+ * existing Chromium `userData` profile directory (`@fugue/desktop`) for upgrading users so
+ * localStorage, preferences, and embedded browser cookies are never lost.
+ *
+ * Note: persistent daemon data (`resolvePersistentDataDir()`) lives under
+ * `<appData>/dev.fugue.workbench` and is completely independent of `app.getName()`.
+ */
+export function configureStableAppIdentity(appLike: ElectronAppIdentityLike = app): string {
+  const appDataDir = appLike.getPath('appData');
+  const legacyUserDataDir = path.join(appDataDir, '@fugue', 'desktop');
+  const canonicalUserDataDir = path.join(appDataDir, APP_DISPLAY_NAME);
+
+  appLike.setName(APP_DISPLAY_NAME);
+
+  if (existsSync(legacyUserDataDir) && !existsSync(canonicalUserDataDir)) {
+    appLike.setPath('userData', legacyUserDataDir);
+    return legacyUserDataDir;
+  }
+
+  appLike.setPath('userData', canonicalUserDataDir);
+  return canonicalUserDataDir;
+}
 
 /**
  * Resolves the persistent Fugue application data directory, preserving exact path parity

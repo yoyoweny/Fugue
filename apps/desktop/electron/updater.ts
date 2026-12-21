@@ -1,111 +1,146 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import path from 'node:path';
-import { app, type BrowserWindow } from 'electron';
+import { app, shell, type BrowserWindow } from 'electron';
 import { autoUpdater, type ProgressInfo, type UpdateInfo } from 'electron-updater';
-import { resolvePersistentDataDir } from './paths';
+import { isNewerSemver } from '../src/services/updater/semver';
+import { hasDeveloperIdMacSignature } from './mac-codesign';
+import { validateExternalHttpUrl } from './paths';
+import {
+  buildReleasePageUrl,
+  defaultIsRunningFromReadOnlyMacVolume,
+  extractReleaseNotes,
+  GITHUB_RELEASES_BASE_URL,
+  MANUAL_INSTALL_REQUIRED_PREFIX,
+  normalizeUpdateChannel,
+  normalizeUpdaterError,
+  READ_ONLY_VOLUME_PREFIX,
+  readPersistedUpdateChannel,
+  writePersistedUpdateChannel,
+  type ElectronUpdateChannel
+} from './updater-helpers';
 
-export const READ_ONLY_VOLUME_PREFIX = 'READ_ONLY_VOLUME:';
+export {
+  buildReleasePageUrl,
+  GITHUB_RELEASES_BASE_URL,
+  MANUAL_INSTALL_REQUIRED_PREFIX,
+  READ_ONLY_VOLUME_PREFIX,
+  type ElectronUpdateChannel
+};
 
-export type ElectronUpdateChannel = 'stable' | 'beta';
-
-const UPDATER_CHANNEL_FILE = 'updater-channel.json';
-
-function normalizeUpdateChannel(raw: unknown): ElectronUpdateChannel {
-  return raw === 'beta' ? 'beta' : 'stable';
-}
-
-function readPersistedUpdateChannel(): ElectronUpdateChannel {
-  try {
-    const filePath = path.join(resolvePersistentDataDir(), UPDATER_CHANNEL_FILE);
-    if (!existsSync(filePath)) {
-      return 'stable';
-    }
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as { channel?: unknown };
-    return normalizeUpdateChannel(parsed?.channel);
-  } catch {
-    return 'stable';
-  }
-}
-
-function writePersistedUpdateChannel(channel: ElectronUpdateChannel): void {
-  try {
-    const filePath = path.join(resolvePersistentDataDir(), UPDATER_CHANNEL_FILE);
-    const tmpPath = `${filePath}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify({ channel }, null, 2) + '\n', 'utf8');
-    renameSync(tmpPath, filePath);
-  } catch {
-    // Non-fatal: keep in-memory channel active even if disk write fails.
-  }
-}
+const DEFAULT_DOWNLOAD_CONFIRM_TIMEOUT_MS = 15_000;
 
 export interface ElectronAppUpdateInfo {
   version: string;
   currentVersion: string;
   body?: string;
   date?: string;
+  manualInstallRequired?: boolean;
+  releaseUrl?: string;
 }
 
-function isRunningFromReadOnlyMacVolume(): boolean {
-  if (process.platform !== 'darwin') {
-    return false;
-  }
-  const execPath = process.execPath || '';
-  return execPath.startsWith('/Volumes/') || execPath.includes('/AppTranslocation/');
+export interface AutoUpdaterLike {
+  autoDownload: boolean;
+  autoInstallOnAppQuit: boolean;
+  allowDowngrade: boolean;
+  disableDifferentialDownload: boolean;
+  channel: string | null;
+  allowPrerelease: boolean;
+  on(event: string, listener: (...args: any[]) => void): unknown;
+  once(event: string, listener: (...args: any[]) => void): unknown;
+  removeListener(event: string, listener: (...args: any[]) => void): unknown;
+  checkForUpdates(): Promise<unknown>;
+  downloadUpdate(): Promise<unknown>;
+  quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void;
 }
 
-function extractReleaseNotes(notes: UpdateInfo['releaseNotes']): string | undefined {
-  if (typeof notes === 'string') {
-    const trimmed = notes.trim();
-    return trimmed.length > 0 ? trimmed : undefined;
-  }
-  if (Array.isArray(notes)) {
-    const parts = notes
-      .map((entry) => (entry && typeof entry.note === 'string' ? entry.note.trim() : ''))
-      .filter((text) => text.length > 0);
-    return parts.length > 0 ? parts.join('\n\n') : undefined;
-  }
-  return undefined;
+export interface ElectronUpdaterDeps {
+  app?: { isPackaged: boolean; getVersion(): string };
+  autoUpdater?: AutoUpdaterLike;
+  openExternal?: (url: string) => Promise<void>;
+  platform?: NodeJS.Platform;
+  isReadOnlyMacVolume?: () => boolean;
+  isMacDeveloperIdSigned?: () => boolean;
+  readPersistedChannel?: () => ElectronUpdateChannel;
+  writePersistedChannel?: (channel: ElectronUpdateChannel) => void;
+  downloadConfirmTimeoutMs?: number;
 }
 
 /**
  * Native Electron auto-updater controller backed by `electron-updater` (GitHub Releases).
- * Coordinates cleanly with `WorkbenchStore` explicit check -> download -> restart flow
- * and shuts down the local daemon before triggering `quitAndInstall`.
+ * Enforces strict SemVer upgrade-only gating (`latest > current`), genuine `'update-downloaded'`
+ * confirmation (never faking ready state), safe unsigned-macOS manual-download fallback without
+ * killing the local daemon, and graceful daemon shutdown before `quitAndInstall`.
  */
 export class ElectronUpdaterController {
   private mainWindow: BrowserWindow | null = null;
   private readonly beforeInstallShutdown: () => Promise<void>;
+  private readonly appRef: { isPackaged: boolean; getVersion(): string };
+  private readonly updaterRef: AutoUpdaterLike;
+  private readonly openExternalRef: (url: string) => Promise<void>;
+  private readonly platform: NodeJS.Platform;
+  private readonly isReadOnlyMacVolumeRef: () => boolean;
+  private readonly isMacDeveloperIdSignedRef: () => boolean;
+  private readonly readPersistedChannelRef: () => ElectronUpdateChannel;
+  private readonly writePersistedChannelRef: (channel: ElectronUpdateChannel) => void;
+  private readonly downloadConfirmTimeoutMs: number;
   private hasDownloadedUpdate = false;
+  private latestAvailableVersion: string | null = null;
   private channel: ElectronUpdateChannel = 'stable';
 
-  constructor(beforeInstallShutdown: () => Promise<void>) {
+  constructor(beforeInstallShutdown: () => Promise<void>, deps?: ElectronUpdaterDeps) {
     this.beforeInstallShutdown = beforeInstallShutdown;
+    this.appRef = deps?.app ?? app;
+    this.updaterRef = deps?.autoUpdater ?? autoUpdater;
+    this.openExternalRef = deps?.openExternal ?? ((url) => shell.openExternal(url));
+    this.platform = deps?.platform ?? process.platform;
+    this.isReadOnlyMacVolumeRef = deps?.isReadOnlyMacVolume ?? defaultIsRunningFromReadOnlyMacVolume;
+    this.isMacDeveloperIdSignedRef =
+      deps?.isMacDeveloperIdSigned ?? (() => hasDeveloperIdMacSignature());
+    this.readPersistedChannelRef = deps?.readPersistedChannel ?? readPersistedUpdateChannel;
+    this.writePersistedChannelRef = deps?.writePersistedChannel ?? writePersistedUpdateChannel;
+    this.downloadConfirmTimeoutMs =
+      deps?.downloadConfirmTimeoutMs ?? DEFAULT_DOWNLOAD_CONFIRM_TIMEOUT_MS;
 
     // Store explicitly drives check -> download (with progress bar) -> restart
     // Keep differential `.zip.blockmap` (macOS) & `.exe.blockmap` (Windows NSIS) enabled.
-    autoUpdater.autoDownload = false;
-    autoUpdater.autoInstallOnAppQuit = false;
-    autoUpdater.allowDowngrade = false;
-    autoUpdater.disableDifferentialDownload = false;
-    this.applyChannel(readPersistedUpdateChannel());
+    this.updaterRef.autoDownload = false;
+    this.updaterRef.autoInstallOnAppQuit = false;
+    this.updaterRef.allowDowngrade = false;
+    this.updaterRef.disableDifferentialDownload = false;
+    this.applyChannel(this.readPersistedChannelRef());
 
-    autoUpdater.on('download-progress', (progress: ProgressInfo) => {
+    this.updaterRef.on('download-progress', (progress: ProgressInfo) => {
       this.emitProgress(progress.transferred, progress.total);
     });
 
-    autoUpdater.on('update-downloaded', () => {
-      this.hasDownloadedUpdate = true;
+    // Always attach an error listener so EventEmitter never throws uncaught 'error' events
+    // and any native updater failure immediately invalidates downloaded readiness.
+    this.updaterRef.on('error', () => {
+      this.hasDownloadedUpdate = false;
     });
+  }
+
+  private isUnsignedMacPreviewBuild(): boolean {
+    return this.platform === 'darwin' && !this.isMacDeveloperIdSignedRef();
+  }
+
+  private async openReleasePageBestEffort(version?: string | null): Promise<string> {
+    const releaseUrl = buildReleasePageUrl(version ?? this.latestAvailableVersion);
+    try {
+      const safeUrl = validateExternalHttpUrl(releaseUrl);
+      await this.openExternalRef(safeUrl);
+    } catch {
+      // Non-fatal: still surface clear manual-download guidance with the release URL.
+    }
+    return releaseUrl;
   }
 
   private applyChannel(nextChannel: ElectronUpdateChannel): void {
     this.channel = nextChannel;
-    autoUpdater.channel = nextChannel === 'beta' ? 'beta' : 'latest';
-    autoUpdater.allowPrerelease = nextChannel === 'beta';
+    this.updaterRef.channel = nextChannel === 'beta' ? 'beta' : 'latest';
+    this.updaterRef.allowPrerelease = nextChannel === 'beta';
   }
 
   syncPersistedChannel(): ElectronUpdateChannel {
-    const persisted = readPersistedUpdateChannel();
+    const persisted = this.readPersistedChannelRef();
     this.applyChannel(persisted);
     return persisted;
   }
@@ -120,7 +155,7 @@ export class ElectronUpdaterController {
       this.hasDownloadedUpdate = false;
     }
     this.applyChannel(nextChannel);
-    writePersistedUpdateChannel(nextChannel);
+    this.writePersistedChannelRef(nextChannel);
     return nextChannel;
   }
 
@@ -140,23 +175,34 @@ export class ElectronUpdaterController {
   }
 
   async checkForUpdate(): Promise<ElectronAppUpdateInfo | null> {
-    if (!app.isPackaged) {
+    if (!this.appRef.isPackaged) {
       return null;
     }
 
-    const checkState: { available: UpdateInfo | null } = { available: null };
+    const checkState: { available: UpdateInfo | null; error: Error | null } = {
+      available: null,
+      error: null
+    };
     const onAvailable = (info: UpdateInfo) => {
       checkState.available = info;
     };
     const onNotAvailable = () => {
       checkState.available = null;
     };
+    const onError = (err: unknown) => {
+      checkState.error = normalizeUpdaterError(err, 'Failed to check for updates.');
+    };
 
-    autoUpdater.once('update-available', onAvailable);
-    autoUpdater.once('update-not-available', onNotAvailable);
+    this.updaterRef.once('update-available', onAvailable);
+    this.updaterRef.once('update-not-available', onNotAvailable);
+    this.updaterRef.once('error', onError);
 
     try {
-      const result = await autoUpdater.checkForUpdates();
+      const result = await this.updaterRef.checkForUpdates();
+      if (checkState.error) {
+        throw checkState.error;
+      }
+
       const resultRecord = result as
         | { isUpdateAvailable?: boolean; updateInfo?: UpdateInfo }
         | null
@@ -164,57 +210,159 @@ export class ElectronUpdaterController {
       const info =
         checkState.available ??
         (resultRecord?.isUpdateAvailable ? (resultRecord.updateInfo ?? null) : null);
-      if (!info || !info.version || info.version === app.getVersion()) {
+
+      const currentVersion = this.appRef.getVersion().trim();
+      const candidateVersion = typeof info?.version === 'string' ? info.version.trim() : '';
+      if (!info || !candidateVersion || !isNewerSemver(candidateVersion, currentVersion)) {
+        this.hasDownloadedUpdate = false;
+        this.latestAvailableVersion = null;
         return null;
       }
 
+      this.latestAvailableVersion = candidateVersion;
       const body = extractReleaseNotes(info.releaseNotes);
       const date =
         typeof info.releaseDate === 'string' && info.releaseDate.trim().length > 0
           ? info.releaseDate.trim()
           : undefined;
+      const manualInstallRequired = this.isUnsignedMacPreviewBuild();
+      const releaseUrl = buildReleasePageUrl(candidateVersion);
 
       return {
-        version: info.version,
-        currentVersion: app.getVersion(),
+        version: candidateVersion,
+        currentVersion,
         ...(body !== undefined ? { body } : {}),
-        ...(date !== undefined ? { date } : {})
+        ...(date !== undefined ? { date } : {}),
+        ...(manualInstallRequired ? { manualInstallRequired: true, releaseUrl } : {})
       };
     } finally {
-      autoUpdater.removeListener('update-available', onAvailable);
-      autoUpdater.removeListener('update-not-available', onNotAvailable);
+      this.updaterRef.removeListener('update-available', onAvailable);
+      this.updaterRef.removeListener('update-not-available', onNotAvailable);
+      this.updaterRef.removeListener('error', onError);
     }
   }
 
   async downloadUpdate(): Promise<void> {
-    if (!app.isPackaged) {
+    if (!this.appRef.isPackaged) {
       return;
     }
-    if (isRunningFromReadOnlyMacVolume()) {
+    if (this.isReadOnlyMacVolumeRef()) {
       throw new Error(
         `${READ_ONLY_VOLUME_PREFIX} Move Fugue.app to /Applications before installing in-app updates.`
       );
     }
+    if (this.isUnsignedMacPreviewBuild()) {
+      this.hasDownloadedUpdate = false;
+      const releaseUrl = await this.openReleasePageBestEffort();
+      throw new Error(
+        `${MANUAL_INSTALL_REQUIRED_PREFIX} This unsigned macOS preview build cannot install updates in-app. Download the latest DMG from GitHub Releases (${releaseUrl}) and drag Fugue.app into /Applications.`
+      );
+    }
+
     this.hasDownloadedUpdate = false;
-    await autoUpdater.downloadUpdate();
-    this.hasDownloadedUpdate = true;
+
+    let downloadedConfirmed = false;
+    let updaterError: Error | null = null;
+    let resolveDownloaded: (() => void) | null = null;
+    let rejectDownloaded: ((err: Error) => void) | null = null;
+
+    const downloadedEventPromise = new Promise<void>((resolve, reject) => {
+      resolveDownloaded = resolve;
+      rejectDownloaded = reject;
+    });
+    downloadedEventPromise.catch(() => undefined);
+
+    const onDownloaded = (info?: UpdateInfo) => {
+      const downloadedVersion = typeof info?.version === 'string' ? info.version.trim() : '';
+      const currentVersion = this.appRef.getVersion().trim();
+      if (downloadedVersion && currentVersion && !isNewerSemver(downloadedVersion, currentVersion)) {
+        const err = new Error(
+          `Refusing to install non-newer update v${downloadedVersion} over v${currentVersion}.`
+        );
+        updaterError = err;
+        this.hasDownloadedUpdate = false;
+        rejectDownloaded?.(err);
+        return;
+      }
+      downloadedConfirmed = true;
+      this.hasDownloadedUpdate = true;
+      resolveDownloaded?.();
+    };
+
+    const onError = (err: unknown) => {
+      const normalized = normalizeUpdaterError(err, 'Failed to download or verify update package.');
+      updaterError = normalized;
+      this.hasDownloadedUpdate = false;
+      rejectDownloaded?.(normalized);
+    };
+
+    this.updaterRef.once('update-downloaded', onDownloaded);
+    this.updaterRef.once('error', onError);
+
+    let confirmTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await this.updaterRef.downloadUpdate();
+      if (updaterError) {
+        throw updaterError;
+      }
+      if (!downloadedConfirmed) {
+        await Promise.race([
+          downloadedEventPromise,
+          new Promise<never>((_resolve, reject) => {
+            confirmTimer = setTimeout(() => {
+              reject(
+                new Error(
+                  'Update package did not complete native signature verification (update-downloaded event was not received).'
+                )
+              );
+            }, this.downloadConfirmTimeoutMs);
+            (confirmTimer as { unref?: () => void }).unref?.();
+          })
+        ]);
+      }
+      if (!downloadedConfirmed || !this.hasDownloadedUpdate) {
+        throw (
+          updaterError ??
+          new Error('Update package did not complete verification; refusing to mark ready.')
+        );
+      }
+    } catch (err) {
+      this.hasDownloadedUpdate = false;
+      throw err;
+    } finally {
+      if (confirmTimer !== undefined) {
+        clearTimeout(confirmTimer);
+      }
+      this.updaterRef.removeListener('update-downloaded', onDownloaded);
+      this.updaterRef.removeListener('error', onError);
+    }
   }
 
   async installAndRestart(): Promise<void> {
-    if (!app.isPackaged) {
+    if (!this.appRef.isPackaged) {
       return;
     }
-    if (isRunningFromReadOnlyMacVolume()) {
+    if (this.isReadOnlyMacVolumeRef()) {
       throw new Error(
         `${READ_ONLY_VOLUME_PREFIX} Move Fugue.app to /Applications before installing in-app updates.`
+      );
+    }
+    if (this.isUnsignedMacPreviewBuild()) {
+      this.hasDownloadedUpdate = false;
+      const releaseUrl = await this.openReleasePageBestEffort();
+      throw new Error(
+        `${MANUAL_INSTALL_REQUIRED_PREFIX} This unsigned macOS preview build cannot restart-install updates in-app. Download the latest DMG from GitHub Releases (${releaseUrl}) and drag Fugue.app into /Applications.`
       );
     }
     if (!this.hasDownloadedUpdate) {
       await this.downloadUpdate();
     }
+    if (!this.hasDownloadedUpdate) {
+      throw new Error('No verified update package is ready to install.');
+    }
     await this.beforeInstallShutdown();
     setImmediate(() => {
-      autoUpdater.quitAndInstall(false, true);
+      this.updaterRef.quitAndInstall(false, true);
     });
   }
 }

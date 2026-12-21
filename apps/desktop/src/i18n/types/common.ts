@@ -162,12 +162,14 @@ export interface UpdaterMessages {
   availableSidebarCta: (version: string) => string;
   updateReadyInline: (version: string) => string;
   downloadNow: string;
+  downloadFromGithub: string;
   restartToUpdate: string;
   restarting: string;
   autoDownloadLabel: string;
   autoDownloadDesc: string;
   releaseNotes: string;
   readOnlyVolumeHint: string;
+  manualInstallHint: string;
   unavailableInWeb: string;
 }
 

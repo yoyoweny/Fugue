@@ -1,4 +1,8 @@
-import { parseUpdaterError } from '../../services/updater-client';
+import {
+  GITHUB_RELEASES_FALLBACK_URL,
+  isNewerSemver,
+  parseUpdaterError
+} from '../../services/updater-client';
 import type { WorkbenchStoreContext } from './context';
 import type { UpdateCheckSource } from './types';
 
@@ -65,20 +69,30 @@ export async function checkForUpdate(
     }
 
     const checkedAt = Date.now();
-    if (!info) {
-      const resolvedVersion =
-        ctx.getState().updateState.currentVersion ||
-        (await updater.getAppVersion().catch(() => ''));
-      if (ctx.isDisposed()) {
-        return;
-      }
-      const effectiveVersion = resolvedVersion || ctx.getState().updateState.currentVersion;
+    const resolvedCurrentVersion = (
+      info?.currentVersion?.trim() ||
+      ctx.getState().updateState.currentVersion?.trim() ||
+      (await updater.getAppVersion().catch(() => '')).trim()
+    );
+    if (ctx.isDisposed()) {
+      return;
+    }
+
+    const candidateVersion = info?.version?.trim() ?? '';
+    const isStrictlyNewer =
+      candidateVersion.length > 0 &&
+      (resolvedCurrentVersion.length === 0 ||
+        isNewerSemver(candidateVersion, resolvedCurrentVersion));
+
+    if (!info || !isStrictlyNewer) {
+      const effectiveVersion =
+        resolvedCurrentVersion || ctx.getState().updateState.currentVersion;
       ctx.setState((prev) => ({
         ...prev,
         updateState: {
           ...prev.updateState,
           supported: true,
-          currentVersion: resolvedVersion || prev.updateState.currentVersion,
+          currentVersion: resolvedCurrentVersion || prev.updateState.currentVersion,
           status: 'up-to-date',
           checkSource: source,
           latestVersion: undefined,
@@ -87,6 +101,8 @@ export async function checkForUpdate(
           downloadProgress: undefined,
           error: undefined,
           isReadOnlyVolume: false,
+          manualInstallRequired: false,
+          releaseUrl: undefined,
           lastCheckedAt: checkedAt
         },
         ...(!silent && source === 'menu'
@@ -102,24 +118,43 @@ export async function checkForUpdate(
       return;
     }
 
+    const manualInstallRequired = info.manualInstallRequired === true;
+    const releaseUrl = info.releaseUrl;
+
     ctx.setState((prev) => ({
       ...prev,
-      updateNotice: null,
+      updateNotice:
+        manualInstallRequired && !silent && source === 'menu'
+          ? {
+              kind: 'manual-update',
+              version: candidateVersion,
+              releaseUrl: releaseUrl ?? GITHUB_RELEASES_FALLBACK_URL,
+              nonce: ctx.nextUpdateNoticeNonce()
+            }
+          : null,
       updateState: {
         ...prev.updateState,
         supported: true,
-        currentVersion: info.currentVersion || prev.updateState.currentVersion,
+        currentVersion: resolvedCurrentVersion || prev.updateState.currentVersion,
         status: 'available',
         checkSource: source,
-        latestVersion: info.version,
+        latestVersion: candidateVersion,
         releaseNotes: info.body,
         pubDate: info.date,
         downloadProgress: undefined,
         error: undefined,
         isReadOnlyVolume: false,
+        manualInstallRequired,
+        releaseUrl,
         lastCheckedAt: checkedAt
       }
     }));
+
+    // Unsigned macOS preview builds cannot run Squirrel.Mac in-app download/install;
+    // keep status at 'available' so users can open GitHub Releases on demand.
+    if (manualInstallRequired) {
+      return;
+    }
 
     if (ctx.getState().updateState.autoDownload || source === 'menu') {
       await downloadUpdate(ctx, { silent });
@@ -148,6 +183,7 @@ export async function checkForUpdate(
         checkSource: source,
         error: parsed.message,
         isReadOnlyVolume: parsed.isReadOnlyVolume,
+        ...(parsed.isManualInstallRequired ? { manualInstallRequired: true } : {}),
         lastCheckedAt: Date.now()
       },
       ...(source === 'menu'
@@ -173,7 +209,16 @@ export async function downloadUpdate(
     return;
   }
 
-  const currentStatus = ctx.getState().updateState.status;
+  const currentUpdateState = ctx.getState().updateState;
+  if (currentUpdateState.manualInstallRequired) {
+    if (!silent) {
+      const targetUrl = currentUpdateState.releaseUrl ?? GITHUB_RELEASES_FALLBACK_URL;
+      await ctx.openExternalUrlImpl(targetUrl);
+    }
+    return;
+  }
+
+  const currentStatus = currentUpdateState.status;
   if (currentStatus === 'downloading' || currentStatus === 'ready') {
     return;
   }
@@ -242,18 +287,19 @@ export async function downloadUpdate(
     if (ctx.isDisposed()) {
       return;
     }
+    const parsed = parseUpdaterError(err);
     if (silent) {
       ctx.setState((prev) => ({
         ...prev,
         updateState: {
           ...prev.updateState,
           status: prev.updateState.latestVersion ? 'available' : previousStatus,
-          downloadProgress: undefined
+          downloadProgress: undefined,
+          ...(parsed.isManualInstallRequired ? { manualInstallRequired: true } : {})
         }
       }));
       return;
     }
-    const parsed = parseUpdaterError(err);
     ctx.setState((prev) => ({
       ...prev,
       updateState: {
@@ -262,7 +308,8 @@ export async function downloadUpdate(
         status: 'error',
         downloadProgress: undefined,
         error: parsed.message,
-        isReadOnlyVolume: parsed.isReadOnlyVolume
+        isReadOnlyVolume: parsed.isReadOnlyVolume,
+        ...(parsed.isManualInstallRequired ? { manualInstallRequired: true } : {})
       }
     }));
   }
@@ -275,6 +322,12 @@ export async function installAndRestartUpdate(ctx: WorkbenchStoreContext): Promi
   }
 
   const updateState = ctx.getState().updateState;
+  if (updateState.manualInstallRequired) {
+    const targetUrl = updateState.releaseUrl ?? GITHUB_RELEASES_FALLBACK_URL;
+    await ctx.openExternalUrlImpl(targetUrl);
+    return;
+  }
+
   if (updateState.status !== 'ready' && !updateState.isReadOnlyVolume) {
     return;
   }
@@ -293,7 +346,8 @@ export async function installAndRestartUpdate(ctx: WorkbenchStoreContext): Promi
         supported: true,
         status: 'error',
         error: parsed.message,
-        isReadOnlyVolume: parsed.isReadOnlyVolume
+        isReadOnlyVolume: parsed.isReadOnlyVolume,
+        ...(parsed.isManualInstallRequired ? { manualInstallRequired: true } : {})
       }
     }));
   }

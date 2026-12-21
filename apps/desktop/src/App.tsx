@@ -366,6 +366,10 @@ export function App() {
           store.dismissUpdateNotice();
           void store.checkForUpdate({ silent: false, source: 'menu' });
         }}
+        onOpenManualDownload={() => {
+          store.dismissUpdateNotice();
+          void store.downloadUpdate({ silent: false });
+        }}
       />
     </div>
   );

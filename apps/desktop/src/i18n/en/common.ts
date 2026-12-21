@@ -192,6 +192,7 @@ export const EN_COMMON: CommonDomainMessages = {
     availableSidebarCta: (version) => `Update v${version}`,
     updateReadyInline: (version) => `Version v${version} ready · Restart to update`,
     downloadNow: 'Download Update',
+    downloadFromGithub: 'Download from GitHub',
     restartToUpdate: 'Restart & Update',
     restarting: 'Installing & restarting…',
     autoDownloadLabel: 'Download updates automatically',
@@ -200,6 +201,8 @@ export const EN_COMMON: CommonDomainMessages = {
     releaseNotes: 'Release notes',
     readOnlyVolumeHint:
       'Fugue is running from a read-only disk image. Move Fugue.app into /Applications before installing in-app updates.',
+    manualInstallHint:
+      'This macOS preview build is not signed with an Apple Developer ID certificate, so in-app auto-install is unavailable. Download the latest DMG from GitHub Releases and drag Fugue.app into /Applications.',
     unavailableInWeb: 'In-app updates are only available in the desktop app.'
   }
 };

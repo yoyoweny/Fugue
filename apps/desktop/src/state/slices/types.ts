@@ -97,9 +97,10 @@ export interface RemoteExecutionTarget {
 export type UpdateCheckSource = 'menu' | 'settings' | 'auto';
 
 export interface AppUpdateNotice {
-  kind: 'up-to-date' | 'error';
+  kind: 'up-to-date' | 'error' | 'manual-update';
   version?: string;
   message?: string;
+  releaseUrl?: string;
   nonce: number;
 }
 

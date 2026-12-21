@@ -5,6 +5,8 @@ export type AppUpdateChannel = DesktopUpdateChannel;
 export const UPDATER_PROGRESS_EVENT = 'updater://progress';
 export const NATIVE_MENU_ACTION_EVENT = 'menu://action';
 export const READ_ONLY_VOLUME_PREFIX = 'READ_ONLY_VOLUME:';
+export const MANUAL_INSTALL_REQUIRED_PREFIX = 'MANUAL_INSTALL_REQUIRED:';
+export const GITHUB_RELEASES_FALLBACK_URL = 'https://github.com/yoyoweny/Fugue/releases/latest';
 
 export type AppUpdateStatus =
   | 'idle'
@@ -28,6 +30,8 @@ export interface AppUpdateInfo {
   currentVersion: string;
   body?: string;
   date?: string;
+  manualInstallRequired?: boolean;
+  releaseUrl?: string;
 }
 
 export interface AppUpdateState {
@@ -43,6 +47,8 @@ export interface AppUpdateState {
   autoDownload: boolean;
   error?: string;
   isReadOnlyVolume?: boolean;
+  manualInstallRequired?: boolean;
+  releaseUrl?: string;
   lastCheckedAt?: number;
 }
 

@@ -182,6 +182,7 @@ export const ZH_CN_COMMON: CommonDomainMessages = {
     availableSidebarCta: (version) => `下载新版本 v${version}`,
     updateReadyInline: (version) => `新版本 v${version} 已就绪 · 重启更新`,
     downloadNow: '下载更新',
+    downloadFromGithub: '前往 GitHub 下载',
     restartToUpdate: '立即重启并更新',
     restarting: '正在安装并重启…',
     autoDownloadLabel: '后台自动下载更新',
@@ -189,6 +190,8 @@ export const ZH_CN_COMMON: CommonDomainMessages = {
     releaseNotes: '更新说明',
     readOnlyVolumeHint:
       '当前正在只读磁盘映像中运行。请先将 Fugue.app 拖入「应用程序」文件夹后，再使用应用内自动更新。',
+    manualInstallHint:
+      '当前 macOS 预览包未包含 Apple Developer ID 签名，无法使用应用内自动覆盖安装。请前往 GitHub Releases 下载新版 DMG 并拖入「应用程序」完成升级。',
     unavailableInWeb: '应用内自动更新仅在桌面客户端中可用。'
   }
 };

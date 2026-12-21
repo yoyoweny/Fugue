@@ -19,8 +19,10 @@ import {
   type ElectronBrowserOpenParams
 } from './browser-views';
 import { ElectronDaemonHost } from './daemon-host';
+import { configureMacMockKeychainIfUnsigned } from './mac-codesign';
 import { ElectronAppMenuController } from './menu';
 import {
+  configureStableAppIdentity,
   FUGUE_APP_HOST,
   FUGUE_APP_ORIGIN,
   FUGUE_APP_SCHEME,
@@ -70,6 +72,11 @@ function guessAttachmentMimeType(ext: string): string {
       return 'text/plain';
   }
 }
+
+// Normalize runtime app name to 'Fugue' (preserving legacy userData on upgrades) and disable
+// Chromium OSCrypt macOS Keychain prompts on unsigned preview builds before app readiness.
+configureStableAppIdentity();
+configureMacMockKeychainIfUnsigned();
 
 // Must be called synchronously before `app.whenReady()` so `fugue://app` is a standard secure origin
 protocol.registerSchemesAsPrivileged([

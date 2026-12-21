@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowClockwise, DownloadSimple } from '@phosphor-icons/react';
+import { ArrowClockwise, ArrowSquareOut, DownloadSimple } from '@phosphor-icons/react';
 import type {
   GeneralUserPreferences,
   PreferencesUpdateRpcParams,
@@ -197,8 +197,16 @@ export function UpdatesSection({
                     onClick={() => void handleDownloadUpdate()}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
                   >
-                    <DownloadSimple size={13} weight="bold" aria-hidden="true" />
-                    <span>{m.updater.downloadNow}</span>
+                    {effectiveUpdateState.manualInstallRequired ? (
+                      <ArrowSquareOut size={13} weight="bold" aria-hidden="true" />
+                    ) : (
+                      <DownloadSimple size={13} weight="bold" aria-hidden="true" />
+                    )}
+                    <span>
+                      {effectiveUpdateState.manualInstallRequired
+                        ? m.updater.downloadFromGithub
+                        : m.updater.downloadNow}
+                    </span>
                   </button>
                 ) : effectiveUpdateState.status === 'downloading' ? (
                   <span className="inline-flex h-7 w-7 items-center justify-center text-[var(--accent-ink)]">

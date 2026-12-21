@@ -11,6 +11,8 @@ export interface DesktopUpdateInfo {
   currentVersion: string;
   body?: string;
   date?: string;
+  manualInstallRequired?: boolean;
+  releaseUrl?: string;
 }
 
 export interface DesktopUpdateProgressPayload {
