@@ -9,6 +9,7 @@ import {
   OrchestratorStore
 } from '../index.js';
 import { LocalProviderVault } from '../provider-vault.js';
+import { SkillsManager } from '../skills-manager.js';
 import { CloudConnector } from './cloud-connector.js';
 import { applyIncomingConversationEvent } from './delta-apply-events.js';
 import { applyIncomingLwwItem } from './delta-apply-items.js';
@@ -639,6 +640,277 @@ describe('Phase U4 S1 + S2 Simplification (Whole-Card StateCard LWW + Permanent 
       expect(pushedItems.some((i) => i.itemKind === 'conversation_state' && i.itemKey === `card:${convOffline.agentId}` && i.deleted === true)).toBe(true);
       expect(pushedEvents.some((e) => e.conversationId === convOffline.agentId && e.eventType === 'conversation.deleted')).toBe(true);
       connRestarted.close();
+    } finally {
+      orch.close();
+    }
+  });
+
+  it('S1+S2 Final Audit Trace A (Account A -> B -> A same deviceId), Trace B (same-device Page-1 state), and P2-1 (5,000 FIFO full mutation counter)', async () => {
+    const root = await makeTempDir('fugue-s12-final-r2-');
+    const generalWs = join(root, 'general');
+    await mkdir(generalWs, { recursive: true });
+    const orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+    await orch.ensureGeneralWorkspace(generalWs);
+    try {
+      // Trace A: Account A -> Account B -> Account A on the SAME machine (`deviceId`) restores Account A 100% losslessly with 0 Account B overwrite & 0 false `conversation.deleted`!
+      const dataDir = join(root, 'trace-a');
+      await mkdir(dataDir, { recursive: true });
+      const vault = new LocalProviderVault({ dataDir });
+      const skills = new SkillsManager({ dataDir, resolveProjectWorkspaceRoot: () => generalWs });
+
+      interface StoredCloudItem { seq: number; itemKind: string; itemKey: string; calibratedTsMs: number; deviceId: string; deleted?: boolean; envelope: unknown; }
+      interface StoredCloudEvent { seq: number; eventId: string; conversationId: string; eventType: string; calibratedTsMs: number; deviceId: string; envelope: unknown; }
+      const cloudStoreByAccount: Record<'A' | 'B', { seq: number; items: StoredCloudItem[]; events: StoredCloudEvent[] }> = {
+        A: { seq: 0, items: [], events: [] },
+        B: { seq: 0, items: [], events: [] }
+      };
+      const accountARePushSnapshots: Array<{ items: StoredCloudItem[]; events: StoredCloudEvent[] }> = [];
+      let trackingAccountAReLogin = false;
+      let activeEmail = 'a@example.test';
+      let clockMs = 10_000;
+
+      const connA = new CloudConnector({
+        dataDir,
+        orchestrator: orch,
+        providerVault: vault,
+        skillsManager: skills,
+        defaultServerUrl: 'https://cloud.example.test',
+        now: () => (clockMs += 100),
+        webSocketFactory: () => ({ readyState: 3, send: () => {}, close: () => {} }),
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const headers = (init?.headers ?? {}) as Record<string, string>;
+          const authHeader = headers.Authorization ?? headers.authorization ?? '';
+          const acct: 'A' | 'B' = authHeader.includes('tok-B') ? 'B' : 'A';
+          if (url.endsWith('/v1/auth/email/verify')) {
+            const body = JSON.parse(String(init?.body ?? '{}')) as { email: string };
+            activeEmail = body.email;
+            const isB = activeEmail.startsWith('b@');
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                accessToken: isB ? 'tok-B' : 'tok-A',
+                refreshToken: isB ? 'ref-B' : 'ref-A',
+                expiresAt: 9_999_999_999_000,
+                user: { userId: isB ? 'user-B' : 'user-A', email: activeEmail, displayName: isB ? 'User B' : 'User A', providers: ['email'], createdAt: 1_000 }
+              }),
+              text: async () => '{}'
+            };
+          }
+          if (url.includes('/v1/delta/pull')) {
+            const afterSeq = Number(new URL(url).searchParams.get('afterSeq') ?? '0');
+            const bucket = cloudStoreByAccount[acct];
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                latestSeq: bucket.seq,
+                hasMore: false,
+                items: bucket.items.filter((i) => i.seq > afterSeq),
+                events: bucket.events.filter((e) => e.seq > afterSeq)
+              }),
+              text: async () => '{}'
+            };
+          }
+          if (url.endsWith('/v1/delta/push')) {
+            const bucket = cloudStoreByAccount[acct];
+            const body = JSON.parse(String(init?.body ?? '{}')) as {
+              items?: Array<{ itemKind: string; itemKey: string; calibratedTsMs: number; deviceId: string; deleted?: boolean; envelope: unknown }>;
+              events?: Array<{ eventId: string; conversationId: string; eventType: string; calibratedTsMs: number; deviceId: string; envelope: unknown }>;
+            };
+            const pushedI: StoredCloudItem[] = [];
+            const pushedE: StoredCloudEvent[] = [];
+            for (const it of body.items ?? []) {
+              const rec: StoredCloudItem = { seq: ++bucket.seq, ...it };
+              const idx = bucket.items.findIndex((x) => x.itemKind === it.itemKind && x.itemKey === it.itemKey);
+              if (idx >= 0) bucket.items[idx] = rec;
+              else bucket.items.push(rec);
+              pushedI.push(rec);
+            }
+            for (const ev of body.events ?? []) {
+              const rec: StoredCloudEvent = { seq: ++bucket.seq, ...ev };
+              bucket.events.push(rec);
+              pushedE.push(rec);
+            }
+            if (acct === 'A' && trackingAccountAReLogin) {
+              accountARePushSnapshots.push({ items: pushedI, events: pushedE });
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                latestSeq: bucket.seq,
+                itemAcks: pushedI.map((it) => ({ itemKind: it.itemKind, itemKey: it.itemKey, applied: true, winnerTsMs: it.calibratedTsMs, winnerDeviceId: it.deviceId })),
+                eventAcks: pushedE.map((ev) => ({ eventId: ev.eventId, applied: true }))
+              }),
+              text: async () => '{}'
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, serverTimeMs: clockMs, devices: [] }), text: async () => '{}' };
+        }
+      });
+
+      // Step 1: Account A creates `convA` + message + `openai-personal` credential + `MEMORY.md` and syncs to cloud.
+      await connA.verifyEmail({ email: 'a@example.test', code: '111111' });
+      await connA.unlockSync({ passphrase: 'pass-account-A' });
+      await vault.setCredential({ provider: 'openai-compat', providerId: 'openai-personal', apiKey: 'sk-account-a-secret' });
+      await skills.updateMemory({ scope: 'global', content: 'Account A Memory Ledger' });
+      const convA = await orch.createAgent({ projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: 'Account A Thread', engineType: 'native', modelId: 'gpt-4.1' });
+      orch.store.replaceAgentMessages({
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: convA.agentId,
+        modelId: 'gpt-4.1',
+        messages: [{ id: 'msg-a-1', role: 'user', turnIndex: 1, blocks: [{ type: 'text', text: 'Hello from Account A' }], createdAt: 10_500 }]
+      });
+      await connA.syncNow();
+      expect(cloudStoreByAccount.A.items.some((i) => i.itemKind === 'provider' && i.itemKey === 'openai-personal')).toBe(true);
+      expect(cloudStoreByAccount.A.items.some((i) => i.itemKind === 'memory' && i.itemKey === 'global')).toBe(true);
+      expect(cloudStoreByAccount.A.events.some((e) => e.eventId === 'msg-a-1')).toBe(true);
+
+      // Step 2: Switch to Account B on the SAME machine (`deviceId`), wipe local Account A data & overwrite `MEMORY.md` with Account B data.
+      await connA.verifyEmail({ email: 'b@example.test', code: '222222' });
+      await connA.unlockSync({ passphrase: 'pass-account-B' });
+      orch.deleteAgent(convA.agentId);
+      await vault.clearCredential('openai-compat', 'openai-personal');
+      await skills.updateMemory({ scope: 'global', content: 'Account B Private Notes' });
+      await connA.syncNow();
+      expect(orch.store.getAgent(convA.agentId)).toBeUndefined();
+      expect(vault.exportSyncCredentials().accounts['openai-personal']).toBeUndefined();
+      expect((await skills.readMemory('global')).trim()).toBe('Account B Private Notes');
+
+      // Step 3: Switch BACK to Account A on the SAME machine (`deviceId`) -> Account A's thread, message, credential & MEMORY.md MUST restore 100% with 0 Account B overwrite & 0 `conversation.deleted`!
+      trackingAccountAReLogin = true;
+      await connA.verifyEmail({ email: 'a@example.test', code: '111111' });
+      await connA.unlockSync({ passphrase: 'pass-account-A' });
+
+      expect(orch.store.getAgent(convA.agentId)?.displayName).toBe('Account A Thread');
+      expect(orch.store.listAgentMessages(convA.agentId).map((m) => m.id)).toContain('msg-a-1');
+      expect(vault.exportSyncCredentials().accounts['openai-personal']?.apiKey).toBe('sk-account-a-secret');
+      expect((await skills.readMemory('global')).trim()).toBe('Account A Memory Ledger');
+      expect(accountARePushSnapshots.flatMap((s) => s.items).some((i) => i.itemKind === 'memory' && i.itemKey === 'global')).toBe(false);
+      expect(accountARePushSnapshots.flatMap((s) => s.events).some((e) => e.conversationId === convA.agentId && e.eventType === 'conversation.deleted')).toBe(false);
+      connA.close();
+
+      // Trace B: Same-device Page-1 `card:<convX>` + Page-2 503 hiccup does NOT pollute `syncedConversationIds` or `deletedConversationIds`!
+      const dirB = join(root, 'trace-b');
+      await mkdir(dirB, { recursive: true });
+      const vaultB = new LocalProviderVault({ dataDir: dirB });
+      const stateFileB = join(dirB, 'cloud-state.json');
+      const keyB = await deriveE2eeKey('trace-b-pass');
+      const seedDevId = 'dev_same_page1_test';
+      await writeFile(
+        stateFileB,
+        JSON.stringify({
+          version: 2, deviceId: seedDevId, deviceName: 'SameDev', serverUrl: 'https://cloud.example.test',
+          hostRelayEnabled: false, domainRevisions: {}, syncCursorSeq: 0, clockOffsetMs: 0,
+          itemVersions: {}, itemDigests: {}, syncedConversationIds: [], deletedConversationIds: [], appliedEventIds: []
+        }),
+        'utf8'
+      );
+      const convSameDev = 'conv-same-dev-page1';
+      let pageB = 1;
+      const connB = new CloudConnector({
+        dataDir: dirB,
+        orchestrator: orch,
+        providerVault: vaultB,
+        anchors: { saveStateCard: async () => {}, loadStateCard: async () => undefined },
+        defaultServerUrl: 'https://cloud.example.test',
+        webSocketFactory: () => ({ readyState: 3, send: () => {}, close: () => {} }),
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/v1/auth/email/verify')) {
+            return {
+              ok: true, status: 200,
+              json: async () => ({
+                accessToken: 'tok-tb', refreshToken: 'ref-tb', expiresAt: 9_999_999_999_000,
+                user: { userId: 'u-tb', email: 'tb@example.test', displayName: 'TB', providers: ['email'], createdAt: 1_000 }
+              }),
+              text: async () => '{}'
+            };
+          }
+          if (url.includes('/v1/delta/pull')) {
+            if (pageB === 1) {
+              pageB = 2;
+              return {
+                ok: true, status: 200,
+                json: async () => ({
+                  latestSeq: 1, hasMore: true,
+                  items: [{
+                    seq: 1, itemKind: 'conversation_state', itemKey: `card:${convSameDev}`, calibratedTsMs: 2_000, deviceId: seedDevId,
+                    envelope: encryptE2eeEnvelope({ payload: { conversationId: convSameDev, card: makeCard() }, key: keyB.key, kdfSaltBase64: keyB.kdfSaltBase64, keyFingerprint: keyB.keyFingerprint, revision: 1, deviceId: seedDevId, now: 2_000 })
+                  }],
+                  events: []
+                }),
+                text: async () => '{}'
+              };
+            }
+            return { ok: false, status: 503, json: async () => ({ error: 'page2_hiccup' }), text: async () => 'page2_hiccup' };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, serverTimeMs: 2_500, devices: [] }), text: async () => '{}' };
+        }
+      });
+      await connB.verifyEmail({ email: 'tb@example.test', code: '111111' });
+      await expect(connB.unlockSync({ passphrase: 'trace-b-pass' })).rejects.toThrow(/503/);
+      const persistedB = JSON.parse(await readFile(stateFileB, 'utf8')) as { syncedConversationIds: string[]; deletedConversationIds: string[] };
+      expect(persistedB.syncedConversationIds).not.toContain(convSameDev);
+      expect(persistedB.deletedConversationIds).not.toContain(convSameDev);
+      connB.close();
+
+      // P2-1: When `deletedConversationIds` is ALREADY at the 5,000 FIFO cap, deleting another conversation STILL increments `getDeletedMutationCount()` and persists to disk before offline push fails!
+      const dirFifo = join(root, 'fifo-full');
+      await mkdir(dirFifo, { recursive: true });
+      const stateFileFifo = join(dirFifo, 'cloud-state.json');
+      const fullDeletedIds = Array.from({ length: MAX_DELETED_CONVERSATION_IDS }, (_, i) => `old-del-${i}`);
+      const convOverCap = 'conv-over-5000-cap';
+      await writeFile(
+        stateFileFifo,
+        JSON.stringify({
+          version: 2, deviceId: 'dev_fifo_cap', deviceName: 'FifoCap', serverUrl: 'https://cloud.example.test',
+          hostRelayEnabled: false, domainRevisions: {}, syncCursorSeq: 5, clockOffsetMs: 0,
+          itemVersions: { [`conversation_meta:${convOverCap}`]: { calibratedTsMs: 1_000, deviceId: 'dev_fifo_cap' } },
+          itemDigests: { [`conversation_meta:${convOverCap}`]: 'dig-over' },
+          syncedConversationIds: [convOverCap],
+          deletedConversationIds: fullDeletedIds,
+          appliedEventIds: []
+        }),
+        'utf8'
+      );
+      const fifoStore = new CloudStateStore(stateFileFifo, 'https://cloud.example.test', () => 3_000);
+      expect(fifoStore.current.deletedConversationIds.length).toBe(MAX_DELETED_CONVERSATION_IDS);
+      const mutBefore = fifoStore.getDeletedMutationCount();
+      expect(fifoStore.markConversationDeletedInMemory('probe-over-cap')).toBe(true);
+      expect(fifoStore.current.deletedConversationIds.length).toBe(MAX_DELETED_CONVERSATION_IDS);
+      expect(fifoStore.getDeletedMutationCount()).toBe(mutBefore + 1);
+
+      // End-to-end via `CloudConnector` with full 5,000 cap & failing offline push: `convOverCap` MUST persist to disk!
+      const vaultFifo = new LocalProviderVault({ dataDir: dirFifo });
+      await vaultFifo.setCloudSession({
+        serverUrl: 'https://cloud.example.test', accessToken: 'tok-f', refreshToken: 'ref-f', expiresAt: 9_999_999_999_000,
+        user: { userId: 'u-fifo', email: 'fifo@example.test', displayName: 'Fifo', providers: ['email'], createdAt: 1_000 }
+      });
+      const connFifo = new CloudConnector({
+        dataDir: dirFifo,
+        orchestrator: orch,
+        providerVault: vaultFifo,
+        defaultServerUrl: 'https://cloud.example.test',
+        webSocketFactory: () => ({ readyState: 3, send: () => {}, close: () => {} }),
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.includes('/v1/delta/pull')) {
+            return { ok: true, status: 200, json: async () => ({ latestSeq: 5, hasMore: false, items: [], events: [] }), text: async () => '{}' };
+          }
+          if (url.endsWith('/v1/delta/push')) {
+            return { ok: false, status: 500, json: async () => ({ error: 'offline' }), text: async () => 'offline' };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, serverTimeMs: 3_000, devices: [] }), text: async () => '{}' };
+        }
+      });
+      await expect(connFifo.unlockSync({ passphrase: 'fifo-pass' })).rejects.toThrow(/Cloud HTTP 500/);
+      connFifo.close();
+      const persistedFifo = JSON.parse(await readFile(stateFileFifo, 'utf8')) as { deletedConversationIds: string[] };
+      expect(persistedFifo.deletedConversationIds.length).toBe(MAX_DELETED_CONVERSATION_IDS);
+      expect(persistedFifo.deletedConversationIds).toContain(convOverCap);
     } finally {
       orch.close();
     }

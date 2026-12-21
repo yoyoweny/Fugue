@@ -206,6 +206,7 @@ export class CloudStateStore {
   private meta: PersistedCloudMetadata;
   private metaWriteQueue: Promise<void> = Promise.resolve();
   private lastIssuedCalibratedTsMs = 0;
+  private deletedMutationCount = 0;
   private readonly appliedEventIdSet = new Set<string>();
   private readonly deletedConversationIdSet = new Set<string>();
 
@@ -267,7 +268,12 @@ export class CloudStateStore {
   hasAppliedEventId(eventId: string): boolean { return this.appliedEventIdSet.has(eventId); }
   markEventAppliedInMemory(eventId: string): boolean { return appendCappedId(this.meta.appliedEventIds, this.appliedEventIdSet, eventId, MAX_APPLIED_EVENT_IDS); }
   hasDeletedConversationId(conversationId: string): boolean { return this.deletedConversationIdSet.has(conversationId); }
-  markConversationDeletedInMemory(conversationId: string): boolean { return appendCappedId(this.meta.deletedConversationIds, this.deletedConversationIdSet, conversationId.trim(), MAX_DELETED_CONVERSATION_IDS); }
+  getDeletedMutationCount(): number { return this.deletedMutationCount; }
+  markConversationDeletedInMemory(conversationId: string): boolean {
+    const added = appendCappedId(this.meta.deletedConversationIds, this.deletedConversationIdSet, conversationId.trim(), MAX_DELETED_CONVERSATION_IDS);
+    if (added) this.deletedMutationCount += 1;
+    return added;
+  }
 
   private syncInMemorySetsFromMeta(): void {
     this.appliedEventIdSet.clear();

@@ -223,9 +223,9 @@ export class CloudE2eeSyncEngine {
   }
 
   private async enqueueDiffsAndPersistDeletedTombstones(shouldProceed: () => boolean): Promise<void> {
-    const prevDelLen = this.deps.stateStore.current.deletedConversationIds.length;
+    const prevDelMutations = this.deps.stateStore.getDeletedMutationCount();
     await enqueueLocalStateDiffs(this.buildLocalDiffContext());
-    if (this.deps.stateStore.current.deletedConversationIds.length !== prevDelLen && shouldProceed()) {
+    if (this.deps.stateStore.getDeletedMutationCount() !== prevDelMutations && shouldProceed()) {
       await this.deps.stateStore.persistMetadata(() => {}, { shouldProceed });
     }
   }
@@ -283,13 +283,13 @@ export class CloudE2eeSyncEngine {
 
   private async flushOutboxInternal(): Promise<void> {
     this.assertActiveSync();
-    const prevDelLen = this.deps.stateStore.current.deletedConversationIds.length;
+    const prevDelMutations = this.deps.stateStore.getDeletedMutationCount();
     const { ackedDeletedConvIds } = scrubDeletedOutboxEntries({
       orchestrator: this.deps.orchestrator, stateStore: this.deps.stateStore, outbox: this.outbox,
       isAgentRunActive: this.deps.isAgentRunActive, activeStandaloneRunText: this.activeStandaloneRunText, rewindEpochs: this.rewindEpochs
     });
     stageDeletedConversationTombstones(this.deps.stateStore, this.outbox, ackedDeletedConvIds);
-    if (this.deps.stateStore.current.deletedConversationIds.length !== prevDelLen) {
+    if (this.deps.stateStore.getDeletedMutationCount() !== prevDelMutations) {
       await this.deps.stateStore.persistMetadata(() => {}, {
         shouldProceed: () => Boolean(this.getActiveE2ee()) && Boolean(this.deps.httpClient.safeGetCloudSession())
       });

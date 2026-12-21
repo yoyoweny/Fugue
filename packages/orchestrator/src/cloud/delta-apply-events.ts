@@ -268,26 +268,6 @@ export async function applyIncomingConversationEvent(
 ): Promise<void> {
   ctx.assertActive?.();
   if (ctx.stateStore.hasAppliedEventId(record.eventId)) return;
-  if (record.deviceId === ctx.stateStore.getDeviceId()) {
-    const echoConvId = record.conversationId.trim();
-    if (record.eventType !== 'conversation.deleted' && isSafeCloudPathSegment(echoConvId) && ctx.stateStore.hasDeletedConversationId(echoConvId)) {
-      return;
-    }
-    ctx.stateStore.markEventAppliedInMemory(record.eventId);
-    if (isSafeCloudPathSegment(echoConvId)) {
-      const liveMeta = ctx.stateStore.current;
-      if (record.eventType === 'conversation.deleted') {
-        ctx.stateStore.markConversationDeletedInMemory(echoConvId);
-        liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter((id) => id !== echoConvId);
-      } else if (
-        (record.eventType === 'message.user' || record.eventType === 'message.assistant_result') &&
-        !liveMeta.syncedConversationIds.includes(echoConvId)
-      ) {
-        liveMeta.syncedConversationIds.push(echoConvId);
-      }
-    }
-    return;
-  }
   const generalProject = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID);
   if (!generalProject) return;
   const conversationId = record.conversationId.trim();
@@ -297,6 +277,9 @@ export async function applyIncomingConversationEvent(
   }
   if (record.eventType === 'conversation.deleted') {
     if (ctx.stateStore.hasDeletedConversationId(conversationId) && !ctx.orchestrator.store.getAgent(conversationId)) {
+      ctx.stateStore.current.syncedConversationIds =
+        ctx.stateStore.current.syncedConversationIds.filter((id) => id !== conversationId);
+      ctx.stateStore.markEventAppliedInMemory(record.eventId);
       return;
     }
     await deleteSyncedStandaloneAgent(ctx, conversationId);

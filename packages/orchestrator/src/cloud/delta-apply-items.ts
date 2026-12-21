@@ -137,8 +137,8 @@ export async function applyIncomingLwwItem(
   const pendingLocal = ctx.pendingItemOutbox.get(composite);
   if (pendingLocal && compareLwwTimestamps(incomingStamp, { calibratedTsMs: pendingLocal.calibratedTsMs, deviceId: pendingLocal.deviceId }) <= 0) return;
 
-  // For remote `provider` writes/deletes, persist to vault BEFORE advancing LWW clock or draining outbox.
-  if (record.itemKind === 'provider' && record.deviceId !== meta.deviceId) {
+  // For `provider` writes/deletes, persist to vault BEFORE advancing LWW clock or draining outbox.
+  if (record.itemKind === 'provider') {
     const applied = await applyRemoteProviderItem(ctx, normalizedItemKey, payload, deleted);
     ctx.assertActive?.();
     if (!applied) { ctx.onRetryableFailure?.('provider', normalizedItemKey); return; }
@@ -146,18 +146,6 @@ export async function applyIncomingLwwItem(
     const exported = exportedAccounts && Object.hasOwn(exportedAccounts, normalizedItemKey) ? exportedAccounts[normalizedItemKey] : undefined;
     commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, computePayloadDigest(exported ?? payload), pendingLocal);
     ctx.onProviderCredentialSynced?.(normalizedItemKey, deleted);
-    return;
-  }
-
-  if (record.deviceId === meta.deviceId) {
-    commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, computePayloadDigest(payload), pendingLocal);
-    const liveMeta = ctx.stateStore.current;
-    if (record.itemKind === 'conversation_meta' && deleted) {
-      ctx.stateStore.markConversationDeletedInMemory(normalizedItemKey);
-      liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter((id) => id !== normalizedItemKey);
-    } else if (!deleted && itemConvId && !liveMeta.syncedConversationIds.includes(itemConvId)) {
-      liveMeta.syncedConversationIds.push(itemConvId);
-    }
     return;
   }
 
