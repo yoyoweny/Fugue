@@ -355,10 +355,41 @@ export function ingestStoreRemoteEvent(
   if (envelope.payload.type === 'run.finished' || envelope.payload.type === 'plan.updated') {
     const activeAgent = agentsForProject.find((a) => a.agentId === agentId);
     if (activeAgent) {
-      mirrorHostAgentToUnifiedThread(store, {
-        deviceId: sourceDeviceId, projectId, agent: activeAgent,
-        messages, artifacts, diffs, activePlan
-      });
+      const existingUnified = store.snapshot.standaloneSessions.find((s) => s.sessionId === agentId);
+      if (existingUnified?.transcriptLoaded === false) {
+        const startEpoch = store.authEpoch;
+        const startUserId = store.snapshot.authSession?.user?.userId;
+        void store
+          .ensureConversationLoaded(agentId)
+          .then(() => {
+            if (
+              store.authEpoch !== startEpoch ||
+              store.snapshot.authSession?.user?.userId !== startUserId ||
+              store.deletedConversationIds.has(agentId)
+            ) {
+              return;
+            }
+            const latestCache = store.snapshot.hostWorkspaces[sourceDeviceId];
+            const latestAgent =
+              latestCache?.agentsByProject[projectId]?.find((a) => a.agentId === agentId) ??
+              activeAgent;
+            mirrorHostAgentToUnifiedThread(store, {
+              deviceId: sourceDeviceId,
+              projectId,
+              agent: latestAgent,
+              messages: latestCache?.messagesByAgent[agentId] ?? [],
+              artifacts: latestCache?.artifactsByAgent[agentId] ?? artifacts,
+              diffs: latestCache?.diffsByAgent[agentId] ?? diffs,
+              activePlan: latestCache?.activePlanByAgent[agentId] ?? activePlan
+            });
+          })
+          .catch(() => undefined);
+      } else {
+        mirrorHostAgentToUnifiedThread(store, {
+          deviceId: sourceDeviceId, projectId, agent: activeAgent,
+          messages, artifacts, diffs, activePlan
+        });
+      }
     }
   }
 

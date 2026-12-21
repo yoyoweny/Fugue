@@ -24,6 +24,8 @@ export function applyAuthSession(store: MobileStoreInternals, session: CloudAuth
   if (switchedAccount) {
     resetPatch = wipeStoreAccountStateInMemory(store, { mode: 'account_switch' });
     void enqueueAtomicAccountDiskWipe(store, { preserveLastAccountUserId: session.user.userId });
+  } else {
+    store.authEpoch += 1;
   }
   store.lastAccountUserId = session.user.userId;
   store.cloudApi.setServerUrl(normalizedServer);
@@ -349,6 +351,8 @@ export async function checkStoreAndroidAppUpdate(
 }
 
 export async function logoutStore(store: MobileStoreInternals): Promise<void> {
+  store.authEpoch += 1;
+  store.e2eePassphrase = undefined;
   const existing = store.snapshot.authSession;
   if (existing) {
     await store.cloudApi

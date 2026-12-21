@@ -289,6 +289,7 @@ export interface MobileStoreInternals {
   readonly nowFn: () => number;
 
   e2eePassphrase: string | undefined;
+  authEpoch: number;
   lastAccountUserId?: string;
   readonly derivedKeyCache: Map<string, DerivedE2eeKeyMaterial>;
   activeDirectAbortController: AbortController | null;

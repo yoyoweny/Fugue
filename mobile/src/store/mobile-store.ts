@@ -53,6 +53,7 @@ export class MobileStore implements MobileStoreInternals {
   readonly nowFn: () => number;
 
   e2eePassphrase: string | undefined;
+  authEpoch = 0;
   lastAccountUserId: string | undefined = undefined;
   readonly derivedKeyCache = new Map<string, DerivedE2eeKeyMaterial>();
   activeDirectAbortController: AbortController | null = null;

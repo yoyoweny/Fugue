@@ -187,6 +187,8 @@ export function markConversationDeletedPermanently(
     store.outboxEvents.splice(i, 1);
   }
 
-  void store.documentStore.deletePath(conversationDirPath(conversationId)).catch(() => undefined);
+  const runDelete = () =>
+    store.documentStore.deletePath(conversationDirPath(conversationId)).catch(() => undefined);
+  store.persistChain = store.persistChain.then(runDelete, runDelete);
   return Array.from(store.deletedConversationIds);
 }

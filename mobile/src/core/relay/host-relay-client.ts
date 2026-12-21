@@ -86,6 +86,8 @@ export class HostRelayClient {
     this.manualDisconnect = true;
     this.clearReconnectTimer();
     this.rejectAllPending('Relay connection closed');
+    this.hostE2eeByDeviceId.clear();
+    this.devices = [];
     if (this.socket) {
       const sock = this.socket;
       this.socket = null;

@@ -3,6 +3,7 @@ import type { CloudSyncDomain, E2eeEncryptedEnvelope } from '@fugue/protocol';
 import { MOBILE_CLOUD_SYNC_DOMAINS } from '../core/mobile-types';
 import { runWithFreshCloudToken } from './auth-slice';
 import { buildOutboundDomainPayload, mergeIncomingDomainPayload } from './sync-legacy-payloads';
+import { createSyncSessionGuard } from './sync-outbox-helpers';
 import type { MobileStoreInternals } from './types';
 
 export async function syncStoreAllDomains(
@@ -15,6 +16,7 @@ export async function syncStoreAllDomains(
   if (!auth || !passphrase) {
     throw new Error('Cloud session and unlocked E2EE passphrase are required to sync.');
   }
+  const isSyncActive = createSyncSessionGuard(store);
 
   store.updateSnapshot({ syncInFlight: true }, false);
 
@@ -22,6 +24,7 @@ export async function syncStoreAllDomains(
     const pulled = await runWithFreshCloudToken(store, (accessToken) =>
       store.cloudApi.pullSyncEnvelopes(accessToken)
     );
+    if (!isSyncActive()) return [];
     const remoteItems = pulled?.items ?? {};
 
     let activeSaltBase64 = initialSaltBase64 ?? store.snapshot.kdfSaltBase64;
@@ -37,12 +40,14 @@ export async function syncStoreAllDomains(
       if (!env) continue;
       const keyMat = await store.getOrDeriveKeyMaterial(passphrase, env.kdfSaltBase64);
       const payload = await decryptE2eeEnvelope<unknown>(env, passphrase, { cachedKey: keyMat });
+      if (!isSyncActive()) return [];
       activeSaltBase64 = env.kdfSaltBase64;
       activeFingerprint = env.keyFingerprint;
       decryptedRemote.set(domain, { envelope: env, payload });
     }
 
     const activeKeyMat = await store.getOrDeriveKeyMaterial(passphrase, activeSaltBase64);
+    if (!isSyncActive()) return [];
     activeSaltBase64 = activeKeyMat.kdfSaltBase64;
     activeFingerprint = activeKeyMat.keyFingerprint;
 
@@ -69,6 +74,7 @@ export async function syncStoreAllDomains(
         revision: baseRevision + 1,
         now: store.calibratedNowMs()
       });
+      if (!isSyncActive()) return [];
 
       const pushRes = await runWithFreshCloudToken(store, (accessToken) =>
         store.cloudApi.pushSyncEnvelope(accessToken, {
@@ -77,6 +83,7 @@ export async function syncStoreAllDomains(
           envelope
         })
       );
+      if (!isSyncActive()) return [];
 
       if (!pushRes.ok && pushRes.conflictEnvelope) {
         const conflict = pushRes.conflictEnvelope;
@@ -89,6 +96,7 @@ export async function syncStoreAllDomains(
           passphrase,
           { cachedKey: conflictKeyMat }
         );
+        if (!isSyncActive()) return [];
         mergeIncomingDomainPayload(store, domain, conflictPayload);
         const mergedRetryPayload = buildOutboundDomainPayload(store, domain);
         const retryRev = conflict.revision + 1;
@@ -100,6 +108,7 @@ export async function syncStoreAllDomains(
           revision: retryRev,
           now: store.calibratedNowMs()
         });
+        if (!isSyncActive()) return [];
         const retryRes = await runWithFreshCloudToken(store, (accessToken) =>
           store.cloudApi.pushSyncEnvelope(accessToken, {
             domain,
@@ -107,6 +116,7 @@ export async function syncStoreAllDomains(
             envelope: retryEnv
           })
         );
+        if (!isSyncActive()) return [];
         nextRevisions[domain] = retryRes.revision ?? retryRev;
       } else {
         nextRevisions[domain] = pushRes.revision ?? baseRevision + 1;
@@ -114,6 +124,7 @@ export async function syncStoreAllDomains(
 
       syncedDomains.push(domain);
     }
+    if (!isSyncActive()) return [];
 
     store.updateSnapshot({
       e2eeUnlocked: true,
@@ -128,6 +139,7 @@ export async function syncStoreAllDomains(
 
     return syncedDomains;
   } catch (err) {
+    if (!isSyncActive()) return [];
     const code = store.classifyErrorCode(err, 'ERR_E2EE_PASSPHRASE');
     store.updateSnapshot({ syncInFlight: false });
     store.raiseUiError(code);
@@ -142,8 +154,10 @@ export async function syncStoreSingleDomain(
   const auth = store.snapshot.authSession;
   const passphrase = store.e2eePassphrase;
   if (!auth || !passphrase) return;
+  const isSyncActive = createSyncSessionGuard(store);
   const baseRevision = store.snapshot.domainRevisions[domain] ?? 0;
   const keyMat = await store.getOrDeriveKeyMaterial(passphrase, store.snapshot.kdfSaltBase64);
+  if (!isSyncActive()) return;
   const payload = buildOutboundDomainPayload(store, domain);
   const envelope = await encryptE2eeEnvelope(payload, {
     passphrase,
@@ -153,6 +167,7 @@ export async function syncStoreSingleDomain(
     revision: baseRevision + 1,
     now: store.calibratedNowMs()
   });
+  if (!isSyncActive()) return;
   const res = await runWithFreshCloudToken(store, (accessToken) =>
     store.cloudApi.pushSyncEnvelope(accessToken, {
       domain,
@@ -160,6 +175,7 @@ export async function syncStoreSingleDomain(
       envelope
     })
   );
+  if (!isSyncActive()) return;
   store.updateSnapshot({
     domainRevisions: {
       ...store.snapshot.domainRevisions,

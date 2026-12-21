@@ -69,6 +69,36 @@ export function mirrorHostAgentToUnifiedThread(
     (s) => s.sessionId === agent.agentId
   );
   const existing = existingIdx >= 0 ? store.snapshot.standaloneSessions[existingIdx] : undefined;
+  if (existing?.transcriptLoaded === false) {
+    const latestMsgAt = params.messages[params.messages.length - 1]?.createdAt ?? 0;
+    const nextSessions = [...store.snapshot.standaloneSessions];
+    nextSessions[existingIdx] = {
+      ...existing,
+      title: agent.displayName || existing.title || 'Synced Conversation',
+      engineType: agent.engineType,
+      modelId: agent.modelId || existing.modelId || 'deepseek-reasoner',
+      reasoningEffort: agent.reasoningEffort ?? existing.reasoningEffort ?? 'medium',
+      artifacts: artifacts.length > 0 ? [...artifacts] : existing.artifacts,
+      ...(diffs.length > 0 ? { diffs: [...diffs] } : {}),
+      ...(activePlan ? { activePlan } : {}),
+      boundHostId: deviceId,
+      boundProjectId: projectId,
+      boundAgentId: agent.agentId,
+      executionMode: 'host-relay',
+      transcriptLoaded: false,
+      messageCount: existing.messageCount ?? existing.messages.length,
+      updatedAt: Math.max(existing.updatedAt ?? 0, latestMsgAt, activePlan?.updatedAt ?? 0)
+    };
+    nextSessions.sort((a, b) => b.updatedAt - a.updatedAt);
+    store.updateSnapshot(
+      {
+        standaloneSessions: nextSessions,
+        ...(selectAsActive ? { activeStandaloneSessionId: agent.agentId } : {})
+      },
+      false
+    );
+    return [...existing.messages];
+  }
   const { merged } = mergeThreadMessages(params.messages, existing?.messages ?? []);
 
   const updatedThread: StandaloneMobileSession = {

@@ -1,7 +1,13 @@
-import { deriveE2eeKeyMaterial, type DerivedE2eeKeyMaterial } from '@fugue/client-core';
+import {
+  decryptE2eeEnvelope,
+  deriveE2eeKeyMaterial,
+  type DerivedE2eeKeyMaterial
+} from '@fugue/client-core';
 import type {
   CloudSyncConversationEventType,
+  CloudSyncEventRecord,
   CloudSyncItemKind,
+  CloudSyncItemRecord,
   SyncedConversationMessagePayload,
   SyncedConversationMetaPayload
 } from '@fugue/protocol';
@@ -316,4 +322,65 @@ export async function enqueuePreLoginStateIntoOutbox(store: MobileStoreInternals
       });
     }
   }
+}
+
+/** Captures current auth epoch, userId, and E2EE passphrase to abort stale in-flight syncs. */
+export function createSyncSessionGuard(store: MobileStoreInternals): () => boolean {
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const startPassphrase = store.e2eePassphrase;
+  return () =>
+    store.authEpoch === startEpoch &&
+    store.snapshot.authSession?.user?.userId === startUserId &&
+    store.e2eePassphrase === startPassphrase;
+}
+
+const DECRYPT_YIELD_BATCH_SIZE = 8;
+
+export async function decryptAndHydrateDeltaBatch(
+  store: MobileStoreInternals,
+  passphrase: string,
+  items: readonly CloudSyncItemRecord[],
+  events: readonly CloudSyncEventRecord[],
+  isSyncActive: () => boolean
+): Promise<{
+  decryptedItems: Array<{ record: CloudSyncItemRecord; payload: unknown }>;
+  decryptedEvents: Array<{ record: CloudSyncEventRecord; payload: unknown }>;
+  canonicalSaltBase64?: string;
+  canonicalFingerprint?: string;
+} | null> {
+  let processed = 0;
+  let canonicalSaltBase64: string | undefined;
+  let canonicalFingerprint: string | undefined;
+
+  const decryptRecord = async <T extends CloudSyncItemRecord | CloudSyncEventRecord>(record: T): Promise<unknown> => {
+    const keyMat = await getOrDeriveStoreKeyMaterial(store, passphrase, record.envelope.kdfSaltBase64);
+    const payload = await decryptE2eeEnvelope<unknown>(record.envelope, passphrase, { cachedKey: keyMat });
+    if (!isSyncActive()) return undefined;
+    canonicalSaltBase64 ??= record.envelope.kdfSaltBase64;
+    canonicalFingerprint ??= record.envelope.keyFingerprint;
+    if (++processed % DECRYPT_YIELD_BATCH_SIZE === 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      if (!isSyncActive()) return undefined;
+    }
+    return payload;
+  };
+
+  const decryptedItems: Array<{ record: CloudSyncItemRecord; payload: unknown }> = [];
+  for (const item of items) {
+    const payload = await decryptRecord(item);
+    if (!isSyncActive()) return null;
+    decryptedItems.push({ record: item, payload });
+  }
+  const decryptedEvents: Array<{ record: CloudSyncEventRecord; payload: unknown }> = [];
+  for (const ev of events) {
+    const payload = await decryptRecord(ev);
+    if (!isSyncActive()) return null;
+    decryptedEvents.push({ record: ev, payload });
+  }
+  for (const convId of collectReferencedConvIds(items, events, store.deletedConversationIds)) {
+    await store.ensureConversationLoaded(convId);
+    if (!isSyncActive()) return null;
+  }
+  return isSyncActive() ? { decryptedItems, decryptedEvents, canonicalSaltBase64, canonicalFingerprint } : null;
 }

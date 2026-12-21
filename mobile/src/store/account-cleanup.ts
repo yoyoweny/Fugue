@@ -1,3 +1,4 @@
+import { BUILTIN_DIRECT_MODELS } from '../core/direct';
 import { POCKET_DIRECT_NODE_ID } from '../core/mobile-types';
 import { createInitialStandaloneSession } from './selectors';
 import {
@@ -18,6 +19,7 @@ export function wipeStoreAccountStateInMemory(
     store.activeDirectAbortController.abort();
     store.activeDirectAbortController = null;
   }
+  store.authEpoch += 1;
   store.e2eePassphrase = undefined;
   store.derivedKeyCache.clear();
   store.cloudRelayDevices = [];
@@ -46,6 +48,9 @@ export function wipeStoreAccountStateInMemory(
     activeDirectStreaming: false,
     hostWorkspaces: {},
     directCredentials: {},
+    directModels: [...BUILTIN_DIRECT_MODELS],
+    diagnosticLogs: [],
+    syncInFlight: false,
     globalSkills: [],
     globalMemory: '',
     globalMemoryUpdatedAt: 0,

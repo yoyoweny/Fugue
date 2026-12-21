@@ -17,6 +17,7 @@ import {
   sendStoreHostRelayPrompt,
   stopStoreActiveRun
 } from './sessions-host-ops';
+import { buildSeededHostWorkspaceForSession } from './storage-migration';
 import { markConversationDeletedPermanently } from './sync-state-plan';
 import type { MobileStoreInternals, SendPromptOptions, SendPromptResult } from './types';
 
@@ -100,6 +101,32 @@ export function selectStoreStandaloneSession(
       matched.boundProjectId ?? GENERAL_WORKSPACE_PROJECT_ID,
       matched.boundAgentId ?? matched.sessionId
     );
+    return;
+  }
+  if (matched.boundHostId) {
+    const boundHostId = matched.boundHostId;
+    const existingCache = store.snapshot.hostWorkspaces[boundHostId];
+    const seeded = buildSeededHostWorkspaceForSession(boundHostId, matched);
+    const nextCache = existingCache
+      ? {
+          ...existingCache,
+          selectedProjectId: seeded.selectedProjectId,
+          selectedAgentId: seeded.selectedAgentId,
+          projects: existingCache.projects.length > 0 ? existingCache.projects : seeded.projects,
+          agentsByProject: { ...seeded.agentsByProject, ...existingCache.agentsByProject },
+          messagesByAgent: { ...seeded.messagesByAgent, ...existingCache.messagesByAgent }
+        }
+      : seeded;
+    const hostKey = `host:${boundHostId}:${seeded.selectedProjectId}:${seeded.selectedAgentId}`;
+    store.updateSnapshot({
+      selectedNodeId: boundHostId,
+      activeStandaloneSessionId: sessionId,
+      hostWorkspaces: { ...store.snapshot.hostWorkspaces, [boundHostId]: nextCache },
+      unreadCountByTarget: store.clearUnreadForTargetKey(hostKey)
+    });
+    if (matched.transcriptLoaded === false) {
+      void store.ensureConversationLoaded(sessionId);
+    }
     return;
   }
   const targetKey = `${POCKET_DIRECT_NODE_ID}:${sessionId}`;

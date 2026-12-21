@@ -31,11 +31,17 @@ export async function resolveEncryptedRelayRpcResponse(
       resolveE2eeKey && encryptedPayload.kdfSaltBase64
         ? await resolveE2eeKey(passphrase, encryptedPayload.kdfSaltBase64)
         : undefined;
+    if (getPassphrase?.() !== passphrase) {
+      throw new Error('E2EE session locked or switched during relay key derivation');
+    }
     const decrypted = await decryptE2eeEnvelope<{
       ok?: boolean;
       result?: unknown;
       error?: { code: number; message: string };
     }>(encryptedPayload, passphrase, cachedKey ? { cachedKey } : undefined);
+    if (getPassphrase?.() !== passphrase) {
+      throw new Error('E2EE session locked or switched during relay response decryption');
+    }
     if (decrypted && typeof decrypted === 'object' && 'ok' in decrypted) {
       if (decrypted.ok === false) {
         pending.reject(new Error(decrypted.error?.message || `Remote RPC ${pending.method} failed`));
@@ -72,11 +78,19 @@ export async function dispatchEncryptedRelayEvent(
       resolveE2eeKey && encryptedPayload.kdfSaltBase64
         ? await resolveE2eeKey(passphrase, encryptedPayload.kdfSaltBase64)
         : undefined;
+    if (getPassphrase?.() !== passphrase) {
+      onError?.(sourceDeviceId, 'locked');
+      return;
+    }
     const rawEvt = await decryptE2eeEnvelope<EventEnvelope | { envelope?: EventEnvelope }>(
       encryptedPayload,
       passphrase,
       cachedKey ? { cachedKey } : undefined
     );
+    if (getPassphrase?.() !== passphrase) {
+      onError?.(sourceDeviceId, 'locked');
+      return;
+    }
     const envelope =
       rawEvt && typeof rawEvt === 'object' && 'envelope' in rawEvt && rawEvt.envelope
         ? rawEvt.envelope

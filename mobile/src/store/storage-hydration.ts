@@ -120,7 +120,9 @@ export async function ensureStoreConversationLoaded(
   const existing = store.snapshot.standaloneSessions.find((s) => s.sessionId === conversationId);
   if (!existing || existing.transcriptLoaded !== false) return;
 
+  const startEpoch = store.authEpoch;
   const bundle = await readConversationDocBundle(store.documentStore, conversationId);
+  if (store.authEpoch !== startEpoch || store.deletedConversationIds.has(conversationId)) return;
   const current = store.snapshot.standaloneSessions.find((s) => s.sessionId === conversationId);
   if (!current || current.transcriptLoaded !== false) return;
 
