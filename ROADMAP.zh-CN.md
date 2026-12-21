@@ -52,6 +52,16 @@
 ## Stage 5：全仓零债务重构、高负载压测与发布就绪
 
 - [x] **全仓架构重构清债（Phase 0–5）**：彻底拆清 `packages/**`、`apps/desktop/**`、`mobile/**` 与 `services/cloud/**` 全部历史大文件（`scripts/structure-debt-allowlist.json` **清零至 `0` 条**，全仓生产文件严格 `≤ 450L`）。
-- [x] **离线确定性评测套件（`packages/evals`，`pnpm evals`）**：已实现并稳定通过 4 组离线评测（上下文投影与压缩、三阶段 `edit_file` 精准编辑、沙箱与安全边界、SQLite 读写延迟）。*（外部在线大模型多轮打分评测仍作为可选外围能力维护。）*
+- [x] **离线确定性评测套件（`packages/evals`，`pnpm evals`）**：已实现并稳定通过 6 组离线确定性评测用例，覆盖 4 大核心场景（上下文投影与压缩、三阶段 `edit_file` 精准编辑、沙箱与安全边界、SQLite 读写延迟，含场景清单/分位计算校验与端到端聚合套件运行）。*（外部在线大模型多轮打分评测仍作为可选外围能力维护。）*
 - [x] **高负载耐久压测与真包验货**：完成 200+ 轮对话 / 4 并发 Agent / 20,000 知识切片高负载回归、双主题真实渲染核验，以及 Windows x64（`.exe` + ASAR 原生能力校验）与 macOS arm64（`.dmg`/`.zip`）真实构建验货。
 - [ ] **正式代码签名与公开发布**：待解锁 macOS Apple Developer ID 签名/公证环境与 Windows 代码签名证书后，执行 `v0.8.0` / `v1.0` 正式公开发布，并补充交互式架构演练专题。
+
+---
+
+## Stage 6：跨智能体统一记忆与 ACP-First 全端架构（`Phase U1–U5`）
+
+- [x] **Phase U1 — 共享契约、跨引擎交接内核与确定性状态卡**：完成 `@fugue/protocol` ACP/Sync 契约扩展、`@fugue/client-core/src/handoff/` 共享交接引擎、SQLite `session_engine_handles` 与结构化 ACP 账本，以及零 LLM 确定性 `AnchoredStateCard`。
+- [x] **Phase U2 — 内存分档常驻进程池与防脑裂调度**：落地内存分档常驻 `AcpProcessPool`、`reuse_warm` / `delta_catchup` / `full_projection` 三态调度、`session/load` 恢复与动态 `set_model` / `set_config_option`，以及覆盖 `Rewind`、`Fork`、`Worktree`、`Compact` 的四类防脑裂句柄驱逐。
+- [x] **Phase U3 — 内置最小权限 Loopback `/mcp/memory`**：实现内置回环只读 `/mcp/memory` 服务（5 个只读工具、单会话短时 SHA-256 令牌、宿主机钉死 `archivedArtifactPath` 白名单与符号链接防逃逸），配套 `ELECTRON_RUN_AS_NODE=1` 安全 Stdio 垫片（`mcp-memory-bridge.mjs`）。
+- [x] **Phase U4 — 桌面端 v1.1 ACP-First UX 与 S1/S2 精简 E2EE 同步**：落地桌面端 v1.1 ACP-First 体验（选项 A 零越权冷启 + 选项 B 授权刷新、`DSH` 优先统一级联切换器、居中 `1px` 安静交接分隔与差异来源微标），并完成 S1 整卡 `card:<convId>` 单粒度 LWW 与 S2 永久 `deletedConversationIds` 不可复活墓碑机制。
+- [x] **Phase U5 — 移动端 `Fugue Go` 统一线程、离线随身直连与四端联调收敛**：统一移动端 `conversationId` 线程、将转录本与状态卡迁出 `SecureStore` 至 `expo-file-system`、打造 `360dp` 单 Sheet 原地手风琴切换器、实现电脑离线随身直连无缝降级与联机自动回流、加固单飞云 Token 自动刷新与加密 Relay 防降级，完成四端（Android 真机 + 远端云 E2EE 中继 + 桌面 Daemon + 本地 ACP CLI）T1–T14 实战收敛与浅色/深色双主题真机实拍终审。
