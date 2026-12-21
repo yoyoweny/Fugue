@@ -63,6 +63,7 @@ export const E2EE_KEY_BYTES = 32;
 export const REMOTE_SYNC_EVENT_RUN_PREFIX = 'sync_remote_';
 export const DEFAULT_REMOTE_RPC_TIMEOUT_MS = 30_000;
 export const MAX_APPLIED_EVENT_IDS = 2_048;
+export const MAX_DELETED_CONVERSATION_IDS = 5_000;
 
 export const DEFAULT_OAUTH_PROVIDERS: readonly CloudAuthProvider[] = [
   'email',
@@ -152,6 +153,7 @@ export interface PersistedCloudMetadata {
   itemVersions: Record<string, LwwVersionStamp>;
   itemDigests: Record<string, string>;
   syncedConversationIds: string[];
+  deletedConversationIds: string[];
   appliedEventIds: string[];
 }
 

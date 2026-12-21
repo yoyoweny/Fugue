@@ -352,27 +352,28 @@ describe('Phase U4 Blind Audit Round 34 Closure (3 P1 + P2-2)', () => {
       expect(obsOutbox.pendingItemOutbox.size).toBe(0);
       expect(obsOutbox.pendingEventOutbox).toHaveLength(0);
 
-      // Case D: Residual pending section key `card:<syncedDeletedId>:goal` is purged on delete even when conversation WAS synced!
+      // Case D: Pending live whole-card for deleted synced conversation is scrubbed and recorded in `ackedDeletedConvIds` + `deletedConversationIds`.
       obsState.current.syncedConversationIds = ['conv-synced-deleted'];
-      obsOutbox.pendingItemOutbox.set('conversation_state:card:conv-synced-deleted:goal', {
+      obsOutbox.pendingItemOutbox.set('conversation_state:card:conv-synced-deleted', {
         itemKind: 'conversation_state',
-        itemKey: 'card:conv-synced-deleted:goal',
+        itemKey: 'card:conv-synced-deleted',
         calibratedTsMs: 1_391_600,
         deviceId: obsState.getDeviceId(),
-        payload: { conversationId: 'conv-synced-deleted', value: ['stale section'] },
-        digest: 'dig-sec'
+        payload: { conversationId: 'conv-synced-deleted', card: makeCard() },
+        digest: 'dig-card'
       });
       const scrubRes = scrubDeletedOutboxEntries({ orchestrator: orch, stateStore: obsState, outbox: obsOutbox });
-      expect(obsOutbox.pendingItemOutbox.has('conversation_state:card:conv-synced-deleted:goal')).toBe(false);
+      expect(obsOutbox.pendingItemOutbox.has('conversation_state:card:conv-synced-deleted')).toBe(false);
       expect(scrubRes.ackedDeletedConvIds.has('conv-synced-deleted')).toBe(true);
+      expect(obsState.hasDeletedConversationId('conv-synced-deleted')).toBe(true);
     } finally {
       host.close();
       orch.close();
     }
   });
 
-  it('R34 P1-3 & P2-2: partial remote whole card preserves offline section digest, local whole-card staging exceeds section timestamps, proactive-refresh 401 uses activeSession, and Pass 1 failure leaves memory salt clean', async () => {
-    const root = await makeTempDir('fugue-r34-p13-p22-');
+  it('R34 P2-2: proactive-refresh 401 uses activeSession, and Pass 1 failure leaves memory salt clean', async () => {
+    const root = await makeTempDir('fugue-r34-p22-');
     const generalWs = join(root, 'general');
     await mkdir(generalWs, { recursive: true });
     const orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
@@ -380,56 +381,7 @@ describe('Phase U4 Blind Audit Round 34 Closure (3 P1 + P2-2)', () => {
     try {
       const vault = new LocalProviderVault({ dataDir: root });
       const stateStore = new CloudStateStore(join(root, 'cloud-state.json'), 'https://cloud.example.test', () => 1_000);
-      const agent = await orch.createAgent({ projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: 'Partial Card', engineType: 'native', modelId: 'gpt-4.1' });
       const key1 = await deriveE2eeKey('r34-pass-1');
-      const dummyEnv = encryptE2eeEnvelope({
-        payload: {},
-        key: key1.key,
-        kdfSaltBase64: key1.kdfSaltBase64,
-        keyFingerprint: key1.keyFingerprint,
-        revision: 1,
-        deviceId: 'dev-remote',
-        now: 1_000
-      });
-
-      // P1-3 Case A: Remote PARTIAL whole card (only 2 sections) does NOT mask unpushed offline edit in `next_steps`!
-      const ackedCard = makeCard({ slot1_goalAndHardConstraintsRef: ['G1'], slot7_pendingNextSteps: ['N1'] });
-      stateStore.current.itemDigests[`conversation_state:card:${agent.agentId}`] = computePayloadDigest({ conversationId: agent.agentId, card: ackedCard });
-      let diskCard: AnchoredStateCard | undefined = makeCard({ slot1_goalAndHardConstraintsRef: ['G1'], slot7_pendingNextSteps: ['N2_OFFLINE_EDIT'] });
-      const anchors = {
-        loadStateCard: async () => diskCard,
-        saveStateCard: async (_p: string, _a: string, c: AnchoredStateCard) => { diskCard = c; },
-        deleteStateCard: async () => { diskCard = undefined; }
-      };
-      const outbox: DeltaOutboxBuffers = { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() };
-      await applyIncomingLwwItem(
-        { orchestrator: orch, providerVault: vault, anchors, stateStore, pendingItemOutbox: outbox.pendingItemOutbox },
-        { seq: 1, itemKind: 'conversation_state', itemKey: `card:${agent.agentId}`, calibratedTsMs: 1_500, deviceId: 'dev-remote', envelope: dummyEnv },
-        { conversationId: agent.agentId, card: { compactionGeneration: 1, slot1_goalAndHardConstraintsRef: ['G2_PARTIAL'], slot2_architecturalConsensus: ['C2_PARTIAL'] } }
-      );
-      expect(diskCard?.slot1_goalAndHardConstraintsRef).toEqual(['G2_PARTIAL']);
-      expect(diskCard?.slot7_pendingNextSteps).toEqual(['N2_OFFLINE_EDIT']);
-      await enqueueLocalStateDiffs({ orchestrator: orch, providerVault: vault, anchors, stateStore, outbox });
-      const stagedWhole = outbox.pendingItemOutbox.get(`conversation_state:card:${agent.agentId}`);
-      expect(stagedWhole).toBeDefined();
-      expect(JSON.stringify(stagedWhole?.payload)).toContain('N2_OFFLINE_EDIT');
-
-      // P1-3 Case B: Local whole-card staging (edit AND delete) exceeds remote section timestamp `T=5_000` AND pending section `T=6_000`!
-      stateStore.current.itemVersions[`conversation_state:card:${agent.agentId}:focus`] = { calibratedTsMs: 5_000, deviceId: 'dev-remote' };
-      outbox.pendingItemOutbox.clear();
-      stageItemIfChanged(stateStore, outbox, 'conversation_state', `card:${agent.agentId}`, { conversationId: agent.agentId, card: makeCard({ slot6_currentActiveFocus: 'F2' }) });
-      expect(outbox.pendingItemOutbox.get(`conversation_state:card:${agent.agentId}`)?.calibratedTsMs).toBeGreaterThan(5_000);
-
-      outbox.pendingItemOutbox.set(`conversation_state:card:${agent.agentId}:goal`, {
-        itemKind: 'conversation_state',
-        itemKey: `card:${agent.agentId}:goal`,
-        calibratedTsMs: 6_000,
-        deviceId: stateStore.getDeviceId(),
-        payload: { conversationId: agent.agentId, value: ['G6000'] },
-        digest: 'dig-6000'
-      });
-      stageItemIfChanged(stateStore, outbox, 'conversation_state', `card:${agent.agentId}`, { conversationId: agent.agentId, deleted: true }, { deleted: true });
-      expect(outbox.pendingItemOutbox.get(`conversation_state:card:${agent.agentId}`)?.calibratedTsMs).toBeGreaterThan(6_000);
 
       // P2-2 Case A: `CloudHttpClient.requestJson()` proactive refresh `R1 -> R2` followed by 401 passes `R2` (NOT stale `R1`!) to second refresh!
       const httpDir = join(root, 'p22-http');

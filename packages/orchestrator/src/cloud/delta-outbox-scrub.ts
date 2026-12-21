@@ -1,6 +1,6 @@
 import type { CloudSyncItemKind } from '@fugue/protocol';
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
-import { ALL_STATE_CARD_SECTIONS, parseConversationStateItemKey } from './delta-state-plan-validation.js';
+import { extractConversationIdFromItemKey, parseConversationStateItemKey } from './delta-state-plan-validation.js';
 import { compareLwwTimestamps } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
 import {
@@ -68,48 +68,32 @@ export function stageItemIfChanged(
   const meta = stateStore.current;
   const composite = itemCompositeKey(itemKind, itemKey);
   const deleted = options?.deleted === true;
+  if (!deleted) {
+    const convId = extractConversationIdFromItemKey(itemKind, itemKey);
+    if (convId && stateStore.hasDeletedConversationId(convId)) return;
+  }
   const digest = deleted ? '__deleted__' : computePayloadDigest(payload);
   const pending = outbox.pendingItemOutbox.get(composite);
   const ackedDigest = Object.hasOwn(meta.itemDigests, composite) ? meta.itemDigests[composite] : undefined;
   const ackedStamp = Object.hasOwn(meta.itemVersions, composite) ? meta.itemVersions[composite] : undefined;
-  const parsedStateKey = itemKind === 'conversation_state' ? parseConversationStateItemKey(itemKey) : undefined;
-  let externalFloorStamp = ackedStamp;
-  const raiseExternalFloor = (candidate: LwwVersionStamp | undefined): void => {
-    if (candidate && (!externalFloorStamp || compareLwwTimestamps(candidate, externalFloorStamp) > 0)) {
-      externalFloorStamp = candidate;
-    }
-  };
-  let hasAckedStateSection = false;
-  if (parsedStateKey && !parsedStateKey.section) {
-    for (const sec of ALL_STATE_CARD_SECTIONS) {
-      const secComposite = itemCompositeKey('conversation_state', `card:${parsedStateKey.conversationId}:${sec}`);
-      const secVersion = Object.hasOwn(meta.itemVersions, secComposite) ? meta.itemVersions[secComposite] : undefined;
-      if (Object.hasOwn(meta.itemDigests, secComposite) || secVersion !== undefined) {
-        hasAckedStateSection = true;
-      }
-      raiseExternalFloor(secVersion);
-      const pendingSec = outbox.pendingItemOutbox.get(secComposite);
-      if (pendingSec) raiseExternalFloor({ calibratedTsMs: pendingSec.calibratedTsMs, deviceId: pendingSec.deviceId });
-    }
-  }
 
   if (pending) {
     const pendingStamp: LwwVersionStamp = { calibratedTsMs: pending.calibratedTsMs, deviceId: pending.deviceId };
     if (
       (pending.deleted === true) === deleted &&
       pending.digest === digest &&
-      (!externalFloorStamp || compareLwwTimestamps(pendingStamp, externalFloorStamp) > 0)
+      (!ackedStamp || compareLwwTimestamps(pendingStamp, ackedStamp) > 0)
     ) {
       return;
     }
   } else {
     if (!deleted && ackedDigest === digest) return;
-    if (deleted && ackedDigest === undefined && ackedStamp === undefined && !hasAckedStateSection) return;
+    if (deleted && ackedDigest === undefined && ackedStamp === undefined) return;
   }
 
   const calibratedTsMs = options?.explicitTsMs ?? stateStore.nextCalibratedTimestampMs();
   const stamp: LwwVersionStamp = { calibratedTsMs, deviceId: meta.deviceId };
-  let floorStamp = externalFloorStamp;
+  let floorStamp = ackedStamp;
   if (pending) {
     const pendingStamp: LwwVersionStamp = { calibratedTsMs: pending.calibratedTsMs, deviceId: pending.deviceId };
     if (!floorStamp || compareLwwTimestamps(pendingStamp, floorStamp) > 0) floorStamp = pendingStamp;
@@ -132,6 +116,12 @@ export function stageConversationEvent(
   outbox: DeltaOutboxBuffers,
   entry: PendingOutboxEventEntry
 ): void {
+  if (
+    entry.eventType !== 'conversation.deleted' &&
+    stateStore.hasDeletedConversationId(entry.conversationId)
+  ) {
+    return;
+  }
   if (
     stateStore.hasAppliedEventId(entry.eventId) ||
     outbox.pendingOutboxEventIds.has(entry.eventId)
@@ -159,11 +149,10 @@ export function scrubRewoundAgentEvents(
       outbox.pendingOutboxEventIds.delete(ev.eventId);
     }
   }
-  // `rewind-service` deletes the agent's disk StateCard; purge any pre-rewind live whole/section items.
+  // `rewind-service` deletes the agent's disk StateCard; purge any pre-rewind live whole-card item.
   for (const [composite, entry] of [...outbox.pendingItemOutbox.entries()]) {
     if (entry.itemKind !== 'conversation_state' || entry.deleted === true) continue;
-    const parsed = parseConversationStateItemKey(entry.itemKey);
-    if (parsed?.conversationId === agentId) {
+    if (parseConversationStateItemKey(entry.itemKey) === agentId) {
       outbox.pendingItemOutbox.delete(composite);
     }
   }
@@ -203,7 +192,8 @@ export function scrubDeletedOutboxEntries(params: ScrubDeletedOutboxParams): {
   for (let i = outbox.pendingEventOutbox.length - 1; i >= 0; i -= 1) {
     const ev = outbox.pendingEventOutbox[i]!;
     if (ev.eventType === 'conversation.deleted') continue;
-    if (!activeConvIds.has(ev.conversationId)) {
+    if (!activeConvIds.has(ev.conversationId) || stateStore.hasDeletedConversationId(ev.conversationId)) {
+      if (!activeConvIds.has(ev.conversationId)) stateStore.markConversationDeletedInMemory(ev.conversationId);
       outbox.pendingEventOutbox.splice(i, 1);
       outbox.pendingOutboxEventIds.delete(ev.eventId);
       continue;
@@ -227,31 +217,22 @@ export function scrubDeletedOutboxEntries(params: ScrubDeletedOutboxParams): {
   const liveMeta = stateStore.current;
   const syncedConvSet = new Set(liveMeta.syncedConversationIds);
   const ackedDeletedConvIds = new Set<string>(
-    liveMeta.syncedConversationIds.filter((id) => !activeConvIds.has(id))
+    liveMeta.syncedConversationIds.filter((id) => !activeConvIds.has(id) || stateStore.hasDeletedConversationId(id))
   );
 
   const maxScrubbedTsByConv = new Map<string, number>();
   const keptTombstones: Array<{ composite: string; convId: string; calibratedTsMs: number }> = [];
   for (const [composite, entry] of [...outbox.pendingItemOutbox.entries()]) {
-    let convId: string | undefined;
-    let isStateSection = false;
-    if (entry.itemKind === 'conversation_meta') {
-      convId = entry.itemKey;
-    } else if (entry.itemKind === 'conversation_state') {
-      const parsed = parseConversationStateItemKey(entry.itemKey);
-      convId = parsed?.conversationId;
-      isStateSection = Boolean(parsed?.section);
-    } else if (entry.itemKind === 'conversation_plan') {
-      convId = entry.itemKey.startsWith('plan:') ? entry.itemKey.slice('plan:'.length) : entry.itemKey;
-    }
-    if (!convId || activeConvIds.has(convId)) continue;
+    const convId = extractConversationIdFromItemKey(entry.itemKind, entry.itemKey);
+    if (!convId || (activeConvIds.has(convId) && !stateStore.hasDeletedConversationId(convId))) continue;
 
+    stateStore.markConversationDeletedInMemory(convId);
     const wasAcked =
       syncedConvSet.has(convId) ||
       Object.hasOwn(liveMeta.itemDigests, composite) ||
       Object.hasOwn(liveMeta.itemVersions, composite);
-    if (entry.deleted !== true || isStateSection || !wasAcked) {
-      // Never upload live items, residual section keys, or never-ACKed tombstones for deleted conversations.
+    if (entry.deleted !== true || !wasAcked) {
+      // Never upload live items or never-ACKed tombstones for deleted conversations.
       stateStore.bumpLastIssuedCalibratedTsMs(entry.calibratedTsMs);
       const prevMax = maxScrubbedTsByConv.get(convId);
       if (prevMax === undefined || entry.calibratedTsMs > prevMax) maxScrubbedTsByConv.set(convId, entry.calibratedTsMs);
@@ -282,6 +263,7 @@ export function stageDeletedConversationTombstones(
   if (ackedDeletedConvIds.size === 0) return;
   const deviceId = stateStore.getDeviceId();
   for (const prevConvId of ackedDeletedConvIds) {
+    stateStore.markConversationDeletedInMemory(prevConvId);
     const delTs = stateStore.nextCalibratedTimestampMs();
     stageItemIfChanged(
       stateStore,

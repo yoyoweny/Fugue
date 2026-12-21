@@ -78,7 +78,8 @@ export function observeLocalStandaloneConversationEvent(
   if (
     ctx.isClosed() ||
     envelope.projectId !== GENERAL_WORKSPACE_PROJECT_ID ||
-    envelope.runId.startsWith(REMOTE_SYNC_EVENT_RUN_PREFIX)
+    envelope.runId.startsWith(REMOTE_SYNC_EVENT_RUN_PREFIX) ||
+    ctx.stateStore.hasDeletedConversationId(envelope.agentId)
   ) {
     return;
   }

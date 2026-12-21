@@ -10,6 +10,7 @@ import type {
   AgentPlanSnapshot,
   AgentPlanStep,
   AnchoredStateCard,
+  CloudSyncItemKind,
   PlanStepStatus
 } from '@fugue/protocol';
 import { sanitizeStateCardForClearance } from '../mcp-memory/session-extractors.js';
@@ -19,26 +20,6 @@ import {
 } from '../session/clearance-guard.js';
 import { isRecord, type CloudKnowledgeClearanceReader } from './types.js';
 
-export type StateCardSectionName =
-  | 'goal'
-  | 'consensus'
-  | 'files'
-  | 'ruled_out'
-  | 'directives'
-  | 'focus'
-  | 'next_steps';
-
-export const ALL_STATE_CARD_SECTIONS: readonly StateCardSectionName[] = [
-  'goal',
-  'consensus',
-  'files',
-  'ruled_out',
-  'directives',
-  'focus',
-  'next_steps'
-];
-
-const VALID_CARD_SECTIONS = new Set<string>(ALL_STATE_CARD_SECTIONS);
 const VALID_PLAN_STATUSES = new Set<PlanStepStatus>([
   'pending',
   'in_progress',
@@ -61,11 +42,6 @@ const EMPTY_CLEARANCE_MAPS: CloudClearanceMaps = {
   lineageClearances: new Map()
 };
 
-export interface ParsedConversationStateKey {
-  conversationId: string;
-  section?: StateCardSectionName;
-}
-
 export function isSafeCloudPathSegment(value: string): boolean {
   return (
     value.length > 0 &&
@@ -76,25 +52,15 @@ export function isSafeCloudPathSegment(value: string): boolean {
   );
 }
 
-export function parseConversationStateItemKey(itemKey: string): ParsedConversationStateKey | null {
+/**
+ * Whole-card-only parser for `conversation_state` item keys (`card:<convId>`, or legacy unprefixed `<convId>`).
+ * Strictly rejects sectioned keys like `card:<convId>:<section>` because `:` is not allowed in `SAFE_SEGMENT_RE`.
+ */
+export function parseConversationStateItemKey(itemKey: string): string | null {
   const trimmed = itemKey.trim();
   if (!trimmed) return null;
-  if (trimmed.startsWith('card:')) {
-    const rest = trimmed.slice('card:'.length);
-    const lastColon = rest.lastIndexOf(':');
-    if (lastColon > 0) {
-      const maybeSection = rest.slice(lastColon + 1);
-      if (VALID_CARD_SECTIONS.has(maybeSection)) {
-        const convId = rest.slice(0, lastColon).trim();
-        return isSafeCloudPathSegment(convId)
-          ? { conversationId: convId, section: maybeSection as StateCardSectionName }
-          : null;
-      }
-    }
-    const convId = rest.trim();
-    return isSafeCloudPathSegment(convId) ? { conversationId: convId } : null;
-  }
-  return isSafeCloudPathSegment(trimmed) ? { conversationId: trimmed } : null;
+  const raw = trimmed.startsWith('card:') ? trimmed.slice('card:'.length).trim() : trimmed;
+  return isSafeCloudPathSegment(raw) ? raw : null;
 }
 
 export function parseConversationPlanItemKey(itemKey: string): string | null {
@@ -102,6 +68,16 @@ export function parseConversationPlanItemKey(itemKey: string): string | null {
   if (!trimmed) return null;
   const raw = trimmed.startsWith('plan:') ? trimmed.slice('plan:'.length).trim() : trimmed;
   return isSafeCloudPathSegment(raw) ? raw : null;
+}
+
+export function extractConversationIdFromItemKey(itemKind: CloudSyncItemKind, itemKey: string): string | null {
+  if (itemKind === 'conversation_meta') {
+    const clean = itemKey.trim();
+    return isSafeCloudPathSegment(clean) ? clean : null;
+  }
+  if (itemKind === 'conversation_state') return parseConversationStateItemKey(itemKey);
+  if (itemKind === 'conversation_plan') return parseConversationPlanItemKey(itemKey);
+  return null;
 }
 
 function isStringArray(raw: unknown): raw is string[] {
@@ -132,22 +108,6 @@ function isRuledOutArray(raw: unknown): boolean {
         (item.rootCauseOrResolution === undefined || typeof item.rootCauseOrResolution === 'string')
     )
   );
-}
-
-export function isValidSectionValue(section: StateCardSectionName, value: unknown): boolean {
-  switch (section) {
-    case 'goal':
-    case 'consensus':
-    case 'directives':
-    case 'next_steps':
-      return isStringArray(value);
-    case 'files':
-      return isModifiedFilesArray(value);
-    case 'ruled_out':
-      return isRuledOutArray(value);
-    case 'focus':
-      return typeof value === 'string';
-  }
 }
 
 function isStrictWholeStateCard(raw: unknown): raw is Partial<AnchoredStateCard> {
@@ -210,39 +170,15 @@ export function isValidRemoteConversationStatePayload(
   payload: unknown,
   deleted: boolean
 ): boolean {
-  const parsedKey = parseConversationStateItemKey(itemKey);
-  if (!parsedKey) return false;
+  const conversationId = parseConversationStateItemKey(itemKey);
+  if (!conversationId) return false;
   if (isRecord(payload) && 'conversationId' in payload && payload.conversationId !== undefined) {
-    if (typeof payload.conversationId !== 'string' || payload.conversationId.trim() !== parsedKey.conversationId) {
+    if (typeof payload.conversationId !== 'string' || payload.conversationId.trim() !== conversationId) {
       return false;
     }
   }
   if (deleted) return true;
   if (!isRecord(payload)) return false;
-  if (parsedKey.section) {
-    if (!('value' in payload) || !isValidSectionValue(parsedKey.section, payload.value)) {
-      return false;
-    }
-    if (
-      'compactionGeneration' in payload &&
-      payload.compactionGeneration !== undefined &&
-      (typeof payload.compactionGeneration !== 'number' ||
-        !Number.isInteger(payload.compactionGeneration) ||
-        payload.compactionGeneration < 0)
-    ) {
-      return false;
-    }
-    if (
-      'coveredThroughTurn' in payload &&
-      payload.coveredThroughTurn !== undefined &&
-      (typeof payload.coveredThroughTurn !== 'number' ||
-        !Number.isInteger(payload.coveredThroughTurn) ||
-        payload.coveredThroughTurn < 0)
-    ) {
-      return false;
-    }
-    return true;
-  }
   const candidate = 'card' in payload ? payload.card : payload;
   return isStrictWholeStateCard(candidate);
 }

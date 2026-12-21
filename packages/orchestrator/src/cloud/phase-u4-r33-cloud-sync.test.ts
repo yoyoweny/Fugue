@@ -272,7 +272,7 @@ describe('Phase U4 Blind Audit Round 33 Closure (4 P1 + 3 P2)', () => {
         deleteStateCard: async () => { storedCard = undefined; }
       };
 
-      // Case A: Pending local whole card (`T=2000`) rejects remote older section patch (`T=1500`)!
+      // Case A: Pending local whole card (`T=2000`) rejects older remote whole card (`T=1500`) & rejects legacy section key!
       const outboxA: DeltaOutboxBuffers = { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() };
       outboxA.pendingItemOutbox.set(`conversation_state:card:${agent.agentId}`, {
         itemKind: 'conversation_state',
@@ -284,52 +284,19 @@ describe('Phase U4 Blind Audit Round 33 Closure (4 P1 + 3 P2)', () => {
       });
       await applyIncomingLwwItem(
         { orchestrator: orch, providerVault: vault, anchors, stateStore, pendingItemOutbox: outboxA.pendingItemOutbox },
-        { seq: 1, itemKind: 'conversation_state', itemKey: `card:${agent.agentId}:goal`, calibratedTsMs: 1_500, deviceId: 'dev-remote', envelope: dummyEnv },
-        { conversationId: agent.agentId, value: ['STALE_REMOTE_GOAL_1500'] }
+        { seq: 1, itemKind: 'conversation_state', itemKey: `card:${agent.agentId}`, calibratedTsMs: 1_500, deviceId: 'dev-remote', envelope: dummyEnv },
+        { conversationId: agent.agentId, card: makeCard({ slot1_goalAndHardConstraintsRef: ['STALE_REMOTE_WHOLE_1500'] }) }
+      );
+      await applyIncomingLwwItem(
+        { orchestrator: orch, providerVault: vault, anchors, stateStore, pendingItemOutbox: outboxA.pendingItemOutbox },
+        { seq: 2, itemKind: 'conversation_state', itemKey: `card:${agent.agentId}:goal`, calibratedTsMs: 9_999, deviceId: 'dev-remote', envelope: dummyEnv },
+        { conversationId: agent.agentId, value: ['REJECTED_LEGACY_SECTION'] }
       );
       expect(storedCard?.slot1_goalAndHardConstraintsRef).toEqual(['LOCAL_WHOLE_2000']);
       expect(stateStore.current.itemVersions[`conversation_state:card:${agent.agentId}:goal`]).toBeUndefined();
 
-      // Case B: Pending local section (`goal`, `T=2000`) is preserved when remote older whole card (`T=1500`) merges!
-      const outboxB: DeltaOutboxBuffers = { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() };
-      storedCard = makeCard({ slot1_goalAndHardConstraintsRef: ['LOCAL_SEC_2000'], slot2_architecturalConsensus: ['C1'] });
-      outboxB.pendingItemOutbox.set(`conversation_state:card:${agent.agentId}:goal`, {
-        itemKind: 'conversation_state',
-        itemKey: `card:${agent.agentId}:goal`,
-        calibratedTsMs: 2_000,
-        deviceId: stateStore.getDeviceId(),
-        payload: { conversationId: agent.agentId, value: ['LOCAL_SEC_2000'] },
-        digest: 'dig-sec-2000'
-      });
-      await applyIncomingLwwItem(
-        { orchestrator: orch, providerVault: vault, anchors, stateStore, pendingItemOutbox: outboxB.pendingItemOutbox },
-        { seq: 2, itemKind: 'conversation_state', itemKey: `card:${agent.agentId}`, calibratedTsMs: 1_500, deviceId: 'dev-remote', envelope: dummyEnv },
-        { conversationId: agent.agentId, card: makeCard({ slot1_goalAndHardConstraintsRef: ['REMOTE_WHOLE_GOAL_1500'], slot2_architecturalConsensus: ['REMOTE_CONSENSUS_1500'] }) }
-      );
-      expect(storedCard?.slot1_goalAndHardConstraintsRef).toEqual(['LOCAL_SEC_2000']);
-      expect(storedCard?.slot2_architecturalConsensus).toEqual(['REMOTE_CONSENSUS_1500']);
-
-      // Case C (P2-3): Remote section patch on `goal` does NOT mask an unpushed offline edit to `next_steps`!
+      // Case B (P2-3): Self-echo `conversation_meta` updates `syncedConversationIds` & `deletedConversationIds` on create & delete!
       const stateC = new CloudStateStore(join(root, 'cloud-state-c.json'), 'https://cloud.example.test', () => 1_382_500);
-      const ackedCard = makeCard({ slot1_goalAndHardConstraintsRef: ['G1'], slot7_pendingNextSteps: ['N1'] });
-      stateC.current.itemDigests[`conversation_state:card:${agent.agentId}`] = computePayloadDigest({ conversationId: agent.agentId, card: ackedCard });
-      // User offline-edits `next_steps` on disk before remote `goal` patch arrives
-      storedCard = makeCard({ slot1_goalAndHardConstraintsRef: ['G1'], slot7_pendingNextSteps: ['N2_OFFLINE_UNPUSHED'] });
-      const outboxC: DeltaOutboxBuffers = { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() };
-      await applyIncomingLwwItem(
-        { orchestrator: orch, providerVault: vault, anchors, stateStore: stateC, pendingItemOutbox: outboxC.pendingItemOutbox },
-        { seq: 3, itemKind: 'conversation_state', itemKey: `card:${agent.agentId}:goal`, calibratedTsMs: 1_600, deviceId: 'dev-remote', envelope: dummyEnv },
-        { conversationId: agent.agentId, value: ['G2_REMOTE'] }
-      );
-      expect(storedCard?.slot1_goalAndHardConstraintsRef).toEqual(['G2_REMOTE']);
-      expect(storedCard?.slot7_pendingNextSteps).toEqual(['N2_OFFLINE_UNPUSHED']);
-      // Because pre-merge local card had offline edit, `enqueueLocalStateDiffs()` MUST still stage the whole card!
-      await enqueueLocalStateDiffs({ orchestrator: orch, providerVault: vault, anchors, stateStore: stateC, outbox: outboxC });
-      const stagedCard = outboxC.pendingItemOutbox.get(`conversation_state:card:${agent.agentId}`);
-      expect(stagedCard).toBeDefined();
-      expect(JSON.stringify(stagedCard?.payload)).toContain('N2_OFFLINE_UNPUSHED');
-
-      // Case D (P2-3): Self-echo `conversation_meta` updates `syncedConversationIds` on create & delete!
       const selfDevId = stateC.getDeviceId();
       stateC.current.syncedConversationIds = [];
       await applyIncomingLwwItem(
@@ -344,6 +311,7 @@ describe('Phase U4 Blind Audit Round 33 Closure (4 P1 + 3 P2)', () => {
         { conversationId: agent.agentId, deleted: true }
       );
       expect(stateC.current.syncedConversationIds).not.toContain(agent.agentId);
+      expect(stateC.hasDeletedConversationId(agent.agentId)).toBe(true);
     } finally {
       orch.close();
     }

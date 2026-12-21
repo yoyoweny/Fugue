@@ -862,7 +862,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       expect(loadedPlanB?.steps).toHaveLength(2);
       expect(loadedPlanB?.awaitingApproval).toBe(true);
 
-      // Apply sectioned patch (card:<convId>:focus) with newer calibratedTsMs -> preserves other slots
+      // S1: Whole-card single-granularity LWW (sectioned `card:<convId>:focus` is rejected & skipped; newer whole-card overwrites cleanly).
       await applyIncomingLwwItem(
         {
           orchestrator: orchB,
@@ -875,14 +875,42 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           seq: 3,
           itemKind: 'conversation_state',
           itemKey: `card:${convA.agentId}:focus`,
+          calibratedTsMs: 99_000,
+          deviceId: 'dev-mac-a',
+          envelope: dummyEnvelope
+        },
+        {
+          conversationId: convA.agentId,
+          value: 'Ignored legacy section key',
+          compactionGeneration: 9
+        }
+      );
+      expect(cloudStateB.current.itemVersions[`conversation_state:card:${convA.agentId}:focus`]).toBeUndefined();
+
+      await applyIncomingLwwItem(
+        {
+          orchestrator: orchB,
+          providerVault: vaultB,
+          anchors: anchorsB,
+          stateStore: cloudStateB,
+          pendingItemOutbox: outboxB
+        },
+        {
+          seq: 4,
+          itemKind: 'conversation_state',
+          itemKey: `card:${convA.agentId}`,
           calibratedTsMs: 12_000,
           deviceId: 'dev-mac-a',
           envelope: dummyEnvelope
         },
         {
           conversationId: convA.agentId,
-          value: 'Verifying mobile handoff banner',
-          compactionGeneration: 3
+          card: {
+            ...rawCard,
+            compactionGeneration: 3,
+            slot2_architecturalConsensus: ['Use POSIX relative paths across devices'],
+            slot6_currentActiveFocus: 'Verifying mobile handoff banner'
+          }
         }
       );
       const patchedCardB = await anchorsB.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, convA.agentId);
@@ -892,7 +920,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         'Use POSIX relative paths across devices'
       ]);
 
-      // P0-4: Zero echo re-push loop after remote section merge
+      // Zero echo re-push loop after remote whole-card apply
       const outboxCheckB: DeltaOutboxBuffers = {
         pendingItemOutbox: new Map(),
         pendingEventOutbox: [],
@@ -907,7 +935,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       });
       expect(outboxCheckB.pendingItemOutbox.has(`conversation_state:card:${convA.agentId}`)).toBe(false);
 
-      // P0-4: Older whole-card (T=11_000) arriving after newer focus section (T=12_000) merges other slots WITHOUT overwriting newer focus
+      // Older whole-card (T=11_000) arriving after newer whole-card (T=12_000) is rejected by LWW
       await applyIncomingLwwItem(
         {
           orchestrator: orchB,
@@ -917,7 +945,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           pendingItemOutbox: outboxB
         },
         {
-          seq: 4,
+          seq: 5,
           itemKind: 'conversation_state',
           itemKey: `card:${convA.agentId}`,
           calibratedTsMs: 11_000,
@@ -928,14 +956,14 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           conversationId: convA.agentId,
           card: {
             ...rawCard,
-            slot2_architecturalConsensus: ['Updated consensus at T11'],
+            slot2_architecturalConsensus: ['STALE_CONSENSUS_AT_T11'],
             slot6_currentActiveFocus: 'STALE_FOCUS_AT_T11'
           }
         }
       );
       const mergedCardB = await anchorsB.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, convA.agentId);
       expect(mergedCardB?.slot6_currentActiveFocus).toBe('Verifying mobile handoff banner');
-      expect(mergedCardB?.slot2_architecturalConsensus).toEqual(['Updated consensus at T11']);
+      expect(mergedCardB?.slot2_architecturalConsensus).toEqual(['Use POSIX relative paths across devices']);
 
       // Stale remote plan (older calibratedTsMs) must be rejected by LWW
       await applyIncomingLwwItem(
@@ -994,11 +1022,12 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
       }
       expect(cloudStateB.current.itemVersions['conversation_state:card:conv-stub-check']).toBeUndefined();
       expect(cloudStateB.current.itemVersions['conversation_state:card:../escape-attempt']).toBeUndefined();
-      // Valid whole-card at T=11_000 set goal=11_000; malformed goal patch at T=99_999 must NOT poison it!
-      expect(cloudStateB.current.itemVersions[`conversation_state:card:${convA.agentId}:goal`]).toEqual({
-        calibratedTsMs: 11_000,
+      // Valid whole-card at T=12_000 stays intact; sectioned/malformed payloads at T=99_999 must NOT poison it!
+      expect(cloudStateB.current.itemVersions[`conversation_state:card:${convA.agentId}`]).toEqual({
+        calibratedTsMs: 12_000,
         deviceId: 'dev-mac-a'
       });
+      expect(cloudStateB.current.itemVersions[`conversation_state:card:${convA.agentId}:goal`]).toBeUndefined();
 
       // P0-4: True deletion tombstone for conversation_state removes state-card.json from disk and next diff does NOT resurrect empty card
       await applyIncomingLwwItem(
@@ -1794,36 +1823,36 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           }
         }
       );
-      // 2. Newer focus section at T=12_000
+      // 2. Legacy sectioned key at T=12_000 is rejected & skipped under S1 single-granularity LWW!
       await applyIncomingLwwItem(
         itemsCtx,
         { seq: 2, itemKind: 'conversation_state', itemKey: `card:${convLww.agentId}:focus`, calibratedTsMs: 12_000, deviceId: 'dev-mac-a', envelope: dummyEnv },
-        { conversationId: convLww.agentId, value: 'Fresh Focus T12' }
+        { conversationId: convLww.agentId, value: 'Rejected Legacy Section T12' }
       );
-      // 3. Stale whole-card DELETE tombstone at T=10_500 -> MUST keep Focus T12 & clock 12_000, clear older Goal/Consensus, keep state-card.json on disk!
+      expect(cloudStateB.current.itemVersions[`conversation_state:card:${convLww.agentId}:focus`]).toBeUndefined();
+      expect((await anchorsB.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, convLww.agentId))?.slot6_currentActiveFocus).toBe('Focus T10');
+      // 3. Newer whole-card at T=12_000 overwrites T=10_000 cleanly; older whole-card at T=11_000 is rejected!
       await applyIncomingLwwItem(
         itemsCtx,
-        { seq: 3, itemKind: 'conversation_state', itemKey: `card:${convLww.agentId}`, calibratedTsMs: 10_500, deviceId: 'dev-mac-a', deleted: true, envelope: dummyEnv },
-        { conversationId: convLww.agentId, deleted: true }
+        { seq: 3, itemKind: 'conversation_state', itemKey: `card:${convLww.agentId}`, calibratedTsMs: 12_000, deviceId: 'dev-mac-a', envelope: dummyEnv },
+        {
+          conversationId: convLww.agentId,
+          card: {
+            compactionGeneration: 2,
+            topicCue: 'Fresh Topic T12',
+            slot1_goalAndHardConstraintsRef: ['Goal T12'],
+            slot2_architecturalConsensus: [],
+            slot3_modifiedFilesLedger: [],
+            slot4_ruledOutHypothesesAndFixes: [],
+            slot5_keyUserDirectivesVerbatim: [],
+            slot6_currentActiveFocus: 'Fresh Focus T12',
+            slot7_pendingNextSteps: []
+          }
+        }
       );
-      const afterStaleDel = await anchorsB.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, convLww.agentId);
-      expect(afterStaleDel).toBeDefined();
-      expect(afterStaleDel?.slot6_currentActiveFocus).toBe('Fresh Focus T12');
-      expect(afterStaleDel?.slot1_goalAndHardConstraintsRef).toEqual([]);
-      expect(cloudStateB.current.itemVersions[`conversation_state:card:${convLww.agentId}:focus`]?.calibratedTsMs).toBe(12_000);
-      // 4. Stale section patch at T=9_000 (< whole T=10_500) -> MUST NOT poison itemVersions or itemDigests!
-      const goalVerBefore = cloudStateB.current.itemVersions[`conversation_state:card:${convLww.agentId}:goal`];
       await applyIncomingLwwItem(
         itemsCtx,
-        { seq: 4, itemKind: 'conversation_state', itemKey: `card:${convLww.agentId}:goal`, calibratedTsMs: 9_000, deviceId: 'dev-stale', envelope: dummyEnv },
-        { conversationId: convLww.agentId, value: ['STALE_GOAL_T9'] }
-      );
-      expect(cloudStateB.current.itemVersions[`conversation_state:card:${convLww.agentId}:goal`]).toEqual(goalVerBefore);
-      expect(cloudStateB.current.itemDigests[`conversation_state:card:${convLww.agentId}:goal`]).toBeUndefined();
-      // 5. Older whole-card at T=11_000 (< focus T=12_000) MUST NOT overwrite topicCue!
-      await applyIncomingLwwItem(
-        itemsCtx,
-        { seq: 5, itemKind: 'conversation_state', itemKey: `card:${convLww.agentId}`, calibratedTsMs: 11_000, deviceId: 'dev-mac-a', envelope: dummyEnv },
+        { seq: 4, itemKind: 'conversation_state', itemKey: `card:${convLww.agentId}`, calibratedTsMs: 11_000, deviceId: 'dev-mac-a', envelope: dummyEnv },
         {
           conversationId: convLww.agentId,
           card: {
@@ -1840,7 +1869,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         }
       );
       const afterOldWhole = await anchorsB.loadStateCard(GENERAL_WORKSPACE_PROJECT_ID, convLww.agentId);
-      expect(afterOldWhole?.topicCue).not.toBe('STALE_TOPIC_CUE_T11');
+      expect(afterOldWhole?.topicCue).toBe('Fresh Topic T12');
       expect(afterOldWhole?.slot6_currentActiveFocus).toBe('Fresh Focus T12');
 
       // P1-8 + P2-5: Remote conversation_meta rejects malformed engineType (`acp:../evil`) and syncs reasoningEffort
@@ -11140,11 +11169,9 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
         expect(r30P12State.hasAppliedEventId('evt-r30-p12-uncommitted')).toBe(false);
         expect(r30P12State.current.appliedEventIds).not.toContain('evt-r30-p12-uncommitted');
 
-        // 51c-3: Whole-card tombstone closed mid-`deleteStateCard` leaves section & whole-card `itemVersions` unmutated
+        // 51c-3: Whole-card tombstone closed mid-`deleteStateCard` leaves whole-card `itemVersions` unmutated
         r30P12Closed = false;
         const r30CardAgent = await origCreateAgent({ projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: 'CardTomb', modelId: 'gpt-4.1', engineType: 'native' });
-        const r30SectionKey = `conversation_state:card:${r30CardAgent.agentId}:focus`;
-        r30P12State.current.itemVersions[r30SectionKey] = { calibratedTsMs: 1_352_050, deviceId: 'dev-local' };
         await expect(
           decryptAndApplyDeltaBatch(
             {
@@ -11176,7 +11203,6 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
             []
           )
         ).rejects.toThrow(/CLOUD_CLOSED/);
-        expect(r30P12State.current.itemVersions[r30SectionKey]?.calibratedTsMs).toBe(1_352_050);
         expect(r30P12State.current.itemVersions[`conversation_state:card:${r30CardAgent.agentId}`]).toBeUndefined();
       } finally {
         r30EvtOrch.close();

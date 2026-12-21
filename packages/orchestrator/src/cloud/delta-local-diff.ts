@@ -24,7 +24,6 @@ import {
   type DeltaOutboxBuffers
 } from './delta-outbox-scrub.js';
 import { loadCloudClearanceMaps } from './delta-state-plan.js';
-import { ALL_STATE_CARD_SECTIONS } from './delta-state-plan-validation.js';
 import { stripCanonicalMessagesForSync } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
 import {
@@ -147,6 +146,7 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
   const activeConvIds = new Set<string>();
   for (const agent of standaloneAgents) {
     ctx.assertActive?.();
+    if (stateStore.hasDeletedConversationId(agent.agentId)) continue;
     activeConvIds.add(agent.agentId);
     const metaPayload = captureConversationMetaPayload(orchestrator, agent);
     if (metaPayload) {
@@ -190,9 +190,6 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         });
       } else if (
         stateStore.current.itemDigests[cardComposite] !== undefined ||
-        ALL_STATE_CARD_SECTIONS.some(
-          (sec) => stateStore.current.itemDigests[itemCompositeKey('conversation_state', `card:${agent.agentId}:${sec}`)] !== undefined
-        ) ||
         (outbox.pendingItemOutbox.get(cardComposite) !== undefined && !outbox.pendingItemOutbox.get(cardComposite)?.deleted)
       ) {
         stageItemIfChanged(stateStore, outbox, 'conversation_state', cardItemKey, { conversationId: agent.agentId, deleted: true }, { deleted: true });

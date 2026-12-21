@@ -85,6 +85,8 @@ flowchart TB
    * **运行详情（`HarnessInspectorDrawer`，默认收纳于「设置 → 高级与实验室」）**直接消费内核 `turn.llm_request` / `turn.llm_response` / `context.compacted` 事件，零前端猜测。
    * **原生 `Plan → Build` 与目录级会话授权**：`executionMode: 'plan' | 'build'` 强制只读规划并在显式 `PlanActionBar` 确认后再切换写入执行；三键审批卡（`允许一次` / `本次会话放行该目录` / `拒绝`）持久化目录白名单（`allowDirectoryScope`），且全程保持底部输入框解锁可随时插话纠偏。
    * **可选端到端加密云同步与宿主中继（`services/cloud`）**：工作区/会话同步数据在客户端完成端到端加密后再经云端中继，并支持移动端远程调用在线桌面宿主节点。
+     * **`StateCard` 整卡单粒度 LWW 同步**：`conversation_state` 仅允许整卡 key `card:<convId>`（客户端与云端同步路由一律拒收旧分段格式 `card:<convId>:<section>`，并在加载 `cloud-state.json` 时自动清理残留分段键）。远端整卡在 LWW 胜出时经 public 级密级脱敏后直接原子覆盖本地卡片——由于 `AnchoredStateCard` 可由 `deterministic-state-card` 从规范消息账本零 LLM 确定性重算，整卡 LWW 并发覆盖绝不会丢失真实对话数据。
+     * **会话删除不可复活（显式持久化 Tombstone 表 `deletedConversationIds`）**：独立会话 ID 为不可复用 UUID，删除即永久。客户端在 `PersistedCloudMetadata` 中显式持久化带上限的 FIFO 墓碑表（`deletedConversationIds`，上限 `5,000` 条，随账号切换/重置清空）；入站侧凡命中的 `conversation_meta` / `conversation_state` / `conversation_plan` 条目及 `message.*` / `conversation.created` 事件一律静默丢弃（不写磁盘、不重建 Agent、不改元数据且正常推进游标），出站侧亦严禁为已删会话入队或推送除 tombstone 与 `conversation.deleted` 外的任何 live 数据。
 
 ---
 

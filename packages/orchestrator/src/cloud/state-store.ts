@@ -8,10 +8,38 @@ import {
   isRecord,
   LEGACY_PLACEHOLDER_CLOUD_SERVER_URL,
   MAX_APPLIED_EVENT_IDS,
+  MAX_DELETED_CONVERSATION_IDS,
   normalizeServerUrl,
   type LwwVersionStamp,
   type PersistedCloudMetadata
 } from './types.js';
+
+function isLegacySectionStateCompositeKey(key: string): boolean {
+  return key.startsWith('conversation_state:card:') && key.slice('conversation_state:card:'.length).includes(':');
+}
+
+function writeMetaFileSyncBestEffort(filePath: string, data: PersistedCloudMetadata, ensureDir = false): void {
+  try {
+    if (ensureDir) mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const tmp = `${filePath}.${randomUUID()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600, flag: 'wx' });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, filePath);
+    chmodSync(filePath, 0o600);
+  } catch {
+    // Best-effort initial / legacy-upgrade metadata persistence.
+  }
+}
+
+function appendCappedId(list: string[], set: Set<string>, id: string, max: number): boolean {
+  if (!id || set.has(id)) return false;
+  set.add(id);
+  list.push(id);
+  if (list.length > max) {
+    for (const oldId of list.splice(0, list.length - max)) set.delete(oldId);
+  }
+  return true;
+}
 
 export function loadCloudMetadataSync(
   filePath: string,
@@ -30,6 +58,7 @@ export function loadCloudMetadataSync(
     itemVersions: {},
     itemDigests: {},
     syncedConversationIds: [],
+    deletedConversationIds: [],
     appliedEventIds: []
   };
 
@@ -37,19 +66,7 @@ export function loadCloudMetadataSync(
   try {
     raw = readFileSync(filePath, 'utf8');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      try {
-        mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-        const tmp = `${filePath}.${randomUUID()}.tmp`;
-        writeFileSync(tmp, JSON.stringify(fallback, null, 2), { mode: 0o600, flag: 'wx' });
-        chmodSync(tmp, 0o600);
-        renameSync(tmp, filePath);
-        chmodSync(filePath, 0o600);
-      } catch {
-        // Best-effort initial deviceId persistence.
-      }
-      return fallback;
-    }
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') writeMetaFileSyncBestEffort(filePath, fallback, true);
     return fallback;
   }
 
@@ -89,7 +106,7 @@ export function loadCloudMetadataSync(
     const itemVersions: Record<string, LwwVersionStamp> = {};
     if (isRecord(parsed.itemVersions)) {
       for (const [k, v] of Object.entries(parsed.itemVersions)) {
-        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype' || isLegacySectionStateCompositeKey(k)) continue;
         if (
           isRecord(v) &&
           typeof v.calibratedTsMs === 'number' &&
@@ -108,7 +125,7 @@ export function loadCloudMetadataSync(
     const itemDigests: Record<string, string> = {};
     if (isRecord(parsed.itemDigests)) {
       for (const [k, v] of Object.entries(parsed.itemDigests)) {
-        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype' || isLegacySectionStateCompositeKey(k)) continue;
         if (typeof v === 'string' && v.length > 0) {
           itemDigests[k] = v;
         }
@@ -119,6 +136,15 @@ export function loadCloudMetadataSync(
       ? parsed.syncedConversationIds.filter(
           (id): id is string => typeof id === 'string' && id.trim().length > 0
         )
+      : [];
+    const deletedConversationIds = Array.isArray(parsed.deletedConversationIds)
+      ? [
+          ...new Set(
+            parsed.deletedConversationIds
+              .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+              .map((id) => id.trim())
+          )
+        ].slice(-MAX_DELETED_CONVERSATION_IDS)
       : [];
     const appliedEventIds = Array.isArray(parsed.appliedEventIds)
       ? parsed.appliedEventIds
@@ -164,19 +190,10 @@ export function loadCloudMetadataSync(
       itemVersions,
       itemDigests,
       syncedConversationIds,
+      deletedConversationIds,
       appliedEventIds
     };
-    if (upgradedLegacyServerUrl) {
-      try {
-        const tmp = `${filePath}.${randomUUID()}.tmp`;
-        writeFileSync(tmp, JSON.stringify(loadedMeta, null, 2), { mode: 0o600, flag: 'wx' });
-        chmodSync(tmp, 0o600);
-        renameSync(tmp, filePath);
-        chmodSync(filePath, 0o600);
-      } catch {
-        // Best-effort persistence of upgraded default serverUrl.
-      }
-    }
+    if (upgradedLegacyServerUrl) writeMetaFileSyncBestEffort(filePath, loadedMeta);
     return loadedMeta;
   } catch {
     return fallback;
@@ -190,14 +207,13 @@ export class CloudStateStore {
   private metaWriteQueue: Promise<void> = Promise.resolve();
   private lastIssuedCalibratedTsMs = 0;
   private readonly appliedEventIdSet = new Set<string>();
+  private readonly deletedConversationIdSet = new Set<string>();
 
   constructor(filePath: string, defaultServerUrl: string, nowFn: () => number) {
     this.filePath = filePath;
     this.nowFn = nowFn;
     this.meta = loadCloudMetadataSync(filePath, defaultServerUrl);
-    for (const id of this.meta.appliedEventIds) {
-      this.appliedEventIdSet.add(id);
-    }
+    this.syncInMemorySetsFromMeta();
   }
 
   get current(): PersistedCloudMetadata {
@@ -248,33 +264,16 @@ export class CloudStateStore {
     this.meta.clockOffsetMs = measuredOffset;
   }
 
-  hasAppliedEventId(eventId: string): boolean {
-    return this.appliedEventIdSet.has(eventId);
-  }
+  hasAppliedEventId(eventId: string): boolean { return this.appliedEventIdSet.has(eventId); }
+  markEventAppliedInMemory(eventId: string): boolean { return appendCappedId(this.meta.appliedEventIds, this.appliedEventIdSet, eventId, MAX_APPLIED_EVENT_IDS); }
+  hasDeletedConversationId(conversationId: string): boolean { return this.deletedConversationIdSet.has(conversationId); }
+  markConversationDeletedInMemory(conversationId: string): boolean { return appendCappedId(this.meta.deletedConversationIds, this.deletedConversationIdSet, conversationId.trim(), MAX_DELETED_CONVERSATION_IDS); }
 
-  markEventAppliedInMemory(eventId: string): boolean {
-    if (!eventId || this.appliedEventIdSet.has(eventId)) {
-      return false;
-    }
-    this.appliedEventIdSet.add(eventId);
-    this.meta.appliedEventIds.push(eventId);
-    if (this.meta.appliedEventIds.length > MAX_APPLIED_EVENT_IDS) {
-      const evicted = this.meta.appliedEventIds.splice(
-        0,
-        this.meta.appliedEventIds.length - MAX_APPLIED_EVENT_IDS
-      );
-      for (const oldId of evicted) {
-        this.appliedEventIdSet.delete(oldId);
-      }
-    }
-    return true;
-  }
-
-  private syncAppliedEventIdSetFromMeta(): void {
+  private syncInMemorySetsFromMeta(): void {
     this.appliedEventIdSet.clear();
-    for (const id of this.meta.appliedEventIds) {
-      this.appliedEventIdSet.add(id);
-    }
+    for (const id of this.meta.appliedEventIds) this.appliedEventIdSet.add(id);
+    this.deletedConversationIdSet.clear();
+    for (const id of this.meta.deletedConversationIds) this.deletedConversationIdSet.add(id);
   }
 
   private clearAccountSyncFields(target: PersistedCloudMetadata): void {
@@ -287,6 +286,7 @@ export class CloudStateStore {
     target.itemVersions = {};
     target.itemDigests = {};
     target.syncedConversationIds = [];
+    target.deletedConversationIds = [];
     target.appliedEventIds = [];
   }
 
@@ -302,6 +302,7 @@ export class CloudStateStore {
       Object.keys(m.itemVersions).length > 0 ||
       Object.keys(m.itemDigests).length > 0 ||
       m.syncedConversationIds.length > 0 ||
+      m.deletedConversationIds.length > 0 ||
       m.appliedEventIds.length > 0
     );
   }
@@ -312,6 +313,7 @@ export class CloudStateStore {
     }
     this.clearAccountSyncFields(this.meta);
     this.appliedEventIdSet.clear();
+    this.deletedConversationIdSet.clear();
     await this.persistMetadata(
       (draft) => {
         this.clearAccountSyncFields(draft);
@@ -335,6 +337,7 @@ export class CloudStateStore {
         itemVersions: { ...this.meta.itemVersions },
         itemDigests: { ...this.meta.itemDigests },
         syncedConversationIds: [...this.meta.syncedConversationIds],
+        deletedConversationIds: [...this.meta.deletedConversationIds],
         appliedEventIds: [...this.meta.appliedEventIds]
       };
       updater(next);
@@ -343,6 +346,9 @@ export class CloudStateStore {
       }
       if (next.appliedEventIds.length > MAX_APPLIED_EVENT_IDS) {
         next.appliedEventIds = next.appliedEventIds.slice(-MAX_APPLIED_EVENT_IDS);
+      }
+      if (next.deletedConversationIds.length > MAX_DELETED_CONVERSATION_IDS) {
+        next.deletedConversationIds = next.deletedConversationIds.slice(-MAX_DELETED_CONVERSATION_IDS);
       }
       await mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
       const tmp = `${this.filePath}.${randomUUID()}.tmp`;
@@ -358,7 +364,10 @@ export class CloudStateStore {
           if (this.meta.appliedEventIds.length > MAX_APPLIED_EVENT_IDS) {
             this.meta.appliedEventIds = this.meta.appliedEventIds.slice(-MAX_APPLIED_EVENT_IDS);
           }
-          this.syncAppliedEventIdSetFromMeta();
+          if (this.meta.deletedConversationIds.length > MAX_DELETED_CONVERSATION_IDS) {
+            this.meta.deletedConversationIds = this.meta.deletedConversationIds.slice(-MAX_DELETED_CONVERSATION_IDS);
+          }
+          this.syncInMemorySetsFromMeta();
         }
         await chmod(this.filePath, 0o600);
       } finally {

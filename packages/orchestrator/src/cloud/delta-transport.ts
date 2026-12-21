@@ -13,8 +13,7 @@ import {
 } from './delta-apply-events.js';
 import { applyIncomingLwwItem, type DeltaApplyItemsContext } from './delta-apply-items.js';
 import type { DeltaOutboxBuffers } from './delta-local-diff.js';
-import { applyWholeCardTombstoneSectionCleanup } from './delta-state-card-merge.js';
-import { parseConversationPlanItemKey, parseConversationStateItemKey } from './delta-state-plan-validation.js';
+import { extractConversationIdFromItemKey } from './delta-state-plan-validation.js';
 import {
   compareLwwTimestamps,
   decryptE2eeEnvelope,
@@ -288,35 +287,24 @@ export async function flushDeltaOutboxBatch(
         liveMeta.itemVersions[composite] = ackStamp;
         if (pushed.deleted) {
           delete liveMeta.itemDigests[composite];
-          if (pushed.itemKind === 'conversation_state') {
-            const parsed = parseConversationStateItemKey(pushed.itemKey);
-            if (parsed && !parsed.section) {
-              applyWholeCardTombstoneSectionCleanup(liveMeta, parsed.conversationId, ackStamp);
-            }
-          }
         } else {
           liveMeta.itemDigests[composite] = pushed.digest;
         }
       }
-      if (pushed.itemKind === 'conversation_meta') {
-        if (pushed.deleted) {
-          liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter(
-            (id) => id !== pushed.itemKey
-          );
-        } else if (!liveMeta.syncedConversationIds.includes(pushed.itemKey)) {
-          liveMeta.syncedConversationIds.push(pushed.itemKey);
-        }
-      } else if (!pushed.deleted && pushed.itemKind === 'conversation_plan') {
-        const convId = parseConversationPlanItemKey(pushed.itemKey);
-        if (convId && !liveMeta.syncedConversationIds.includes(convId)) {
-          liveMeta.syncedConversationIds.push(convId);
-        }
-      } else if (!pushed.deleted && pushed.itemKind === 'conversation_state') {
-        const parsed = parseConversationStateItemKey(pushed.itemKey);
-        if (parsed && !liveMeta.syncedConversationIds.includes(parsed.conversationId)) {
-          liveMeta.syncedConversationIds.push(parsed.conversationId);
-        }
+      const ackConvId = extractConversationIdFromItemKey(pushed.itemKind, pushed.itemKey);
+      if (pushed.itemKind === 'conversation_meta' && pushed.deleted) {
+        ctx.stateStore.markConversationDeletedInMemory(pushed.itemKey);
+        liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter((id) => id !== pushed.itemKey);
+      } else if (
+        !pushed.deleted &&
+        ackConvId &&
+        !ctx.stateStore.hasDeletedConversationId(ackConvId) &&
+        !liveMeta.syncedConversationIds.includes(ackConvId)
+      ) {
+        liveMeta.syncedConversationIds.push(ackConvId);
       }
+    } else if (ack && pushed.deleted) {
+      ctx.stateStore.bumpLastIssuedCalibratedTsMs(ack.winnerTsMs);
     }
     if (ackByComposite.size === 0 || ackByComposite.has(composite)) {
       const current = pendingItemOutbox.get(composite);
@@ -331,12 +319,14 @@ export async function flushDeltaOutboxBatch(
     if (ackedEventIds.size === 0 || ackedEventIds.has(pushedEvent.eventId)) {
       ctx.stateStore.markEventAppliedInMemory(pushedEvent.eventId);
       if (pushedEvent.eventType === 'conversation.deleted') {
+        ctx.stateStore.markConversationDeletedInMemory(pushedEvent.conversationId);
         liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter(
           (id) => id !== pushedEvent.conversationId
         );
       } else if (
-        pushedEvent.eventType === 'message.user' ||
-        pushedEvent.eventType === 'message.assistant_result'
+        (pushedEvent.eventType === 'message.user' ||
+          pushedEvent.eventType === 'message.assistant_result') &&
+        !ctx.stateStore.hasDeletedConversationId(pushedEvent.conversationId)
       ) {
         if (!liveMeta.syncedConversationIds.includes(pushedEvent.conversationId)) {
           liveMeta.syncedConversationIds.push(pushedEvent.conversationId);

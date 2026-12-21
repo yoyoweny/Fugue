@@ -287,7 +287,7 @@ export class CloudE2eeSyncEngine {
         onModelConfigSynced: this.deps.onModelConfigSynced, onProviderCredentialSynced: this.deps.onProviderCredentialSynced
       },
       applyEventsCtx: {
-        orchestrator: this.deps.orchestrator, stateStore: this.deps.stateStore,
+        orchestrator: this.deps.orchestrator, anchors: this.deps.anchors, stateStore: this.deps.stateStore,
         onStandaloneSessionSynced: this.deps.onStandaloneSessionSynced, onStandaloneAgentDeleted: this.deps.onStandaloneAgentDeleted,
         onStandaloneAgentConfigSynced: this.deps.onStandaloneAgentConfigSynced
       }

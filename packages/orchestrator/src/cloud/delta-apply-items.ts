@@ -17,15 +17,12 @@ import {
   resolveAndValidateRemoteItemTarget,
   type ResolvedModelDeletionScope
 } from './delta-apply-items-validation.js';
-import { applyWholeCardTombstoneSectionCleanup } from './delta-state-card-merge.js';
 import {
   applyRemoteConversationPlanItem,
   applyRemoteConversationStateItem,
   canApplyConversationPlanRecord,
   canApplyConversationStateRecord,
-  parseConversationPlanItemKey,
-  parseConversationStateItemKey,
-  shouldAcceptConversationStateTimestamp
+  extractConversationIdFromItemKey
 } from './delta-state-plan.js';
 import { compareLwwTimestamps } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
@@ -102,6 +99,12 @@ export async function applyIncomingLwwItem(
   if (!resolved) return;
 
   const { normalizedItemKey, normalizedModel, modelScope } = resolved;
+  // S2: Deleted conversation UUIDs are permanently tombstoned — drop any inbound item cleanly without
+  // writing disk, recreating agents, or mutating metadata so the sync cursor advances normally.
+  const itemConvId = extractConversationIdFromItemKey(record.itemKind, normalizedItemKey);
+  if (itemConvId && ctx.stateStore.hasDeletedConversationId(itemConvId)) {
+    return;
+  }
   if (
     record.itemKind === 'conversation_meta' &&
     !canApplyConversationMetaRecord(ctx.orchestrator, normalizedItemKey, payload, deleted)
@@ -127,44 +130,12 @@ export async function applyIncomingLwwItem(
     calibratedTsMs: record.calibratedTsMs,
     deviceId: record.deviceId
   };
-  if (
-    record.itemKind === 'conversation_state' &&
-    !shouldAcceptConversationStateTimestamp(ctx.stateStore, normalizedItemKey, incomingStamp, ctx.pendingItemOutbox)
-  ) {
-    return;
-  }
 
   const localStamp = meta.itemVersions[composite];
   if (localStamp && compareLwwTimestamps(incomingStamp, localStamp) <= 0) return;
 
   const pendingLocal = ctx.pendingItemOutbox.get(composite);
   if (pendingLocal && compareLwwTimestamps(incomingStamp, { calibratedTsMs: pendingLocal.calibratedTsMs, deviceId: pendingLocal.deviceId }) <= 0) return;
-
-  // For `conversation_state`, delegate LWW metadata updates to `applyRemoteConversationStateItem`
-  // so cross-granularity whole/section/tombstone clocks stay monotonic and never poison each other.
-  if (record.itemKind === 'conversation_state') {
-    if (record.deviceId === meta.deviceId) {
-      commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, computePayloadDigest(payload), pendingLocal);
-      const parsed = parseConversationStateItemKey(normalizedItemKey);
-      const liveMeta = ctx.stateStore.current;
-      if (parsed) {
-        if (deleted && !parsed.section) {
-          applyWholeCardTombstoneSectionCleanup(liveMeta, parsed.conversationId, incomingStamp);
-        } else if (!deleted && !liveMeta.syncedConversationIds.includes(parsed.conversationId)) {
-          liveMeta.syncedConversationIds.push(parsed.conversationId);
-        }
-      }
-      return;
-    }
-    const stateRes = await applyRemoteConversationStateItem(ctx, normalizedItemKey, payload, deleted, incomingStamp);
-    ctx.assertActive?.();
-    if (!stateRes.applied) {
-      if (stateRes.retryable) ctx.onRetryableFailure?.('conversation_state', normalizedItemKey);
-      return;
-    }
-    if (pendingLocal && ctx.pendingItemOutbox.get(composite) === pendingLocal) ctx.pendingItemOutbox.delete(composite);
-    return;
-  }
 
   // For remote `provider` writes/deletes, persist to vault BEFORE advancing LWW clock or draining outbox.
   if (record.itemKind === 'provider' && record.deviceId !== meta.deviceId) {
@@ -181,12 +152,11 @@ export async function applyIncomingLwwItem(
   if (record.deviceId === meta.deviceId) {
     commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, computePayloadDigest(payload), pendingLocal);
     const liveMeta = ctx.stateStore.current;
-    if (record.itemKind === 'conversation_meta') {
-      if (deleted) liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter((id) => id !== normalizedItemKey);
-      else if (!liveMeta.syncedConversationIds.includes(normalizedItemKey)) liveMeta.syncedConversationIds.push(normalizedItemKey);
-    } else if (!deleted && record.itemKind === 'conversation_plan') {
-      const convId = parseConversationPlanItemKey(normalizedItemKey);
-      if (convId && !liveMeta.syncedConversationIds.includes(convId)) liveMeta.syncedConversationIds.push(convId);
+    if (record.itemKind === 'conversation_meta' && deleted) {
+      ctx.stateStore.markConversationDeletedInMemory(normalizedItemKey);
+      liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter((id) => id !== normalizedItemKey);
+    } else if (!deleted && itemConvId && !liveMeta.syncedConversationIds.includes(itemConvId)) {
+      liveMeta.syncedConversationIds.push(itemConvId);
     }
     return;
   }
@@ -211,6 +181,12 @@ export async function applyIncomingLwwItem(
     } else {
       outcome = { applied: false, retryable: Boolean(metaRes.retryable) };
     }
+  } else if (record.itemKind === 'conversation_state') {
+    const stateRes = await applyRemoteConversationStateItem(ctx, normalizedItemKey, payload, deleted);
+    ctx.assertActive?.();
+    outcome = stateRes.applied
+      ? { applied: true, ...(stateRes.digestOverride ? { digestOverride: stateRes.digestOverride } : {}) }
+      : { applied: false, retryable: Boolean(stateRes.retryable) };
   } else if (record.itemKind === 'conversation_plan') {
     const planRes = await applyRemoteConversationPlanItem(ctx, normalizedItemKey, payload, deleted);
     ctx.assertActive?.();
@@ -225,10 +201,14 @@ export async function applyIncomingLwwItem(
     return;
   }
   commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, outcome.digestOverride ?? computePayloadDigest(payload), pendingLocal);
-  if (!deleted && record.itemKind === 'conversation_plan') {
-    const convId = parseConversationPlanItemKey(normalizedItemKey);
+  if (
+    !deleted &&
+    itemConvId &&
+    !ctx.stateStore.hasDeletedConversationId(itemConvId) &&
+    (record.itemKind === 'conversation_plan' || record.itemKind === 'conversation_state')
+  ) {
     const liveMeta = ctx.stateStore.current;
-    if (convId && !liveMeta.syncedConversationIds.includes(convId)) liveMeta.syncedConversationIds.push(convId);
+    if (!liveMeta.syncedConversationIds.includes(itemConvId)) liveMeta.syncedConversationIds.push(itemConvId);
   }
 }
 

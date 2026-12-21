@@ -12,6 +12,7 @@ import {
   GENERAL_WORKSPACE_PROJECT_ID,
   type LocalWorkspaceOrchestrator
 } from '../orchestrator.js';
+import { withStateCardLock } from '../session/deterministic-state-card.js';
 import {
   isInternalSystemUserPromptText,
   splitUserBlocksAndFileAttachments
@@ -22,6 +23,7 @@ import type { CloudStateStore } from './state-store.js';
 import {
   isRecord,
   REMOTE_SYNC_EVENT_RUN_PREFIX,
+  type CloudStateCardAnchorAccess,
   type StandaloneAgentConfigSyncEvent
 } from './types.js';
 
@@ -111,6 +113,7 @@ function mergeConversationMessageSorted(
 
 export interface DeltaApplyEventsContext {
   orchestrator: LocalWorkspaceOrchestrator;
+  anchors?: CloudStateCardAnchorAccess;
   stateStore: CloudStateStore;
   assertActive?: () => void;
   onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
@@ -119,7 +122,7 @@ export interface DeltaApplyEventsContext {
 }
 
 async function deleteSyncedStandaloneAgent(
-  ctx: Pick<DeltaApplyEventsContext, 'orchestrator' | 'stateStore' | 'assertActive' | 'onStandaloneAgentDeleted'>,
+  ctx: Pick<DeltaApplyEventsContext, 'orchestrator' | 'anchors' | 'stateStore' | 'assertActive' | 'onStandaloneAgentDeleted'>,
   conversationId: string
 ): Promise<void> {
   ctx.assertActive?.();
@@ -129,6 +132,13 @@ async function deleteSyncedStandaloneAgent(
     ctx.assertActive?.();
     ctx.orchestrator.deleteAgent(conversationId);
   }
+  if (ctx.anchors?.deleteStateCard) {
+    await withStateCardLock(GENERAL_WORKSPACE_PROJECT_ID, conversationId, () =>
+      ctx.anchors!.deleteStateCard!(GENERAL_WORKSPACE_PROJECT_ID, conversationId)
+    ).catch(() => undefined);
+    ctx.assertActive?.();
+  }
+  ctx.stateStore.markConversationDeletedInMemory(conversationId);
   ctx.stateStore.current.syncedConversationIds =
     ctx.stateStore.current.syncedConversationIds.filter((id) => id !== conversationId);
 }
@@ -184,7 +194,7 @@ function isAbortError(err: unknown): boolean {
 export async function applyRemoteConversationMetaItem(
   ctx: Pick<
     DeltaApplyEventsContext,
-    'orchestrator' | 'stateStore' | 'assertActive' | 'onStandaloneAgentDeleted' | 'onStandaloneAgentConfigSynced'
+    'orchestrator' | 'anchors' | 'stateStore' | 'assertActive' | 'onStandaloneAgentDeleted' | 'onStandaloneAgentConfigSynced'
   >,
   itemKey: string,
   payload: unknown,
@@ -193,6 +203,7 @@ export async function applyRemoteConversationMetaItem(
   ctx.assertActive?.();
   if (!canApplyConversationMetaRecord(ctx.orchestrator, itemKey, payload, deleted)) return { applied: false };
   const conversationId = itemKey.trim();
+  if (ctx.stateStore.hasDeletedConversationId(conversationId)) return { applied: false };
   try {
     if (deleted) {
       await deleteSyncedStandaloneAgent(ctx, conversationId);
@@ -258,11 +269,15 @@ export async function applyIncomingConversationEvent(
   ctx.assertActive?.();
   if (ctx.stateStore.hasAppliedEventId(record.eventId)) return;
   if (record.deviceId === ctx.stateStore.getDeviceId()) {
-    ctx.stateStore.markEventAppliedInMemory(record.eventId);
     const echoConvId = record.conversationId.trim();
+    if (record.eventType !== 'conversation.deleted' && isSafeCloudPathSegment(echoConvId) && ctx.stateStore.hasDeletedConversationId(echoConvId)) {
+      return;
+    }
+    ctx.stateStore.markEventAppliedInMemory(record.eventId);
     if (isSafeCloudPathSegment(echoConvId)) {
       const liveMeta = ctx.stateStore.current;
       if (record.eventType === 'conversation.deleted') {
+        ctx.stateStore.markConversationDeletedInMemory(echoConvId);
         liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter((id) => id !== echoConvId);
       } else if (
         (record.eventType === 'message.user' || record.eventType === 'message.assistant_result') &&
@@ -281,9 +296,16 @@ export async function applyIncomingConversationEvent(
     if (typeof rawPayload.conversationId !== 'string' || rawPayload.conversationId.trim() !== conversationId) return;
   }
   if (record.eventType === 'conversation.deleted') {
+    if (ctx.stateStore.hasDeletedConversationId(conversationId) && !ctx.orchestrator.store.getAgent(conversationId)) {
+      return;
+    }
     await deleteSyncedStandaloneAgent(ctx, conversationId);
     ctx.assertActive?.();
     ctx.stateStore.markEventAppliedInMemory(record.eventId);
+    return;
+  }
+  // S2: Deleted conversation UUIDs never resurrect on delayed `message.*` or `conversation.created` events.
+  if (ctx.stateStore.hasDeletedConversationId(conversationId)) {
     return;
   }
   if ((record.eventType !== 'message.user' && record.eventType !== 'message.assistant_result') || !isRecord(rawPayload)) return;

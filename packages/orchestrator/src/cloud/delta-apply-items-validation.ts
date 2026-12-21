@@ -187,13 +187,8 @@ export function resolveAndValidateRemoteItemTarget(params: {
     return parsedConv ? { normalizedItemKey: `plan:${parsedConv}` } : null;
   }
   if (itemKind === 'conversation_state') {
-    const parsedState = parseConversationStateItemKey(rawKey);
-    if (!parsedState) return null;
-    return {
-      normalizedItemKey: parsedState.section
-        ? `card:${parsedState.conversationId}:${parsedState.section}`
-        : `card:${parsedState.conversationId}`
-    };
+    const convId = parseConversationStateItemKey(rawKey);
+    return convId ? { normalizedItemKey: `card:${convId}` } : null;
   }
   if (itemKind === 'provider') {
     const accountId = safeNormalizeProviderId(rawKey);
