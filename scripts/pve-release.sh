@@ -711,11 +711,11 @@ cmd_build_mac() {
     DMG_PATH=\"apps/desktop/release/Fugue-\${PKG_VERSION}-\${TARGET_ARCH}.dmg\"
     ZIP_PATH=\"apps/desktop/release/Fugue-\${PKG_VERSION}-\${TARGET_ARCH}-mac.zip\"
 
-    CODESIGN_INFO=\"\$(codesign -dv \"\$APP_PATH\" 2>&1 || true)\"
+    CODESIGN_INFO=\"\$(codesign -dvv \"\$APP_PATH\" 2>&1 || true)\"
     if [[ \"\$USE_SIGNING_WRAPPER\" == '1' ]]; then
       echo \"[pve-mac] Verifying Developer ID code signature on \$APP_PATH ...\"
       codesign --verify --deep --strict --verbose=2 \"\$APP_PATH\"
-      if ! grep -q 'Developer ID Application' <<< \"\$CODESIGN_INFO\"; then
+      if ! grep -q '^Authority=Developer ID Application:' <<< \"\$CODESIGN_INFO\"; then
         echo \"[pve-mac] Error: \$APP_PATH is missing a Developer ID Application signature; aborting.\" >&2
         exit 1
       fi
@@ -738,7 +738,7 @@ cmd_build_mac() {
       \"\$MAC_SIGNING_WRAPPER\" --long -- \"\$XCODE_EXEC\" /usr/bin/xcrun notarytool submit \"\$DMG_PATH\" --keychain-profile \"\$MAC_NOTARY_KEYCHAIN_PROFILE\" --keychain \"\$MAC_SIGNING_KEYCHAIN\" --wait
       \"\$XCODE_EXEC\" /usr/bin/xcrun stapler staple \"\$DMG_PATH\"
       \"\$XCODE_EXEC\" /usr/bin/xcrun stapler validate \"\$DMG_PATH\"
-    elif [[ -n \"\${APPLE_ID:-}\" && -n \"\${APPLE_PASSWORD:-}\" && -n \"\${APPLE_TEAM_ID:-}\" ]] && grep -q 'Developer ID Application' <<< \"\$CODESIGN_INFO\"; then
+    elif [[ -n \"\${APPLE_ID:-}\" && -n \"\${APPLE_PASSWORD:-}\" && -n \"\${APPLE_TEAM_ID:-}\" ]] && grep -q '^Authority=Developer ID Application:' <<< \"\$CODESIGN_INFO\"; then
       echo '[pve-mac] Submitting Fugue.app & DMG for Apple notarization & stapling...'
       NOTARIZE_ZIP=\"/tmp/Fugue-\${TARGET_ARCH}-notarize.zip\"
       rm -f \"\$NOTARIZE_ZIP\"
