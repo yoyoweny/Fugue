@@ -115,6 +115,24 @@ export class TokensRepo {
     return Number(result.changes) > 0;
   }
 
+  revokeRefreshTokenFamily(tokenHash: string, now: number): number {
+    return this.ctx.withTransaction(() => {
+      const row = this.ctx.db
+        .prepare('SELECT family_id FROM refresh_tokens WHERE token_hash = ?')
+        .get(tokenHash) as SqlRow | undefined;
+      if (!row) {
+        return 0;
+      }
+      const familyId = asString(row.family_id, 'family_id');
+      const result = this.ctx.db
+        .prepare(
+          'UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE family_id = ? AND revoked_at IS NULL'
+        )
+        .run(now, familyId);
+      return Number(result.changes);
+    });
+  }
+
   revokeAllUserRefreshTokens(userId: string, now: number): number {
     const result = this.ctx.db
       .prepare(

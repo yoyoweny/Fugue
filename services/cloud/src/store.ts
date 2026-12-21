@@ -182,6 +182,10 @@ export class SqliteCloudStore implements CloudStore, SqliteContext {
     return this.tokens.revokeRefreshToken(tokenHash, now);
   }
 
+  revokeRefreshTokenFamily(tokenHash: string, now: number): number {
+    return this.tokens.revokeRefreshTokenFamily(tokenHash, now);
+  }
+
   revokeAllUserRefreshTokens(userId: string, now: number): number {
     return this.tokens.revokeAllUserRefreshTokens(userId, now);
   }

@@ -188,10 +188,15 @@ export async function handleLogout(
     : null;
   const now = Date.now();
 
+  const deviceId =
+    typeof body.deviceId === 'string' && body.deviceId.trim().length > 0
+      ? body.deviceId.trim()
+      : undefined;
+
   if (body.allDevices === true && claims) {
     ctx.store.revokeAllUserRefreshTokens(claims.sub, now);
   } else if (typeof body.refreshToken === 'string' && body.refreshToken.trim()) {
-    ctx.store.revokeRefreshToken(sha256Hex(body.refreshToken.trim()), now);
+    ctx.store.revokeRefreshTokenFamily(sha256Hex(body.refreshToken.trim()), now);
   } else if (!claims) {
     throw new CloudHttpError(
       401,
@@ -200,8 +205,9 @@ export async function handleLogout(
     );
   }
 
-  if (claims && typeof body.deviceId === 'string' && body.deviceId.trim().length > 0) {
-    ctx.relayHub.disconnectDevice(claims.sub, body.deviceId.trim(), 'Logged out');
+  if (claims && deviceId) {
+    ctx.store.revokeDeviceRefreshTokens(claims.sub, deviceId, now);
+    ctx.relayHub.disconnectDevice(claims.sub, deviceId, 'Logged out');
   }
 
   ctx.sendJson(req, res, 200, { ok: true });

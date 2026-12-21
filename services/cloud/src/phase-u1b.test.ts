@@ -606,4 +606,115 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
 
     observerWs.close();
   });
+
+  it('revokes entire refresh token family when logout supplies stale pre-rotation R1 (with or without Bearer)', async () => {
+    const { baseUrl, session: session1 } = await bootAuthedServer();
+
+    // Rotate R1 -> R2 while client logout still holds R1
+    const r1 = session1.refreshToken;
+    const rotatedRes = await fetch(`${baseUrl}/v1/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: r1 })
+    });
+    expect(rotatedRes.status).toBe(200);
+    const session2 = (await rotatedRes.json()) as CloudAuthSession;
+    const r2 = session2.refreshToken;
+    expect(r2).not.toBe(r1);
+
+    // 1) Logout with stale R1 + Bearer + deviceId revokes newly rotated R2 immediately
+    const logoutWithBearer = await fetch(`${baseUrl}/v1/auth/logout`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session1.accessToken}`
+      },
+      body: JSON.stringify({ deviceId: 'mac-acp', refreshToken: r1 })
+    });
+    expect(logoutWithBearer.status).toBe(200);
+
+    const refreshR2AfterLogout = await fetch(`${baseUrl}/v1/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: r2 })
+    });
+    expect(refreshR2AfterLogout.status).toBe(401);
+
+    // 2) Re-login cleanly, rotate R3 -> R4, then logout WITHOUT Bearer using only stale R3
+    let otp = '';
+    const codeReq = await fetch(`${baseUrl}/v1/auth/email/request-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'u1b-family@example.com' })
+    });
+    expect(codeReq.status).toBe(200);
+    // Extract OTP via devCodeHint returned in development mode
+    const codeJson = (await codeReq.json()) as { devCodeHint?: string };
+    otp = codeJson.devCodeHint ?? '';
+    expect(otp.length).toBe(6);
+
+    const s3 = (await (
+      await fetch(`${baseUrl}/v1/auth/email/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'u1b-family@example.com', code: otp, deviceId: 'ios-1' })
+      })
+    ).json()) as CloudAuthSession;
+    const r3 = s3.refreshToken;
+
+    const s4 = (await (
+      await fetch(`${baseUrl}/v1/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: r3 })
+      })
+    ).json()) as CloudAuthSession;
+    const r4 = s4.refreshToken;
+    expect(r4).not.toBe(r3);
+
+    const logoutNoBearer = await fetch(`${baseUrl}/v1/auth/logout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: r3 })
+    });
+    expect(logoutNoBearer.status).toBe(200);
+
+    const refreshR4AfterLogout = await fetch(`${baseUrl}/v1/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: r4 })
+    });
+    expect(refreshR4AfterLogout.status).toBe(401);
+
+    // 3) Device-bound logout with Bearer + deviceId (omitting refreshToken) revokes device tokens too
+    const codeReq2 = await fetch(`${baseUrl}/v1/auth/email/request-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'u1b-device@example.com' })
+    });
+    const otp2 = ((await codeReq2.json()) as { devCodeHint?: string }).devCodeHint ?? '';
+    const s5 = (await (
+      await fetch(`${baseUrl}/v1/auth/email/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'u1b-device@example.com', code: otp2, deviceId: 'win-dev' })
+      })
+    ).json()) as CloudAuthSession;
+    const logoutDeviceOnly = await fetch(`${baseUrl}/v1/auth/logout`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${s5.accessToken}`
+      },
+      body: JSON.stringify({ deviceId: 'win-dev' })
+    });
+    expect(logoutDeviceOnly.status).toBe(200);
+
+    const refreshS5AfterDeviceLogout = await fetch(`${baseUrl}/v1/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: s5.refreshToken })
+    });
+    expect(refreshS5AfterDeviceLogout.status).toBe(401);
+  });
 });

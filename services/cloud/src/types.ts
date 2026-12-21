@@ -256,6 +256,7 @@ export interface CloudStore {
     now: number;
   }): RotateRefreshTokenResult;
   revokeRefreshToken(tokenHash: string, now: number): boolean;
+  revokeRefreshTokenFamily(tokenHash: string, now: number): number;
   revokeAllUserRefreshTokens(userId: string, now: number): number;
   revokeDeviceRefreshTokens(userId: string, deviceId: string, now: number): number;
 
