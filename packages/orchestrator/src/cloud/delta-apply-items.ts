@@ -22,6 +22,8 @@ import {
   applyRemoteConversationStateItem,
   canApplyConversationPlanRecord,
   canApplyConversationStateRecord,
+  parseConversationPlanItemKey,
+  parseConversationStateItemKey,
   shouldAcceptConversationStateTimestamp
 } from './delta-state-plan.js';
 import { compareLwwTimestamps } from './e2ee-helpers.js';
@@ -142,6 +144,13 @@ export async function applyIncomingLwwItem(
   if (record.itemKind === 'conversation_state') {
     if (record.deviceId === meta.deviceId) {
       commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, computePayloadDigest(payload), pendingLocal);
+      if (!deleted) {
+        const parsed = parseConversationStateItemKey(normalizedItemKey);
+        const liveMeta = ctx.stateStore.current;
+        if (parsed && !liveMeta.syncedConversationIds.includes(parsed.conversationId)) {
+          liveMeta.syncedConversationIds.push(parsed.conversationId);
+        }
+      }
       return;
     }
     const stateRes = await applyRemoteConversationStateItem(ctx, normalizedItemKey, payload, deleted, incomingStamp);
@@ -168,10 +177,13 @@ export async function applyIncomingLwwItem(
 
   if (record.deviceId === meta.deviceId) {
     commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, computePayloadDigest(payload), pendingLocal);
+    const liveMeta = ctx.stateStore.current;
     if (record.itemKind === 'conversation_meta') {
-      const liveMeta = ctx.stateStore.current;
       if (deleted) liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter((id) => id !== normalizedItemKey);
       else if (!liveMeta.syncedConversationIds.includes(normalizedItemKey)) liveMeta.syncedConversationIds.push(normalizedItemKey);
+    } else if (!deleted && record.itemKind === 'conversation_plan') {
+      const convId = parseConversationPlanItemKey(normalizedItemKey);
+      if (convId && !liveMeta.syncedConversationIds.includes(convId)) liveMeta.syncedConversationIds.push(convId);
     }
     return;
   }
@@ -210,6 +222,11 @@ export async function applyIncomingLwwItem(
     return;
   }
   commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, outcome.digestOverride ?? computePayloadDigest(payload), pendingLocal);
+  if (!deleted && record.itemKind === 'conversation_plan') {
+    const convId = parseConversationPlanItemKey(normalizedItemKey);
+    const liveMeta = ctx.stateStore.current;
+    if (convId && !liveMeta.syncedConversationIds.includes(convId)) liveMeta.syncedConversationIds.push(convId);
+  }
 }
 
 async function applyRemoteProviderItem(

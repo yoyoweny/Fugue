@@ -52,15 +52,16 @@ export class CloudE2eeSyncEngine {
   private deltaEndpointSupported: boolean | undefined;
   private readonly outbox: DeltaOutboxBuffers = { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() };
   private readonly activeStandaloneRunText = new Map<string, ActiveStandaloneRunEntry>();
+  private readonly rewindEpochs = new Map<string, number>();
 
   constructor(deps: CloudE2eeSyncEngineDeps) { this.deps = deps; }
 
   getUnlockedE2ee(): UnlockedE2eeState | undefined { return this.pendingUnlock ? undefined : this.getActiveE2ee(); }
   isUnlocked(): boolean { return !this.pendingUnlock && Boolean(this.getActiveE2ee()); }
-  clearUnlockedOnClose(): void { this.unlockedE2ee = undefined; this.unlockedAuthEpoch = undefined; this.unlockedUserId = undefined; this.pendingUnlock = false; }
+  clearUnlockedOnClose(): void { this.unlockedE2ee = undefined; this.unlockedAuthEpoch = undefined; this.unlockedUserId = undefined; this.pendingUnlock = false; this.rewindEpochs.clear(); }
   resetDeltaSupport(): void { this.deltaEndpointSupported = undefined; }
   clearOutboxOnLogin(): void {
-    this.outbox.pendingItemOutbox.clear(); this.outbox.pendingEventOutbox.length = 0; this.outbox.pendingOutboxEventIds.clear();
+    this.outbox.pendingItemOutbox.clear(); this.outbox.pendingEventOutbox.length = 0; this.outbox.pendingOutboxEventIds.clear(); this.rewindEpochs.clear();
   }
   clearOnLogout(): void { this.clearUnlockedOnClose(); this.clearOutboxOnLogin(); }
   getPendingOutboxCount(): number { return this.outbox.pendingItemOutbox.size + this.outbox.pendingEventOutbox.length; }
@@ -297,7 +298,7 @@ export class CloudE2eeSyncEngine {
     this.assertActiveSync();
     const { ackedDeletedConvIds } = scrubDeletedOutboxEntries({
       orchestrator: this.deps.orchestrator, stateStore: this.deps.stateStore, outbox: this.outbox,
-      isAgentRunActive: this.deps.isAgentRunActive, activeStandaloneRunText: this.activeStandaloneRunText
+      isAgentRunActive: this.deps.isAgentRunActive, activeStandaloneRunText: this.activeStandaloneRunText, rewindEpochs: this.rewindEpochs
     });
     stageDeletedConversationTombstones(this.deps.stateStore, this.outbox, ackedDeletedConvIds);
     const { sawLwwRejection } = await flushDeltaOutboxBatch({
@@ -331,7 +332,7 @@ export class CloudE2eeSyncEngine {
         return userId ? { authEpoch: this.deps.getAuthEpoch?.() ?? 0, userId } : undefined;
       },
       orchestrator: this.deps.orchestrator, anchors: this.deps.anchors, knowledge: this.deps.knowledge,
-      stateStore: this.deps.stateStore, outbox: this.outbox, activeStandaloneRunText: this.activeStandaloneRunText,
+      stateStore: this.deps.stateStore, outbox: this.outbox, activeStandaloneRunText: this.activeStandaloneRunText, rewindEpochs: this.rewindEpochs,
       isAgentRunActive: this.deps.isAgentRunActive, flushRealtimeOutboxIfUnlocked: () => this.flushRealtimeOutboxIfUnlocked()
     }, envelope);
   }

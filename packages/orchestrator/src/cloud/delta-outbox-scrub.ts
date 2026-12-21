@@ -23,6 +23,38 @@ export interface ScrubDeletedOutboxParams {
   outbox: DeltaOutboxBuffers;
   isAgentRunActive?: (agentId: string) => boolean;
   activeStandaloneRunText?: ReadonlyMap<string, { agentId: string; text: string }>;
+  rewindEpochs?: Map<string, number>;
+}
+
+const fallbackRewindEpochsByOutbox = new WeakMap<DeltaOutboxBuffers, Map<string, number>>();
+
+export function resolveObserverRewindEpochs(
+  outbox: DeltaOutboxBuffers,
+  explicit?: Map<string, number>
+): Map<string, number> {
+  if (explicit) return explicit;
+  let map = fallbackRewindEpochsByOutbox.get(outbox);
+  if (!map) {
+    map = new Map<string, number>();
+    fallbackRewindEpochsByOutbox.set(outbox, map);
+  }
+  return map;
+}
+
+export function hasNewerStandaloneRun(params: {
+  agent: { agentId: string; lifecycleState: string };
+  runId: string;
+  companionRunId: string;
+  activeStandaloneRunText: ReadonlyMap<string, { agentId: string }>;
+  isAgentRunActive?: (agentId: string) => boolean;
+}): boolean {
+  const { agent, runId, companionRunId, activeStandaloneRunText, isAgentRunActive } = params;
+  if (agent.lifecycleState === 'WORKING' || agent.lifecycleState === 'AWAITING_APPROVAL') return true;
+  if (isAgentRunActive?.(agent.agentId) === true) return true;
+  for (const [key, entry] of activeStandaloneRunText.entries()) {
+    if (entry.agentId === agent.agentId && key !== runId && key !== companionRunId) return true;
+  }
+  return false;
 }
 
 export function stageItemIfChanged(
@@ -41,19 +73,35 @@ export function stageItemIfChanged(
   const ackedDigest = Object.hasOwn(meta.itemDigests, composite) ? meta.itemDigests[composite] : undefined;
   const ackedStamp = Object.hasOwn(meta.itemVersions, composite) ? meta.itemVersions[composite] : undefined;
   const parsedStateKey = itemKind === 'conversation_state' ? parseConversationStateItemKey(itemKey) : undefined;
+  let externalFloorStamp = ackedStamp;
+  const raiseExternalFloor = (candidate: LwwVersionStamp | undefined): void => {
+    if (candidate && (!externalFloorStamp || compareLwwTimestamps(candidate, externalFloorStamp) > 0)) {
+      externalFloorStamp = candidate;
+    }
+  };
   let hasAckedStateSection = false;
   if (parsedStateKey && !parsedStateKey.section) {
     for (const sec of ALL_STATE_CARD_SECTIONS) {
       const secComposite = itemCompositeKey('conversation_state', `card:${parsedStateKey.conversationId}:${sec}`);
-      if (Object.hasOwn(meta.itemDigests, secComposite) || Object.hasOwn(meta.itemVersions, secComposite)) {
+      const secVersion = Object.hasOwn(meta.itemVersions, secComposite) ? meta.itemVersions[secComposite] : undefined;
+      if (Object.hasOwn(meta.itemDigests, secComposite) || secVersion !== undefined) {
         hasAckedStateSection = true;
-        break;
       }
+      raiseExternalFloor(secVersion);
+      const pendingSec = outbox.pendingItemOutbox.get(secComposite);
+      if (pendingSec) raiseExternalFloor({ calibratedTsMs: pendingSec.calibratedTsMs, deviceId: pendingSec.deviceId });
     }
   }
 
   if (pending) {
-    if ((pending.deleted === true) === deleted && pending.digest === digest) return;
+    const pendingStamp: LwwVersionStamp = { calibratedTsMs: pending.calibratedTsMs, deviceId: pending.deviceId };
+    if (
+      (pending.deleted === true) === deleted &&
+      pending.digest === digest &&
+      (!externalFloorStamp || compareLwwTimestamps(pendingStamp, externalFloorStamp) > 0)
+    ) {
+      return;
+    }
   } else {
     if (!deleted && ackedDigest === digest) return;
     if (deleted && ackedDigest === undefined && ackedStamp === undefined && !hasAckedStateSection) return;
@@ -61,18 +109,10 @@ export function stageItemIfChanged(
 
   const calibratedTsMs = options?.explicitTsMs ?? stateStore.nextCalibratedTimestampMs();
   const stamp: LwwVersionStamp = { calibratedTsMs, deviceId: meta.deviceId };
-  let floorStamp = ackedStamp;
-  const raiseFloor = (candidate: LwwVersionStamp | undefined): void => {
-    if (candidate && (!floorStamp || compareLwwTimestamps(candidate, floorStamp) > 0)) floorStamp = candidate;
-  };
-  if (pending) raiseFloor({ calibratedTsMs: pending.calibratedTsMs, deviceId: pending.deviceId });
-  if (parsedStateKey && !parsedStateKey.section) {
-    for (const sec of ALL_STATE_CARD_SECTIONS) {
-      const secComposite = itemCompositeKey('conversation_state', `card:${parsedStateKey.conversationId}:${sec}`);
-      raiseFloor(Object.hasOwn(meta.itemVersions, secComposite) ? meta.itemVersions[secComposite] : undefined);
-      const pendingSec = outbox.pendingItemOutbox.get(secComposite);
-      if (pendingSec) raiseFloor({ calibratedTsMs: pendingSec.calibratedTsMs, deviceId: pendingSec.deviceId });
-    }
+  let floorStamp = externalFloorStamp;
+  if (pending) {
+    const pendingStamp: LwwVersionStamp = { calibratedTsMs: pending.calibratedTsMs, deviceId: pending.deviceId };
+    if (!floorStamp || compareLwwTimestamps(pendingStamp, floorStamp) > 0) floorStamp = pendingStamp;
   }
   if (floorStamp && compareLwwTimestamps(stamp, floorStamp) <= 0) {
     stamp.calibratedTsMs = floorStamp.calibratedTsMs + 1;
@@ -133,13 +173,18 @@ export function scrubDeletedOutboxEntries(params: ScrubDeletedOutboxParams): {
   activeConvIds: Set<string>;
   ackedDeletedConvIds: Set<string>;
 } {
-  const { orchestrator, stateStore, outbox, isAgentRunActive, activeStandaloneRunText } = params;
+  const { orchestrator, stateStore, outbox, isAgentRunActive, activeStandaloneRunText, rewindEpochs } = params;
   const standaloneAgents = orchestrator.store.listProjectAgents(GENERAL_WORKSPACE_PROJECT_ID);
   const activeConvIds = new Set<string>();
   const agentById = new Map<string, (typeof standaloneAgents)[number]>();
   for (const agent of standaloneAgents) {
     activeConvIds.add(agent.agentId);
     agentById.set(agent.agentId, agent);
+  }
+  if (rewindEpochs) {
+    for (const agentId of [...rewindEpochs.keys()]) {
+      if (!activeConvIds.has(agentId)) rewindEpochs.delete(agentId);
+    }
   }
 
   const hasActiveRun = (agentId: string): boolean => {
@@ -185,6 +230,8 @@ export function scrubDeletedOutboxEntries(params: ScrubDeletedOutboxParams): {
     liveMeta.syncedConversationIds.filter((id) => !activeConvIds.has(id))
   );
 
+  const maxScrubbedTsByConv = new Map<string, number>();
+  const keptTombstones: Array<{ composite: string; convId: string; calibratedTsMs: number }> = [];
   for (const [composite, entry] of [...outbox.pendingItemOutbox.entries()]) {
     let convId: string | undefined;
     let isStateSection = false;
@@ -206,10 +253,21 @@ export function scrubDeletedOutboxEntries(params: ScrubDeletedOutboxParams): {
     if (entry.deleted !== true || isStateSection || !wasAcked) {
       // Never upload live items, residual section keys, or never-ACKed tombstones for deleted conversations.
       stateStore.bumpLastIssuedCalibratedTsMs(entry.calibratedTsMs);
+      const prevMax = maxScrubbedTsByConv.get(convId);
+      if (prevMax === undefined || entry.calibratedTsMs > prevMax) maxScrubbedTsByConv.set(convId, entry.calibratedTsMs);
       outbox.pendingItemOutbox.delete(composite);
+    } else {
+      keptTombstones.push({ composite, convId, calibratedTsMs: entry.calibratedTsMs });
     }
     if (wasAcked) {
       ackedDeletedConvIds.add(convId);
+    }
+  }
+  for (const kept of keptTombstones) {
+    const maxScrubbed = maxScrubbedTsByConv.get(kept.convId);
+    if (maxScrubbed !== undefined && kept.calibratedTsMs <= maxScrubbed) {
+      outbox.pendingItemOutbox.delete(kept.composite);
+      ackedDeletedConvIds.add(kept.convId);
     }
   }
 

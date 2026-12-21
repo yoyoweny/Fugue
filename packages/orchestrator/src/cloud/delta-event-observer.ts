@@ -1,16 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import type { EventEnvelope, SyncedConversationMessagePayload } from '@fugue/protocol';
+import type { AgentPlanSnapshot, EventEnvelope, SyncedConversationMessagePayload } from '@fugue/protocol';
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import { withStateCardLock } from '../session/deterministic-state-card.js';
 import { isInternalSystemUserPromptText } from '../store.js';
 import { captureConversationMetaPayload } from './delta-apply-events.js';
 import {
-  auditConversationForCloudSync, sanitizePlanForCloudWithAudit,
-  sanitizeStandaloneUserTextForCloud, sanitizeStateCardForCloudWithAudit
+  auditConversationForCloudSync, sanitizePlanForCloudWithAudit, sanitizeStandaloneUserTextForCloud,
+  sanitizeStateCardForCloudWithAudit, type CloudConversationClearanceAudit
 } from './delta-clearance.js';
 import { stageConversationEvent, stageItemIfChanged, type DeltaOutboxBuffers } from './delta-local-diff.js';
-import { scrubRewoundAgentEvents } from './delta-outbox-scrub.js';
-import { loadCloudClearanceMaps } from './delta-state-plan.js';
+import { hasNewerStandaloneRun, resolveObserverRewindEpochs, scrubRewoundAgentEvents } from './delta-outbox-scrub.js';
+import { loadCloudClearanceMaps, type CloudClearanceMaps } from './delta-state-plan.js';
 import { stripCanonicalMessagesForSync } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
 import {
@@ -44,12 +44,31 @@ export interface DeltaEventObserverContext {
   stateStore: CloudStateStore;
   outbox: DeltaOutboxBuffers;
   activeStandaloneRunText: Map<string, ActiveStandaloneRunEntry>;
+  rewindEpochs?: Map<string, number>;
   isAgentRunActive?: (agentId: string) => boolean;
   flushRealtimeOutboxIfUnlocked: () => void;
 }
 
 function sameSyncScope(a: ObserverSyncScope | undefined, b: ObserverSyncScope | undefined): boolean {
   return a !== undefined && b !== undefined && a.authEpoch === b.authEpoch && a.userId === b.userId;
+}
+
+function stageObservedPlan(
+  ctx: DeltaEventObserverContext, agentId: string, rawPlan: AgentPlanSnapshot | undefined,
+  audit: CloudConversationClearanceAudit | undefined, workspaceRoot: string | undefined, clearance: CloudClearanceMaps
+): void {
+  const planItemKey = `plan:${agentId}`;
+  const planComposite = itemCompositeKey('conversation_plan', planItemKey);
+  if (rawPlan && rawPlan.steps.length > 0) {
+    const effectiveAudit = audit ?? auditConversationForCloudSync(ctx.orchestrator.store.listAgentMessages(agentId), clearance);
+    const sanitizedPlan = sanitizePlanForCloudWithAudit(rawPlan, effectiveAudit, workspaceRoot, clearance);
+    stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_plan', planItemKey, { conversationId: agentId, plan: sanitizedPlan });
+  } else if (
+    ctx.stateStore.current.itemDigests[planComposite] !== undefined ||
+    (ctx.outbox.pendingItemOutbox.get(planComposite) !== undefined && !ctx.outbox.pendingItemOutbox.get(planComposite)?.deleted)
+  ) {
+    stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_plan', planItemKey, { conversationId: agentId, deleted: true }, { deleted: true });
+  }
 }
 
 export function observeLocalStandaloneConversationEvent(
@@ -63,9 +82,13 @@ export function observeLocalStandaloneConversationEvent(
   ) {
     return;
   }
+  const rewindEpochs = resolveObserverRewindEpochs(ctx.outbox, ctx.rewindEpochs);
+  const getRewindEpoch = (agentId: string): number => rewindEpochs.get(agentId) ?? 0;
   const captureScope = (): ObserverSyncScope | null | undefined => (ctx.getSyncScope ? ctx.getSyncScope() : null);
-  const isScopeValid = (captured: ObserverSyncScope | null): boolean =>
-    !ctx.isClosed() && (captured === null || sameSyncScope(ctx.getSyncScope?.(), captured));
+  const isScopeValid = (captured: ObserverSyncScope | null, agentId?: string, expectedRewindEpoch?: number): boolean =>
+    !ctx.isClosed() &&
+    (captured === null || sameSyncScope(ctx.getSyncScope?.(), captured)) &&
+    (agentId === undefined || expectedRewindEpoch === undefined || getRewindEpoch(agentId) === expectedRewindEpoch);
 
   const payload = envelope.payload;
 
@@ -82,6 +105,7 @@ export function observeLocalStandaloneConversationEvent(
   }
 
   if (payload.type === 'session.rewound') {
+    rewindEpochs.set(envelope.agentId, getRewindEpoch(envelope.agentId) + 1);
     for (const entry of ctx.activeStandaloneRunText.values()) {
       if (entry.agentId === envelope.agentId) delete entry.deferredUsers;
     }
@@ -111,24 +135,12 @@ export function observeLocalStandaloneConversationEvent(
   }
 
   if (payload.type === 'message.user') {
-    if (
-      payload.source === 'wakeup' ||
-      payload.localFailedRollback === true ||
-      isInternalSystemUserPromptText(payload.text)
-    ) return;
+    if (payload.source === 'wakeup' || payload.localFailedRollback === true || isInternalSystemUserPromptText(payload.text)) return;
     const agent = ctx.orchestrator.store.getAgent(envelope.agentId);
     if (!agent) return;
     const attachmentsMeta: NonNullable<SyncedConversationMessagePayload['attachmentsMeta']> = [
-      ...(payload.attachments ?? []).map((img) => ({
-        id: img.id ?? randomUUID(),
-        ...(img.fileName ? { fileName: img.fileName } : {}),
-        mimeType: img.mimeType
-      })),
-      ...(payload.fileAttachments ?? []).map((file) => ({
-        id: file.id ?? randomUUID(),
-        fileName: file.fileName,
-        ...(file.mimeType ? { mimeType: file.mimeType } : {})
-      }))
+      ...(payload.attachments ?? []).map((img) => ({ id: img.id ?? randomUUID(), ...(img.fileName ? { fileName: img.fileName } : {}), mimeType: img.mimeType })),
+      ...(payload.fileAttachments ?? []).map((file) => ({ id: file.id ?? randomUUID(), fileName: file.fileName, ...(file.mimeType ? { mimeType: file.mimeType } : {}) }))
     ];
 
     // P0-2: Defer mid-run `message.user` (initial active run prompt or ACP/Native `inbox-steerer`
@@ -159,13 +171,14 @@ export function observeLocalStandaloneConversationEvent(
     }
     const scope = captureScope();
     if (scope === undefined) return;
+    const startRewindEpoch = getRewindEpoch(envelope.agentId);
     const ts = ctx.stateStore.nextCalibratedTimestampMs();
 
     // P0-1: Always audit real-time user prompts against public-only Cloud clearance & prior turn taint
     // BEFORE staging into outbox or marking synced.
     void loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID)
       .then((clearance) => {
-        if (!isScopeValid(scope)) return;
+        if (!isScopeValid(scope, envelope.agentId, startRewindEpoch)) return;
         const freshAgent = ctx.orchestrator.store.getAgent(envelope.agentId);
         if (!freshAgent || freshAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
         const priorMessages = ctx.orchestrator.store
@@ -213,25 +226,14 @@ export function observeLocalStandaloneConversationEvent(
     if (hasActiveRun) return;
     const scope = captureScope();
     if (scope === undefined) return;
+    const startRewindEpoch = getRewindEpoch(envelope.agentId);
     const workspaceRoot = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)?.workspaceRoot;
-    const planItemKey = `plan:${agent.agentId}`;
-    const planComposite = itemCompositeKey('conversation_plan', planItemKey);
     void loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID)
       .then((clearance) => {
-        if (!isScopeValid(scope)) return;
+        if (!isScopeValid(scope, envelope.agentId, startRewindEpoch)) return;
         const freshAgent = ctx.orchestrator.store.getAgent(envelope.agentId);
         if (!freshAgent || freshAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
-        if (payload.plan.steps.length > 0) {
-          const allMsgs = ctx.orchestrator.store.listAgentMessages(freshAgent.agentId);
-          const audit = auditConversationForCloudSync(allMsgs, clearance);
-          const sanitizedPlan = sanitizePlanForCloudWithAudit(payload.plan, audit, workspaceRoot, clearance);
-          stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_plan', planItemKey, { conversationId: freshAgent.agentId, plan: sanitizedPlan });
-        } else if (
-          ctx.stateStore.current.itemDigests[planComposite] !== undefined ||
-          (ctx.outbox.pendingItemOutbox.get(planComposite) !== undefined && !ctx.outbox.pendingItemOutbox.get(planComposite)?.deleted)
-        ) {
-          stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_plan', planItemKey, { conversationId: freshAgent.agentId, deleted: true }, { deleted: true });
-        }
+        stageObservedPlan(ctx, freshAgent.agentId, payload.plan, undefined, workspaceRoot, clearance);
         ctx.flushRealtimeOutboxIfUnlocked();
       })
       .catch(() => undefined);
@@ -270,19 +272,24 @@ export function observeLocalStandaloneConversationEvent(
       queueMicrotask(() => { if (!ctx.isClosed()) sweepStaleAgentRuns(); });
       return;
     }
+    const startRewindEpoch = getRewindEpoch(envelope.agentId);
 
     queueMicrotask(() => {
       if (!ctx.isClosed()) sweepStaleAgentRuns();
-      if (!isScopeValid(scope)) return;
+      if (!isScopeValid(scope, envelope.agentId, startRewindEpoch)) return;
       try {
         const agent = ctx.orchestrator.store.getAgent(envelope.agentId);
         if (!agent) return;
         const workspaceRoot = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID)?.workspaceRoot;
         void (async () => {
           const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
-          if (!isScopeValid(scope)) return;
+          if (!isScopeValid(scope, envelope.agentId, startRewindEpoch)) return;
           const freshAgent = ctx.orchestrator.store.getAgent(envelope.agentId);
           if (!freshAgent || freshAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
+          const supersededByNewerRun = hasNewerStandaloneRun({
+            agent: freshAgent, runId: envelope.runId, companionRunId,
+            activeStandaloneRunText: ctx.activeStandaloneRunText, isAgentRunActive: ctx.isAgentRunActive
+          });
           const allWithMeta = ctx.orchestrator.store.listAgentMessagesWithMeta(freshAgent.agentId);
           const audit = auditConversationForCloudSync(allWithMeta.map((entry) => entry.message), clearance);
           const deferredUsers = mergedTracked?.deferredUsers ?? [];
@@ -299,10 +306,12 @@ export function observeLocalStandaloneConversationEvent(
               messageId: m.messageId, text: m.text,
               ...(deferredById.get(m.messageId)?.attachmentsMeta ? { attachmentsMeta: deferredById.get(m.messageId)!.attachmentsMeta } : {})
             }));
-          for (const deferred of deferredUsers) {
-            if (!persistedMessageIds.has(deferred.messageId) && !ctx.stateStore.hasAppliedEventId(deferred.messageId)) {
-              const safeText = sanitizeStandaloneUserTextForCloud(deferred.text, allWithMeta.map((e) => e.message), clearance);
-              toStageUsers.push({ messageId: deferred.messageId, text: safeText, ...(deferred.attachmentsMeta ? { attachmentsMeta: deferred.attachmentsMeta } : {}) });
+          if (!supersededByNewerRun) {
+            for (const deferred of deferredUsers) {
+              if (!persistedMessageIds.has(deferred.messageId) && !ctx.stateStore.hasAppliedEventId(deferred.messageId)) {
+                const safeText = sanitizeStandaloneUserTextForCloud(deferred.text, allWithMeta.map((e) => e.message), clearance);
+                toStageUsers.push({ messageId: deferred.messageId, text: safeText, ...(deferred.attachmentsMeta ? { attachmentsMeta: deferred.attachmentsMeta } : {}) });
+              }
             }
           }
           const strippedRunAssistants = strippedRunMessages.filter((m) => m.role === 'assistant');
@@ -312,7 +321,7 @@ export function observeLocalStandaloneConversationEvent(
                 originEngineType: m.originEngineType ?? freshAgent.engineType, originModelId: m.originModelId ?? freshAgent.modelId,
                 ...(m.handoffSummary !== undefined ? { handoffSummary: m.handoffSummary } : {})
               }))
-            : mergedTracked?.text.trim()
+            : !supersededByNewerRun && mergedTracked?.text.trim()
               ? [{
                   messageId: `${envelope.runId}_assistant_result`,
                   text: audit.highestTaintedTier !== undefined
@@ -358,7 +367,7 @@ export function observeLocalStandaloneConversationEvent(
 
           if (ctx.anchors?.loadStateCard) {
             const rawCard = await withStateCardLock(GENERAL_WORKSPACE_PROJECT_ID, freshAgent.agentId, () => ctx.anchors!.loadStateCard!(GENERAL_WORKSPACE_PROJECT_ID, freshAgent.agentId)).catch(() => undefined);
-            if (!isScopeValid(scope)) return;
+            if (!isScopeValid(scope, envelope.agentId, startRewindEpoch)) return;
             const postCardAgent = ctx.orchestrator.store.getAgent(envelope.agentId);
             if (!postCardAgent || postCardAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
             if (rawCard) {
@@ -366,24 +375,13 @@ export function observeLocalStandaloneConversationEvent(
               stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_state', `card:${postCardAgent.agentId}`, { conversationId: postCardAgent.agentId, card: sanitizedCard });
             }
           }
-          if (!isScopeValid(scope)) return;
+          if (!isScopeValid(scope, envelope.agentId, startRewindEpoch)) return;
           const postPlanAgent = ctx.orchestrator.store.getAgent(envelope.agentId);
           if (!postPlanAgent || postPlanAgent.projectId !== GENERAL_WORKSPACE_PROJECT_ID) return;
-          const rawPlan = ctx.orchestrator.store.getAgentPlan(postPlanAgent.agentId);
-          const planItemKey = `plan:${postPlanAgent.agentId}`;
-          const planComposite = itemCompositeKey('conversation_plan', planItemKey);
-          if (rawPlan && rawPlan.steps.length > 0) {
-            const sanitizedPlan = sanitizePlanForCloudWithAudit(rawPlan, audit, workspaceRoot, clearance);
-            stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_plan', planItemKey, { conversationId: postPlanAgent.agentId, plan: sanitizedPlan });
-          } else if (
-            ctx.stateStore.current.itemDigests[planComposite] !== undefined ||
-            (ctx.outbox.pendingItemOutbox.get(planComposite) !== undefined && !ctx.outbox.pendingItemOutbox.get(planComposite)?.deleted)
-          ) {
-            stageItemIfChanged(ctx.stateStore, ctx.outbox, 'conversation_plan', planItemKey, { conversationId: postPlanAgent.agentId, deleted: true }, { deleted: true });
-          }
+          stageObservedPlan(ctx, postPlanAgent.agentId, ctx.orchestrator.store.getAgentPlan(postPlanAgent.agentId), audit, workspaceRoot, clearance);
           ctx.flushRealtimeOutboxIfUnlocked();
         })().catch(() => {
-          if (isScopeValid(scope)) ctx.flushRealtimeOutboxIfUnlocked();
+          if (isScopeValid(scope, envelope.agentId, startRewindEpoch)) ctx.flushRealtimeOutboxIfUnlocked();
         });
       } catch {
         // Ignore teardown race if orchestrator store closes before microtask executes.

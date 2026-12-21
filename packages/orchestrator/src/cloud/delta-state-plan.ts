@@ -2,6 +2,10 @@ import type { AgentPlanSnapshot, AgentPlanStep, AnchoredStateCard } from '@fugue
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import { withStateCardLock } from '../session/deterministic-state-card.js';
 import {
+  applySectionPatchToCard, clearCardSection, DIRTY_STATE_CARD_DIGEST_SENTINEL, emptyAnchoredStateCard,
+  getCardSectionValue, isLocallyDeletedConversation, markWholeCardDigestDirtyOrDelete, readSectionFromPartialCard
+} from './delta-state-card-merge.js';
+import {
   ALL_STATE_CARD_SECTIONS, isValidRemoteConversationPlanPayload, isValidRemoteConversationStatePayload,
   isValidSectionValue, loadCloudClearanceMaps, parseConversationPlanItemKey, parseConversationStateItemKey,
   sanitizePlanForCloudSync, sanitizeStateCardForCloudSync, type CloudClearanceMaps, type StateCardSectionName
@@ -14,83 +18,10 @@ import {
 } from './types.js';
 
 export {
-  isValidRemoteConversationPlanPayload, isValidRemoteConversationStatePayload, loadCloudClearanceMaps,
-  parseConversationPlanItemKey, parseConversationStateItemKey, sanitizePlanForCloudSync,
+  DIRTY_STATE_CARD_DIGEST_SENTINEL, isValidRemoteConversationPlanPayload, isValidRemoteConversationStatePayload,
+  loadCloudClearanceMaps, parseConversationPlanItemKey, parseConversationStateItemKey, sanitizePlanForCloudSync,
   sanitizeStateCardForCloudSync, type CloudClearanceMaps, type StateCardSectionName
 };
-
-function emptyAnchoredStateCard(): AnchoredStateCard {
-  return {
-    compactionGeneration: 0,
-    slot1_goalAndHardConstraintsRef: [],
-    slot2_architecturalConsensus: [],
-    slot3_modifiedFilesLedger: [],
-    slot4_ruledOutHypothesesAndFixes: [],
-    slot5_keyUserDirectivesVerbatim: [],
-    slot6_currentActiveFocus: '',
-    slot7_pendingNextSteps: []
-  };
-}
-
-const SECTION_TO_FIELD: Readonly<Record<StateCardSectionName, keyof AnchoredStateCard>> = {
-  goal: 'slot1_goalAndHardConstraintsRef',
-  consensus: 'slot2_architecturalConsensus',
-  files: 'slot3_modifiedFilesLedger',
-  ruled_out: 'slot4_ruledOutHypothesesAndFixes',
-  directives: 'slot5_keyUserDirectivesVerbatim',
-  focus: 'slot6_currentActiveFocus',
-  next_steps: 'slot7_pendingNextSteps'
-};
-
-function getCardSectionValue(card: AnchoredStateCard, section: StateCardSectionName): unknown {
-  return card[SECTION_TO_FIELD[section]];
-}
-
-function clearCardSection(card: AnchoredStateCard, section: StateCardSectionName): AnchoredStateCard {
-  const field = SECTION_TO_FIELD[section];
-  return { ...card, [field]: section === 'focus' ? '' : [] };
-}
-
-function applySectionPatchToCard(
-  base: AnchoredStateCard,
-  section: StateCardSectionName,
-  value: unknown,
-  compactionGeneration?: number,
-  coveredThroughTurn?: number
-): AnchoredStateCard {
-  const next: AnchoredStateCard = {
-    ...base,
-    ...(typeof compactionGeneration === 'number' && compactionGeneration > base.compactionGeneration
-      ? { compactionGeneration: Math.floor(compactionGeneration) }
-      : {}),
-    ...(typeof coveredThroughTurn === 'number' && coveredThroughTurn > (base.coveredThroughTurn ?? 0)
-      ? { coveredThroughTurn: Math.floor(coveredThroughTurn) }
-      : {})
-  };
-  if (!isValidSectionValue(section, value)) return next;
-  if (section === 'files') {
-    next.slot3_modifiedFilesLedger = (
-      value as Array<{ path: string; symbolsChanged?: string[]; changeSummary?: string }>
-    ).map((e) => ({ path: e.path, symbolsChanged: e.symbolsChanged ? [...e.symbolsChanged] : [], changeSummary: e.changeSummary ?? '' }));
-  } else if (section === 'ruled_out') {
-    next.slot4_ruledOutHypothesesAndFixes = (
-      value as Array<{ issue: string; failedAttempt?: string; rootCauseOrResolution?: string }>
-    ).map((e) => ({ issue: e.issue, failedAttempt: e.failedAttempt ?? '', rootCauseOrResolution: e.rootCauseOrResolution ?? '' }));
-  } else if (section === 'focus') {
-    next.slot6_currentActiveFocus = value as string;
-  } else {
-    (next as unknown as Record<string, unknown>)[SECTION_TO_FIELD[section]] = [...(value as string[])];
-  }
-  return next;
-}
-
-function readSectionFromPartialCard(
-  incoming: Partial<AnchoredStateCard>,
-  section: StateCardSectionName
-): { present: boolean; value: unknown } {
-  const field = SECTION_TO_FIELD[section];
-  return { present: field in incoming, value: incoming[field] };
-}
 
 export function canApplyConversationStateRecord(
   orchestrator: LocalWorkspaceOrchestrator,
@@ -231,10 +162,32 @@ export async function applyRemoteConversationStateItem(
           postMeta.itemVersions[wholeComposite] = stamp;
           if (persistedNormalized && existingMatchedAck && !ctx.pendingItemOutbox?.has(wholeComposite)) {
             postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: persistedNormalized });
+          } else if (persistedNormalized) {
+            markWholeCardDigestDirtyOrDelete(postMeta.itemDigests, wholeComposite, prevWholeAckDigest);
           } else {
             delete postMeta.itemDigests[wholeComposite];
           }
         }
+        applied = true;
+        return;
+      }
+
+      // P1-1: Never resurrect a zombie disk StateCard when a live remote section/card arrives for a
+      // locally deleted or pending-delete conversation; still record its LWW version so the next
+      // local diff / tombstone sweep supersedes the remote timestamp and wipes it on cloud.
+      const liveAgent = ctx.orchestrator.store.getAgent(conversationId);
+      const curCheckMeta = ctx.stateStore.current;
+      if (!deleted && !liveAgent && isLocallyDeletedConversation(curCheckMeta, ctx.pendingItemOutbox, conversationId, wholeComposite)) {
+        if (section) {
+          if (!shouldAcceptConversationStateTimestamp(ctx.stateStore, itemKey, stamp, ctx.pendingItemOutbox)) return;
+          const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${section}`);
+          const prevSec = curCheckMeta.itemVersions[secKey];
+          if (!prevSec || compareLwwTimestamps(stamp, prevSec) > 0) curCheckMeta.itemVersions[secKey] = stamp;
+        } else {
+          const prevWholeStamp = curCheckMeta.itemVersions[wholeComposite];
+          if (!prevWholeStamp || compareLwwTimestamps(stamp, prevWholeStamp) > 0) curCheckMeta.itemVersions[wholeComposite] = stamp;
+        }
+        if (!curCheckMeta.syncedConversationIds.includes(conversationId)) curCheckMeta.syncedConversationIds.push(conversationId);
         applied = true;
         return;
       }
@@ -302,6 +255,9 @@ export async function applyRemoteConversationStateItem(
       ctx.assertActive?.();
 
       const postMeta = ctx.stateStore.current;
+      if (!deleted && liveAgent && !postMeta.syncedConversationIds.includes(conversationId)) {
+        postMeta.syncedConversationIds.push(conversationId);
+      }
       if (section) {
         const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${section}`);
         const prevSec = postMeta.itemVersions[secKey];
@@ -312,7 +268,7 @@ export async function applyRemoteConversationStateItem(
           if (existingMatchedAck && !ctx.pendingItemOutbox?.has(wholeComposite)) {
             postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
           } else {
-            delete postMeta.itemDigests[wholeComposite];
+            markWholeCardDigestDirtyOrDelete(postMeta.itemDigests, wholeComposite, prevWholeAckDigest);
           }
         }
       } else {
@@ -328,7 +284,7 @@ export async function applyRemoteConversationStateItem(
           if (overwroteAllSections || (existingMatchedAck && !ctx.pendingItemOutbox?.has(wholeComposite))) {
             postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
           } else {
-            delete postMeta.itemDigests[wholeComposite];
+            markWholeCardDigestDirtyOrDelete(postMeta.itemDigests, wholeComposite, prevWholeAckDigest);
           }
         }
       }

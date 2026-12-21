@@ -13,7 +13,7 @@ import {
 } from './delta-apply-events.js';
 import { applyIncomingLwwItem, type DeltaApplyItemsContext } from './delta-apply-items.js';
 import type { DeltaOutboxBuffers } from './delta-local-diff.js';
-import { ALL_STATE_CARD_SECTIONS, parseConversationStateItemKey } from './delta-state-plan-validation.js';
+import { ALL_STATE_CARD_SECTIONS, parseConversationPlanItemKey, parseConversationStateItemKey } from './delta-state-plan-validation.js';
 import {
   compareLwwTimestamps,
   decryptE2eeEnvelope,
@@ -311,6 +311,16 @@ export async function flushDeltaOutboxBatch(
           );
         } else if (!liveMeta.syncedConversationIds.includes(pushed.itemKey)) {
           liveMeta.syncedConversationIds.push(pushed.itemKey);
+        }
+      } else if (!pushed.deleted && pushed.itemKind === 'conversation_plan') {
+        const convId = parseConversationPlanItemKey(pushed.itemKey);
+        if (convId && !liveMeta.syncedConversationIds.includes(convId)) {
+          liveMeta.syncedConversationIds.push(convId);
+        }
+      } else if (!pushed.deleted && pushed.itemKind === 'conversation_state') {
+        const parsed = parseConversationStateItemKey(pushed.itemKey);
+        if (parsed && !liveMeta.syncedConversationIds.includes(parsed.conversationId)) {
+          liveMeta.syncedConversationIds.push(parsed.conversationId);
         }
       }
     }

@@ -393,7 +393,7 @@ describe('Phase U4 Blind Audit Round 35 Closure (3 P1 + 2 P2)', () => {
       );
       expect(diskCardA?.slot1_goalAndHardConstraintsRef).toEqual(['G1_OFFLINE_EDIT']);
       expect(diskCardA?.slot7_pendingNextSteps).toEqual([]);
-      expect(stateA.current.itemDigests[wholeCompA]).toBeUndefined();
+      expect(stateA.current.itemDigests[wholeCompA]).toBe('__dirty__');
       await enqueueLocalStateDiffs({ orchestrator: orch, providerVault: vault, anchors: anchorsA, stateStore: stateA, outbox: outboxA });
       const stagedA = outboxA.pendingItemOutbox.get(wholeCompA);
       expect(stagedA).toBeDefined();
@@ -426,7 +426,7 @@ describe('Phase U4 Blind Audit Round 35 Closure (3 P1 + 2 P2)', () => {
       expect(diskCardB?.slot1_goalAndHardConstraintsRef).toEqual([]);
       expect(diskCardB?.slot7_pendingNextSteps).toEqual(['N2_OFFLINE_EDIT']);
       expect(stateB.current.itemDigests[`${wholeCompB}:goal`]).toBeUndefined();
-      expect(stateB.current.itemDigests[wholeCompB]).toBeUndefined();
+      expect(stateB.current.itemDigests[wholeCompB]).toBe('__dirty__');
       await enqueueLocalStateDiffs({ orchestrator: orch, providerVault: vault, anchors: anchorsB, stateStore: stateB, outbox: outboxB });
       const stagedB = outboxB.pendingItemOutbox.get(wholeCompB);
       expect(stagedB).toBeDefined();
