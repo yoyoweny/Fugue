@@ -10,6 +10,7 @@ import {
   type CloudSyncItemPushInput,
   type E2eeEncryptedEnvelope
 } from '@fugue/protocol';
+import { assertValidSyncItemKey } from '../sync-key-validation.js';
 import { CloudHttpError, type OAuthProvider } from '../types.js';
 
 export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -143,6 +144,7 @@ export function parseDeltaPushItem(raw: unknown): CloudSyncItemPushInput {
     'invalid_delta_item',
     'Delta sync item requires a non-empty itemKey'
   );
+  assertValidSyncItemKey(item.itemKind as CloudSyncItemKind, itemKey);
   const calibratedTsMs = requireFiniteNumber(
     item.calibratedTsMs,
     'invalid_delta_item',

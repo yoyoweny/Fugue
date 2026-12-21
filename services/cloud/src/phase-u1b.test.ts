@@ -16,6 +16,7 @@ import {
   type SyncedConversationMetaPayload
 } from '@fugue/protocol';
 import {
+  CloudHttpError,
   encodeWebSocketFrame,
   FugueCloudServer,
   type CloudWireFrame
@@ -267,7 +268,7 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
     ).toThrow(/session_engine_handles/);
   });
 
-  it('converges sectioned conversation_state/conversation_plan LWW cleanly & performs passive Mac -> Phone -> Mac sync', async () => {
+  it('converges whole-card conversation_state/conversation_plan LWW cleanly & performs passive Mac -> Phone -> Mac sync', async () => {
     const { baseUrl, session } = await bootAuthedServer();
     const key = randomBytes(32);
     const headers = {
@@ -319,7 +320,7 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
       sourceDeviceId: 'mac-acp'
     };
 
-    // Mac pushes conversation_meta, card:goal, plan, and ACP message event
+    // Mac pushes conversation_meta, whole-card state, plan, and ACP message event
     const macPush = (await (
       await fetch(`${baseUrl}/v1/delta/push`, {
         method: 'POST',
@@ -337,10 +338,15 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
             },
             {
               itemKind: 'conversation_state',
-              itemKey: 'card:conv_u1b:goal',
+              itemKey: 'card:conv_u1b',
               calibratedTsMs: 1000,
               deviceId: 'mac-acp',
-              envelope: encryptJson(key, { goal: 'Harden OAuth' }, 'mac-acp', 1000)
+              envelope: encryptJson(
+                key,
+                { conversationId: 'conv_u1b', card: { goal: 'Harden OAuth' } },
+                'mac-acp',
+                1000
+              )
             },
             {
               itemKind: 'conversation_plan',
@@ -371,8 +377,8 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
     expect(winDelta.type).toBe('sync.delta');
     expect(winWs.frames.some((f) => f.type === 'relay.rpc_request')).toBe(false);
 
-    // Offline iPhone edits sibling section `card:conv_u1b:files` cleanly (1020),
-    // sends delayed stale `card:conv_u1b:goal` (900 < 1000 -> rejected),
+    // Offline iPhone pushes whole-card state for another conversation cleanly (1020),
+    // sends delayed stale `card:conv_u1b` (900 < 1000 -> rejected),
     // and appends mobile reply event (`evt_phone_2`).
     const msgFromPhone: SyncedConversationMessagePayload = {
       messageId: 'msg_phone_2',
@@ -393,17 +399,27 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
           items: [
             {
               itemKind: 'conversation_state',
-              itemKey: 'card:conv_u1b:files',
+              itemKey: 'card:conv_u1b_other',
               calibratedTsMs: 1020,
               deviceId: 'iphone-pocket',
-              envelope: encryptJson(key, { files: ['src/oauth.ts'] }, 'iphone-pocket', 1020)
+              envelope: encryptJson(
+                key,
+                { conversationId: 'conv_u1b_other', card: { files: ['src/oauth.ts'] } },
+                'iphone-pocket',
+                1020
+              )
             },
             {
               itemKind: 'conversation_state',
-              itemKey: 'card:conv_u1b:goal',
+              itemKey: 'card:conv_u1b',
               calibratedTsMs: 900,
               deviceId: 'iphone-pocket',
-              envelope: encryptJson(key, { goal: 'Stale Goal' }, 'iphone-pocket', 900)
+              envelope: encryptJson(
+                key,
+                { conversationId: 'conv_u1b', card: { goal: 'Stale Goal' } },
+                'iphone-pocket',
+                900
+              )
             }
           ],
           events: [
@@ -454,20 +470,23 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
     });
     expect(retryRes.latestSeq).toBe(6);
 
-    // Mac reconnect catchup afterSeq=4 gets mobile's sibling section + phone turn in monotonic seq order,
-    // while Mac's original `card:conv_u1b:goal` and `plan:conv_u1b` remain intact when pulling all (afterSeq=0).
+    // Mac reconnect catchup afterSeq=4 gets mobile's whole-card update + phone turn in monotonic seq order,
+    // while Mac's original `card:conv_u1b` and `plan:conv_u1b` remain intact when pulling all (afterSeq=0).
     const catchup = (await (
       await fetch(`${baseUrl}/v1/delta/pull?afterSeq=4`, { headers })
     ).json()) as CloudDeltaPullResponse;
-    expect(catchup.items.map((i) => i.itemKey)).toEqual(['card:conv_u1b:files']);
+    expect(catchup.items.map((i) => i.itemKey)).toEqual(['card:conv_u1b_other']);
     expect(catchup.events.map((e) => e.eventId)).toEqual(['evt_phone_2']);
     expect(decryptJson<SyncedConversationMessagePayload>(key, catchup.events[0]!.envelope).originEngineType).toBe('native');
 
     const fullPull = (await (
       await fetch(`${baseUrl}/v1/delta/pull?afterSeq=0`, { headers })
     ).json()) as CloudDeltaPullResponse;
-    const goalItem = fullPull.items.find((i) => i.itemKey === 'card:conv_u1b:goal');
-    expect(decryptJson<{ goal: string }>(key, goalItem!.envelope).goal).toBe('Harden OAuth');
+    const cardItem = fullPull.items.find((i) => i.itemKey === 'card:conv_u1b');
+    expect(
+      decryptJson<{ conversationId: string; card: { goal: string } }>(key, cardItem!.envelope)
+        .card.goal
+    ).toBe('Harden OAuth');
     expect(fullPull.items.find((i) => i.itemKey === 'plan:conv_u1b')).toBeTruthy();
 
     macWs.close();
@@ -506,7 +525,7 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
           items: [
             {
               itemKind: 'conversation_state',
-              itemKey: 'card:tie:goal',
+              itemKey: 'card:tie',
               calibratedTsMs: 5000,
               deviceId: 'Z-win',
               envelope: encryptJson(key, { winner: 'Z-win' }, 'Z-win', 5000)
@@ -537,7 +556,7 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
           items: [
             {
               itemKind: 'conversation_state',
-              itemKey: 'card:tie:goal',
+              itemKey: 'card:tie',
               calibratedTsMs: 5000,
               deviceId: 'a-mac',
               envelope: encryptJson(key, { winner: 'a-mac' }, 'a-mac', 5000)
@@ -549,7 +568,7 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
     expect(tiePush.latestSeq).toBe(2);
     expect(tiePush.itemAcks[0]).toEqual({
       itemKind: 'conversation_state',
-      itemKey: 'card:tie:goal',
+      itemKey: 'card:tie',
       applied: true,
       seq: 2,
       winnerTsMs: 5000,
@@ -570,7 +589,7 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
           items: [
             {
               itemKind: 'conversation_state',
-              itemKey: 'card:tie:goal',
+              itemKey: 'card:tie',
               calibratedTsMs: 5000,
               deviceId: 'a-mac',
               envelope: encryptJson(key, { winner: 'a-mac' }, 'a-mac', 5000)
@@ -582,7 +601,7 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
     expect(retryPush.latestSeq).toBe(2);
     expect(retryPush.itemAcks[0]).toEqual({
       itemKind: 'conversation_state',
-      itemKey: 'card:tie:goal',
+      itemKey: 'card:tie',
       applied: true,
       seq: 2,
       winnerTsMs: 5000,
@@ -716,5 +735,193 @@ describe('Phase U1B: Unified Cross-Agent Protocol Parity & Sectioned Sync', () =
       body: JSON.stringify({ refreshToken: s5.refreshToken })
     });
     expect(refreshS5AfterDeviceLogout.status).toBe(401);
+  });
+
+  it('enforces strict whole-card card:<convId> itemKey for conversation_state and rejects sectioned/malformed keys', async () => {
+    const { srv, baseUrl, session } = await bootAuthedServer();
+    const key = randomBytes(32);
+    const headers = {
+      Authorization: `Bearer ${session.accessToken}`,
+      'Content-Type': 'application/json'
+    };
+
+    // 1) Valid whole-card key and tombstone push succeed
+    const validPush = await fetch(`${baseUrl}/v1/delta/push`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        deviceId: 'mac-acp',
+        clientSentAtMs: 1000,
+        items: [
+          {
+            itemKind: 'conversation_state',
+            itemKey: 'card:conv_s1-ok.v1',
+            calibratedTsMs: 1000,
+            deviceId: 'mac-acp',
+            envelope: encryptJson(key, { conversationId: 'conv_s1-ok.v1', card: { goal: 'ok' } }, 'mac-acp', 1000)
+          }
+        ]
+      })
+    });
+    expect(validPush.status).toBe(200);
+    const validBody = (await validPush.json()) as CloudDeltaPushResponse;
+    expect(validBody.ok).toBe(true);
+    expect(validBody.itemAcks[0]?.applied).toBe(true);
+
+    const tombstonePush = await fetch(`${baseUrl}/v1/delta/push`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        deviceId: 'mac-acp',
+        clientSentAtMs: 1010,
+        items: [
+          {
+            itemKind: 'conversation_state',
+            itemKey: 'card:conv_s1-ok.v1',
+            calibratedTsMs: 1010,
+            deviceId: 'mac-acp',
+            deleted: true,
+            envelope: encryptJson(key, { conversationId: 'conv_s1-ok.v1', deleted: true }, 'mac-acp', 1010)
+          }
+        ]
+      })
+    });
+    expect(tombstonePush.status).toBe(200);
+    expect(((await tombstonePush.json()) as CloudDeltaPushResponse).itemAcks[0]?.applied).toBe(true);
+
+    // 2) All 7 legacy sectioned keys + malformed keys are rejected with 400 invalid_delta_item
+    const rejectedKeys = [
+      'card:conv_s1:goal',
+      'card:conv_s1:consensus',
+      'card:conv_s1:files',
+      'card:conv_s1:ruled_out',
+      'card:conv_s1:directives',
+      'card:conv_s1:focus',
+      'card:conv_s1:next_steps',
+      'card:conv_s1:extra',
+      'card:conv_s1:',
+      'conv_s1',
+      'card:',
+      'card:.',
+      'card:..',
+      'card:../escape',
+      'card:conv/1',
+      'card:conv 1',
+      `card:${'a'.repeat(161)}`
+    ];
+    for (const badKey of rejectedKeys) {
+      const badRes = await fetch(`${baseUrl}/v1/delta/push`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          deviceId: 'mac-acp',
+          clientSentAtMs: 1020,
+          items: [
+            {
+              itemKind: 'conversation_state',
+              itemKey: badKey,
+              calibratedTsMs: 1020,
+              deviceId: 'mac-acp',
+              envelope: encryptJson(key, { stub: true }, 'mac-acp', 1020)
+            }
+          ]
+        })
+      });
+      expect(badRes.status).toBe(400);
+      expect(((await badRes.json()) as { error: string }).error).toBe('invalid_delta_item');
+    }
+
+    // 3) Mixed batch fails atomically before persisting any sibling items
+    const mixedBatchRes = await fetch(`${baseUrl}/v1/delta/push`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        deviceId: 'mac-acp',
+        clientSentAtMs: 1030,
+        items: [
+          {
+            itemKind: 'conversation_meta',
+            itemKey: 'conv_atomic_check',
+            calibratedTsMs: 1030,
+            deviceId: 'mac-acp',
+            envelope: encryptJson(key, { conversationId: 'conv_atomic_check' }, 'mac-acp', 1030)
+          },
+          {
+            itemKind: 'conversation_state',
+            itemKey: 'card:conv_atomic_check:goal',
+            calibratedTsMs: 1030,
+            deviceId: 'mac-acp',
+            envelope: encryptJson(key, { goal: 'bad' }, 'mac-acp', 1030)
+          }
+        ]
+      })
+    });
+    expect(mixedBatchRes.status).toBe(400);
+    expect(((await mixedBatchRes.json()) as { error: string }).error).toBe('invalid_delta_item');
+
+    const pullAfterMixed = (await (
+      await fetch(`${baseUrl}/v1/delta/pull?afterSeq=0`, { headers })
+    ).json()) as CloudDeltaPullResponse;
+    expect(pullAfterMixed.items.some((i) => i.itemKey === 'conv_atomic_check')).toBe(false);
+    expect(pullAfterMixed.items.some((i) => i.itemKey === 'card:conv_atomic_check:goal')).toBe(false);
+
+    // 4) Direct store-layer defense-in-depth rejects sectioned & bare conversation_state keys
+    for (const storeBadKey of ['card:conv_s1:goal', 'conv_s1']) {
+      let caught: unknown;
+      try {
+        srv.store.pushDelta(
+          session.user.userId,
+          {
+            deviceId: 'mac-acp',
+            clientSentAtMs: 1040,
+            items: [
+              {
+                itemKind: 'conversation_state',
+                itemKey: storeBadKey,
+                calibratedTsMs: 1040,
+                deviceId: 'mac-acp',
+                envelope: encryptJson(key, { bad: true }, 'mac-acp', 1040)
+              }
+            ]
+          },
+          1040
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(CloudHttpError);
+      expect((caught as CloudHttpError).statusCode).toBe(400);
+      expect((caught as CloudHttpError).code).toBe('invalid_delta_item');
+    }
+
+    // 5) Other itemKinds containing colons (e.g. conversation_plan, model) remain accepted
+    const otherKindsRes = await fetch(`${baseUrl}/v1/delta/push`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        deviceId: 'mac-acp',
+        clientSentAtMs: 1050,
+        items: [
+          {
+            itemKind: 'conversation_plan',
+            itemKey: 'plan:conv_s1',
+            calibratedTsMs: 1050,
+            deviceId: 'mac-acp',
+            envelope: encryptJson(key, { steps: [] }, 'mac-acp', 1050)
+          },
+          {
+            itemKind: 'model',
+            itemKey: 'openai::gpt-4o',
+            calibratedTsMs: 1050,
+            deviceId: 'mac-acp',
+            envelope: encryptJson(key, { modelId: 'gpt-4o' }, 'mac-acp', 1050)
+          }
+        ]
+      })
+    });
+    expect(otherKindsRes.status).toBe(200);
+    const otherBody = (await otherKindsRes.json()) as CloudDeltaPushResponse;
+    expect(otherBody.ok).toBe(true);
+    expect(otherBody.itemAcks.every((a) => a.applied)).toBe(true);
   });
 });

@@ -25,6 +25,7 @@ import {
   type SqliteContext,
   type SqlRow
 } from './sqlite-helpers.js';
+import { assertValidSyncItemKey } from '../sync-key-validation.js';
 
 export class SyncRepo {
   private readonly ctx: SqliteContext;
@@ -200,6 +201,7 @@ export class SyncRepo {
 
       for (const item of request.items ?? []) {
         assertValidSyncItemKind(item.itemKind);
+        assertValidSyncItemKey(item.itemKind, item.itemKey);
         const existingRow = selectExistingItemStmt.get(
           userId,
           item.itemKind,
