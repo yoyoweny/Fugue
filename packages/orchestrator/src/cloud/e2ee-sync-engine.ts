@@ -1,46 +1,20 @@
 import {
-  ALL_CLOUD_SYNC_DOMAINS, type CanonicalMessage, type CloudConnectionStatus, type CloudDeltaPullResponse,
-  type CloudRelayFrame, type CloudSyncEventRecord, type CloudSyncItemRecord, type CloudSyncNowRpcResult,
-  type CloudUnlockSyncRpcParams, type CloudUnlockSyncRpcResult, type EventEnvelope, type ProviderModelConfigItem
+  ALL_CLOUD_SYNC_DOMAINS, type CloudDeltaPullResponse, type CloudRelayFrame,
+  type CloudSyncEventRecord, type CloudSyncItemRecord, type CloudSyncNowRpcResult,
+  type CloudUnlockSyncRpcParams, type CloudUnlockSyncRpcResult, type EventEnvelope
 } from '@fugue/protocol';
-import { OrchestratorValidationError, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
-import type { LocalProviderVault } from '../provider-vault.js';
-import type { RuntimeSettingsStore } from '../runtime-config.js';
-import type { SkillsManager } from '../skills-manager.js';
+import { OrchestratorValidationError } from '../orchestrator.js';
 import { observeLocalStandaloneConversationEvent, type ActiveStandaloneRunEntry } from './delta-event-observer.js';
 import { enqueueLocalStateDiffs, type DeltaOutboxBuffers } from './delta-local-diff.js';
-import { scrubDeletedOutboxEntries, stageDeletedConversationTombstones } from './delta-outbox-scrub.js';
-import { decryptAndApplyDeltaBatch, flushDeltaOutboxBatch } from './delta-transport.js';
-import { deriveE2eeKey } from './e2ee-helpers.js';
-import type { CloudHttpClient } from './http-client.js';
-import { runLegacyDomainSync } from './legacy-domain-sync.js';
-import type { CloudStateStore } from './state-store.js';
 import {
-  CloudHttpStatusError, type CloudKnowledgeClearanceReader, type CloudStateCardAnchorAccess,
-  type StandaloneAgentConfigSyncEvent, type UnlockedE2eeState
-} from './types.js';
+  markMissingSyncedConversationsDeleted, scrubDeletedOutboxEntries, stageDeletedConversationTombstones
+} from './delta-outbox-scrub.js';
+import { analyzeIncomingSyncDeltaFrame, decryptAndApplyDeltaBatch, flushDeltaOutboxBatch } from './delta-transport.js';
+import { deriveE2eeKey } from './e2ee-helpers.js';
+import { runLegacyDomainSync } from './legacy-domain-sync.js';
+import { CloudHttpStatusError, type CloudE2eeSyncEngineDeps, type UnlockedE2eeState } from './types.js';
 
-export interface CloudE2eeSyncEngineDeps {
-  orchestrator: LocalWorkspaceOrchestrator;
-  providerVault: LocalProviderVault;
-  runtimeSettings?: RuntimeSettingsStore;
-  skillsManager?: SkillsManager;
-  anchors?: CloudStateCardAnchorAccess;
-  knowledge?: CloudKnowledgeClearanceReader;
-  isAgentRunActive?: (agentId: string) => boolean;
-  stateStore: CloudStateStore;
-  httpClient: CloudHttpClient;
-  isClosed: () => boolean;
-  getAuthEpoch?: () => number;
-  setLastError: (err: string | undefined) => void;
-  ensureRelayConnected: () => Promise<void>;
-  buildStatusSnapshot: () => Promise<CloudConnectionStatus>;
-  onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
-  onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
-  onStandaloneAgentConfigSynced?: (event: StandaloneAgentConfigSyncEvent) => Promise<void> | void;
-  onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
-  onProviderCredentialSynced?: (accountId: string, deleted: boolean) => void;
-}
+export type { CloudE2eeSyncEngineDeps };
 
 export class CloudE2eeSyncEngine {
   private readonly deps: CloudE2eeSyncEngineDeps;
@@ -225,9 +199,14 @@ export class CloudE2eeSyncEngine {
 
   private async syncNowViaDeltaEngine(): Promise<CloudSyncNowRpcResult> {
     this.assertActiveSync();
+    const canPersistActive = (): boolean => Boolean(this.getActiveE2ee()) && Boolean(this.deps.httpClient.safeGetCloudSession());
+    if (markMissingSyncedConversationsDeleted(this.deps.orchestrator, this.deps.stateStore)) {
+      await this.deps.stateStore.persistMetadata(() => {}, { shouldProceed: canPersistActive });
+      this.assertActiveSync();
+    }
     await this.pullAndApplyDeltasInternal();
     this.assertActiveSync();
-    await enqueueLocalStateDiffs(this.buildLocalDiffContext());
+    await this.enqueueDiffsAndPersistDeletedTombstones(canPersistActive);
     this.assertActiveSync();
     await this.flushOutboxInternal();
     this.assertActiveSync();
@@ -241,6 +220,14 @@ export class CloudE2eeSyncEngine {
     const status = await this.deps.buildStatusSnapshot();
     this.assertActiveSync();
     return { status, syncedDomains: [...ALL_CLOUD_SYNC_DOMAINS] };
+  }
+
+  private async enqueueDiffsAndPersistDeletedTombstones(shouldProceed: () => boolean): Promise<void> {
+    const prevDelLen = this.deps.stateStore.current.deletedConversationIds.length;
+    await enqueueLocalStateDiffs(this.buildLocalDiffContext());
+    if (this.deps.stateStore.current.deletedConversationIds.length !== prevDelLen && shouldProceed()) {
+      await this.deps.stateStore.persistMetadata(() => {}, { shouldProceed });
+    }
   }
 
   private async pullAndApplyDeltasInternal(): Promise<void> {
@@ -296,11 +283,18 @@ export class CloudE2eeSyncEngine {
 
   private async flushOutboxInternal(): Promise<void> {
     this.assertActiveSync();
+    const prevDelLen = this.deps.stateStore.current.deletedConversationIds.length;
     const { ackedDeletedConvIds } = scrubDeletedOutboxEntries({
       orchestrator: this.deps.orchestrator, stateStore: this.deps.stateStore, outbox: this.outbox,
       isAgentRunActive: this.deps.isAgentRunActive, activeStandaloneRunText: this.activeStandaloneRunText, rewindEpochs: this.rewindEpochs
     });
     stageDeletedConversationTombstones(this.deps.stateStore, this.outbox, ackedDeletedConvIds);
+    if (this.deps.stateStore.current.deletedConversationIds.length !== prevDelLen) {
+      await this.deps.stateStore.persistMetadata(() => {}, {
+        shouldProceed: () => Boolean(this.getActiveE2ee()) && Boolean(this.deps.httpClient.safeGetCloudSession())
+      });
+      this.assertActiveSync();
+    }
     const { sawLwwRejection } = await flushDeltaOutboxBatch({
       isClosed: this.deps.isClosed, stateStore: this.deps.stateStore, httpClient: this.deps.httpClient,
       outbox: this.outbox, getUnlockedE2ee: () => this.getActiveE2ee(),
@@ -311,11 +305,17 @@ export class CloudE2eeSyncEngine {
   }
 
   notifyLocalMutation(): void {
-    if (!this.getActiveE2ee() || this.pendingUnlock || !this.deps.httpClient.safeGetCloudSession() || this.deltaEndpointSupported === false) return;
+    if (this.deps.isClosed() || !this.deps.httpClient.safeGetCloudSession()) return;
     const startEpoch = this.deps.getAuthEpoch?.();
+    const startUserId = this.getSessionUserId();
+    const canPersistAccount = (): boolean => this.isSessionEpochMatch(startEpoch, startUserId) && Boolean(this.deps.httpClient.safeGetCloudSession());
     void this.runSerializedSync(async () => {
-      if ((this.deps.getAuthEpoch && this.deps.getAuthEpoch() !== startEpoch) || !this.getActiveE2ee() || this.pendingUnlock || !this.deps.httpClient.safeGetCloudSession() || this.deltaEndpointSupported === false) return;
-      await enqueueLocalStateDiffs(this.buildLocalDiffContext());
+      if (!canPersistAccount()) return;
+      if (markMissingSyncedConversationsDeleted(this.deps.orchestrator, this.deps.stateStore)) {
+        await this.deps.stateStore.persistMetadata(() => {}, { shouldProceed: canPersistAccount });
+      }
+      if (!canPersistAccount() || !this.getActiveE2ee() || this.pendingUnlock || this.deltaEndpointSupported === false) return;
+      await this.enqueueDiffsAndPersistDeletedTombstones(canPersistAccount);
       if (!this.getActiveE2ee()) return;
       await this.flushOutboxInternal();
       if (!this.getActiveE2ee()) return;
@@ -360,16 +360,8 @@ export class CloudE2eeSyncEngine {
     const startEpoch = this.deps.getAuthEpoch?.();
     void this.runSerializedSync(async () => {
       if ((this.deps.getAuthEpoch && this.deps.getAuthEpoch() !== startEpoch) || !this.isUnlocked() || !this.getActiveE2ee()) return;
-      const items = Array.isArray(frame.items) ? frame.items : [];
-      const events = Array.isArray(frame.events) ? frame.events : [];
-      const allSeqs = [...items.map((i) => i.seq), ...events.map((e) => e.seq)].filter((s): s is number => typeof s === 'number' && Number.isSafeInteger(s));
-      const uniqueSeqs = [...new Set(allSeqs)].sort((a, b) => a - b);
-      const minSeq = uniqueSeqs[0]; const maxSeq = uniqueSeqs[uniqueSeqs.length - 1];
-      const hasInternalGap = uniqueSeqs.some((seq, i) => i > 0 && seq > uniqueSeqs[i - 1]! + 1);
-      const startCursor = this.deps.stateStore.current.syncCursorSeq;
-      const hasLeadingOrInternalGap = (minSeq !== undefined && minSeq > startCursor + 1) || hasInternalGap;
-      const isEmptyHigherSeq = uniqueSeqs.length === 0 && typeof frame.latestSeq === 'number' && frame.latestSeq > startCursor;
-      if (hasLeadingOrInternalGap || isEmptyHigherSeq) {
+      const { items, events, maxSeq, needsFullPull } = analyzeIncomingSyncDeltaFrame(frame, this.deps.stateStore.current.syncCursorSeq);
+      if (needsFullPull) {
         await this.pullAndApplyDeltasInternal();
         if (!this.getActiveE2ee()) return;
         await this.persistDeltaSyncMetadata();

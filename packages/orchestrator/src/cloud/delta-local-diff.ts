@@ -1,5 +1,6 @@
 import {
   buildScopedModelKey,
+  type AnchoredStateCard,
   type SyncedConversationMessagePayload
 } from '@fugue/protocol';
 import {
@@ -171,28 +172,36 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
     if (ctx.anchors?.loadStateCard) {
       const cardItemKey = `card:${agent.agentId}`;
       const cardComposite = itemCompositeKey('conversation_state', cardItemKey);
-      const rawCard = await withStateCardLock(
-        GENERAL_WORKSPACE_PROJECT_ID,
-        agent.agentId,
-        () => ctx.anchors!.loadStateCard!(GENERAL_WORKSPACE_PROJECT_ID, agent.agentId)
-      ).catch(() => undefined);
-      ctx.assertActive?.();
-      if (rawCard) {
-        const sanitizedCard = sanitizeStateCardForCloudWithAudit(
-          rawCard,
-          clearanceAudit,
-          generalWorkspaceRoot,
-          clearance
+      let rawCard: AnchoredStateCard | undefined;
+      let loadCardFailed = false;
+      try {
+        rawCard = await withStateCardLock(
+          GENERAL_WORKSPACE_PROJECT_ID,
+          agent.agentId,
+          () => ctx.anchors!.loadStateCard!(GENERAL_WORKSPACE_PROJECT_ID, agent.agentId)
         );
-        stageItemIfChanged(stateStore, outbox, 'conversation_state', cardItemKey, {
-          conversationId: agent.agentId,
-          card: sanitizedCard
-        });
-      } else if (
-        stateStore.current.itemDigests[cardComposite] !== undefined ||
-        (outbox.pendingItemOutbox.get(cardComposite) !== undefined && !outbox.pendingItemOutbox.get(cardComposite)?.deleted)
-      ) {
-        stageItemIfChanged(stateStore, outbox, 'conversation_state', cardItemKey, { conversationId: agent.agentId, deleted: true }, { deleted: true });
+      } catch {
+        loadCardFailed = true;
+      }
+      ctx.assertActive?.();
+      if (!loadCardFailed) {
+        if (rawCard) {
+          const sanitizedCard = sanitizeStateCardForCloudWithAudit(
+            rawCard,
+            clearanceAudit,
+            generalWorkspaceRoot,
+            clearance
+          );
+          stageItemIfChanged(stateStore, outbox, 'conversation_state', cardItemKey, {
+            conversationId: agent.agentId,
+            card: sanitizedCard
+          });
+        } else if (
+          stateStore.current.itemDigests[cardComposite] !== undefined ||
+          (outbox.pendingItemOutbox.get(cardComposite) !== undefined && !outbox.pendingItemOutbox.get(cardComposite)?.deleted)
+        ) {
+          stageItemIfChanged(stateStore, outbox, 'conversation_state', cardItemKey, { conversationId: agent.agentId, deleted: true }, { deleted: true });
+        }
       }
     }
 

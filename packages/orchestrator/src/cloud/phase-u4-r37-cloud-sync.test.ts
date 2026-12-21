@@ -9,6 +9,7 @@ import {
   OrchestratorStore
 } from '../index.js';
 import { LocalProviderVault } from '../provider-vault.js';
+import { CloudConnector } from './cloud-connector.js';
 import { applyIncomingConversationEvent } from './delta-apply-events.js';
 import { applyIncomingLwwItem } from './delta-apply-items.js';
 import { observeLocalStandaloneConversationEvent } from './delta-event-observer.js';
@@ -325,6 +326,319 @@ describe('Phase U4 S1 + S2 Simplification (Whole-Card StateCard LWW + Permanent 
       expect(reloaded.hasDeletedConversationId(`fifo-${MAX_DELETED_CONVERSATION_IDS + 4}`)).toBe(false);
       const diskAfterReset = JSON.parse(await readFile(stateFile, 'utf8')) as { deletedConversationIds: string[] };
       expect(diskAfterReset.deletedConversationIds).toEqual([]);
+    } finally {
+      orch.close();
+    }
+  });
+
+  it('S1+S2 Audit P1-1 & P2-1: out-of-order Page-1 conversation_state never pollutes syncedConversationIds to delete live peer threads, and transient loadStateCard throws skip tombstones', async () => {
+    const root = await makeTempDir('fugue-s12-p11-p21-');
+    const generalWs = join(root, 'general');
+    await mkdir(generalWs, { recursive: true });
+    const orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+    await orch.ensureGeneralWorkspace(generalWs);
+    try {
+      const vault = new LocalProviderVault({ dataDir: root });
+      const key = await deriveE2eeKey('s12-p11-pass');
+      const enc = (payload: unknown, now: number) =>
+        encryptE2eeEnvelope({ payload, key: key.key, kdfSaltBase64: key.kdfSaltBase64, keyFingerprint: key.keyFingerprint, revision: 1, deviceId: 'dev-remote', now });
+
+      const convX = 'conv-paginated-x';
+      const diskCards = new Map<string, AnchoredStateCard>();
+      const anchors = {
+        loadStateCard: async (_p: string, id: string) => diskCards.get(id),
+        saveStateCard: async (_p: string, id: string, c: AnchoredStateCard) => { diskCards.set(id, c); },
+        deleteStateCard: async (_p: string, id: string) => { diskCards.delete(id); }
+      };
+      let page = 1;
+      const pushedEvents: Array<{ conversationId: string; eventType: string }> = [];
+      let resolveMutationPush: (() => void) | undefined;
+      const conn = new CloudConnector({
+        dataDir: root,
+        orchestrator: orch,
+        providerVault: vault,
+        anchors,
+        defaultServerUrl: 'https://cloud.example.test',
+        webSocketFactory: () => ({ readyState: 3, send: () => {}, close: () => {} }),
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url.endsWith('/v1/auth/email/verify')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                accessToken: 'tok-p11',
+                refreshToken: 'ref-p11',
+                expiresAt: 9_999_999_999_000,
+                user: { userId: 'u-p11', email: 'p11@example.test', displayName: 'P11', providers: ['email'], createdAt: 1_000 }
+              }),
+              text: async () => '{}'
+            };
+          }
+          if (url.includes('/v1/delta/pull')) {
+            if (page === 1) {
+              page = 2;
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  latestSeq: 1,
+                  hasMore: true,
+                  items: [
+                    { seq: 1, itemKind: 'conversation_state', itemKey: `card:${convX}`, calibratedTsMs: 2_000, deviceId: 'dev-remote', envelope: enc({ conversationId: convX, card: makeCard({ slot1_goalAndHardConstraintsRef: ['Live Peer Goal'] }) }, 2_000) }
+                  ],
+                  events: []
+                }),
+                text: async () => '{}'
+              };
+            }
+            if (page === 2) {
+              // Simulate network hiccup interrupting Page 2 before `conversation_meta:conv-X` arrives!
+              page = 3;
+              return { ok: false, status: 503, json: async () => ({ error: 'page2_hiccup' }), text: async () => 'page2_hiccup' };
+            }
+            if (page === 3) {
+              page = 4;
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  latestSeq: 2,
+                  hasMore: false,
+                  items: [
+                    { seq: 2, itemKind: 'conversation_meta', itemKey: convX, calibratedTsMs: 2_001, deviceId: 'dev-remote', envelope: enc({ conversationId: convX, title: 'Live Peer Chat', modelId: 'gpt-4.1', engineType: 'native', createdAtMs: 1_900, updatedAtMs: 2_001 }, 2_001) }
+                  ],
+                  events: []
+                }),
+                text: async () => '{}'
+              };
+            }
+            return { ok: true, status: 200, json: async () => ({ latestSeq: 2, hasMore: false, items: [], events: [] }), text: async () => '{}' };
+          }
+          if (url.endsWith('/v1/delta/push')) {
+            const body = JSON.parse(String(init?.body ?? '{}')) as {
+              items?: Array<{ itemKind: string; itemKey: string; calibratedTsMs: number; deviceId: string }>;
+              events?: Array<{ eventId: string; conversationId: string; eventType: string }>;
+            };
+            for (const ev of body.events ?? []) pushedEvents.push({ conversationId: ev.conversationId, eventType: ev.eventType });
+            resolveMutationPush?.();
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                latestSeq: 3,
+                itemAcks: (body.items ?? []).map((it) => ({ itemKind: it.itemKind, itemKey: it.itemKey, applied: true, winnerTsMs: it.calibratedTsMs, winnerDeviceId: it.deviceId })),
+                eventAcks: (body.events ?? []).map((ev) => ({ eventId: ev.eventId, applied: true }))
+              }),
+              text: async () => '{}'
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, serverTimeMs: 2_500, devices: [] }), text: async () => '{}' };
+        }
+      });
+
+      await conn.verifyEmail({ email: 'p11@example.test', code: '111111' });
+      // Initial unlock pulls Page 1 (`card:conv-X` only, SQLite lacks `conv-X`), then hits Page-2 503 hiccup!
+      await expect(conn.unlockSync({ passphrase: 's12-p11-pass' })).rejects.toThrow(/503/);
+      const persistedAfterPage1 = JSON.parse(await readFile(join(root, 'cloud-state.json'), 'utf8')) as {
+        syncedConversationIds: string[];
+        deletedConversationIds: string[];
+      };
+      expect(persistedAfterPage1.syncedConversationIds).not.toContain(convX);
+      expect(persistedAfterPage1.deletedConversationIds).not.toContain(convX);
+
+      // Trigger `notifyLocalMutation()` before Page 2 arrives -> MUST NOT emit `conversation.deleted` or tombstone `convX`!
+      conn.notifyLocalMutation();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(pushedEvents.some((e) => e.conversationId === convX && e.eventType === 'conversation.deleted')).toBe(false);
+
+      // Now Page 2 recovers (`unlockSync` succeeds) -> `convX` is created intact with its StateCard!
+      const pushedP = new Promise<void>((res) => { resolveMutationPush = res; });
+      await conn.unlockSync({ passphrase: 's12-p11-pass' });
+      void pushedP;
+      expect(orch.store.getAgent(convX)?.displayName).toBe('Live Peer Chat');
+      expect(diskCards.get(convX)?.slot1_goalAndHardConstraintsRef).toEqual(['Live Peer Goal']);
+      expect(pushedEvents.some((e) => e.conversationId === convX && e.eventType === 'conversation.deleted')).toBe(false);
+      conn.close();
+
+      // P2-1: Transient non-ENOENT `loadStateCard` error skips `conversation_state` diff instead of pushing a deletion tombstone!
+      const p21State = new CloudStateStore(join(root, 'p21-state.json'), 'https://cloud.example.test', () => 4_000);
+      const p21Agent = await orch.createAgent({ projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: 'Transient Read Error', engineType: 'native', modelId: 'gpt-4.1' });
+      const cardComp = `conversation_state:card:${p21Agent.agentId}`;
+      p21State.current.itemDigests[cardComp] = 'acked-card-digest';
+      const p21Outbox: DeltaOutboxBuffers = { pendingItemOutbox: new Map(), pendingEventOutbox: [], pendingOutboxEventIds: new Set() };
+      await enqueueLocalStateDiffs({
+        orchestrator: orch,
+        providerVault: vault,
+        anchors: {
+          loadStateCard: async () => { throw new Error('EIO: transient read error'); }
+        },
+        stateStore: p21State,
+        outbox: p21Outbox
+      });
+      expect(p21Outbox.pendingItemOutbox.has(cardComp)).toBe(false);
+    } finally {
+      orch.close();
+    }
+  });
+
+  it('S1+S2 Audit P1-2: persists deletedConversationIds on locked-E2EE delete (Path A) and unlocked offline delete before push failure (Path B), blocking resurrection on restart/unlock while still pushing tombstones', async () => {
+    const root = await makeTempDir('fugue-s12-p12-');
+    const generalWs = join(root, 'general');
+    await mkdir(generalWs, { recursive: true });
+    const orch = new LocalWorkspaceOrchestrator({ store: new OrchestratorStore(':memory:') });
+    await orch.ensureGeneralWorkspace(generalWs);
+    try {
+      const vault = new LocalProviderVault({ dataDir: root });
+      const key = await deriveE2eeKey('s12-p12-pass');
+      const enc = (payload: unknown, now: number) =>
+        encryptE2eeEnvelope({ payload, key: key.key, kdfSaltBase64: key.kdfSaltBase64, keyFingerprint: key.keyFingerprint, revision: 1, deviceId: 'dev-remote', now });
+
+      // Seed both conversations & sync them cleanly first.
+      const convLocked = await orch.createAgent({ projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: 'Locked Del Chat', engineType: 'native', modelId: 'gpt-4.1' });
+      const convOffline = await orch.createAgent({ projectId: GENERAL_WORKSPACE_PROJECT_ID, displayName: 'Offline Del Chat', engineType: 'native', modelId: 'gpt-4.1' });
+      const diskCards = new Map<string, AnchoredStateCard>([
+        [convLocked.agentId, makeCard({ slot1_goalAndHardConstraintsRef: ['Locked Card'] })],
+        [convOffline.agentId, makeCard({ slot1_goalAndHardConstraintsRef: ['Offline Card'] })]
+      ]);
+      const anchors = {
+        loadStateCard: async (_p: string, id: string) => diskCards.get(id),
+        saveStateCard: async (_p: string, id: string, c: AnchoredStateCard) => { diskCards.set(id, c); },
+        deleteStateCard: async (_p: string, id: string) => { diskCards.delete(id); }
+      };
+
+      let failPush = false;
+      let remoteStalePullItems: Array<Record<string, unknown>> = [];
+      let remoteStalePullEvents: Array<Record<string, unknown>> = [];
+      const pushedItems: Array<{ itemKind: string; itemKey: string; deleted?: boolean }> = [];
+      const pushedEvents: Array<{ conversationId: string; eventType: string }> = [];
+
+      const makeFetch = () => async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/v1/auth/email/verify')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              accessToken: 'tok-p12',
+              refreshToken: 'ref-p12',
+              expiresAt: 9_999_999_999_000,
+              user: { userId: 'u-p12', email: 'p12@example.test', displayName: 'P12', providers: ['email'], createdAt: 1_000 }
+            }),
+            text: async () => '{}'
+          };
+        }
+        if (url.includes('/v1/delta/pull')) {
+          const items = remoteStalePullItems;
+          const events = remoteStalePullEvents;
+          remoteStalePullItems = [];
+          remoteStalePullEvents = [];
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ latestSeq: items.length > 0 || events.length > 0 ? 50 : 10, hasMore: false, items, events }),
+            text: async () => '{}'
+          };
+        }
+        if (url.endsWith('/v1/delta/push')) {
+          if (failPush) {
+            return { ok: false, status: 500, json: async () => ({ error: 'offline' }), text: async () => 'offline' };
+          }
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            items?: Array<{ itemKind: string; itemKey: string; deleted?: boolean; calibratedTsMs: number; deviceId: string }>;
+            events?: Array<{ eventId: string; conversationId: string; eventType: string }>;
+          };
+          for (const it of body.items ?? []) pushedItems.push({ itemKind: it.itemKind, itemKey: it.itemKey, deleted: it.deleted });
+          for (const ev of body.events ?? []) pushedEvents.push({ conversationId: ev.conversationId, eventType: ev.eventType });
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              latestSeq: 60,
+              itemAcks: (body.items ?? []).map((it) => ({ itemKind: it.itemKind, itemKey: it.itemKey, applied: true, winnerTsMs: it.calibratedTsMs, winnerDeviceId: it.deviceId })),
+              eventAcks: (body.events ?? []).map((ev) => ({ eventId: ev.eventId, applied: true }))
+            }),
+            text: async () => '{}'
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, serverTimeMs: 5_000, devices: [] }), text: async () => '{}' };
+      };
+
+      const makeConnector = () =>
+        new CloudConnector({
+          dataDir: root,
+          orchestrator: orch,
+          providerVault: vault,
+          anchors,
+          defaultServerUrl: 'https://cloud.example.test',
+          webSocketFactory: () => ({ readyState: 3, send: () => {}, close: () => {} }),
+          fetchImpl: makeFetch()
+        });
+
+      const conn1 = makeConnector();
+      await conn1.verifyEmail({ email: 'p12@example.test', code: '111111' });
+      await conn1.unlockSync({ passphrase: 's12-p12-pass' });
+      conn1.close();
+
+      // Path A (E2EE locked cold start): Restart connector WITHOUT unlocking E2EE, delete `convLocked`, call `notifyLocalMutation()`.
+      const connLocked = makeConnector();
+      orch.deleteAgent(convLocked.agentId);
+      diskCards.delete(convLocked.agentId);
+      connLocked.notifyLocalMutation();
+      await new Promise((r) => setTimeout(r, 40));
+      const stateAfterLockedDel = JSON.parse(await readFile(join(root, 'cloud-state.json'), 'utf8')) as {
+        deletedConversationIds: string[];
+      };
+      expect(stateAfterLockedDel.deletedConversationIds).toContain(convLocked.agentId);
+
+      // Unlocking pulls stale remote meta/state/message for `convLocked` -> 0 resurrection AND pushes deletion tombstones + `conversation.deleted`!
+      pushedItems.length = 0;
+      pushedEvents.length = 0;
+      remoteStalePullItems = [
+        { seq: 41, itemKind: 'conversation_meta', itemKey: convLocked.agentId, calibratedTsMs: 9_000, deviceId: 'dev-remote', envelope: enc({ conversationId: convLocked.agentId, title: 'Zombie Locked', modelId: 'gpt-4.1', engineType: 'native', createdAtMs: 1_000, updatedAtMs: 9_000 }, 9_000) },
+        { seq: 42, itemKind: 'conversation_state', itemKey: `card:${convLocked.agentId}`, calibratedTsMs: 9_000, deviceId: 'dev-remote', envelope: enc({ conversationId: convLocked.agentId, card: makeCard({ slot1_goalAndHardConstraintsRef: ['Zombie Card'] }) }, 9_000) }
+      ];
+      remoteStalePullEvents = [
+        { seq: 43, eventId: 'evt-zombie-locked', conversationId: convLocked.agentId, eventType: 'message.user', calibratedTsMs: 9_000, deviceId: 'dev-remote', envelope: enc({ conversationId: convLocked.agentId, messageId: 'evt-zombie-locked', role: 'user', text: 'Zombie msg' }, 9_000) }
+      ];
+      await connLocked.unlockSync({ passphrase: 's12-p12-pass' });
+      expect(orch.store.getAgent(convLocked.agentId)).toBeUndefined();
+      expect(diskCards.has(convLocked.agentId)).toBe(false);
+      expect(pushedItems.some((i) => i.itemKind === 'conversation_meta' && i.itemKey === convLocked.agentId && i.deleted === true)).toBe(true);
+      expect(pushedItems.some((i) => i.itemKind === 'conversation_state' && i.itemKey === `card:${convLocked.agentId}` && i.deleted === true)).toBe(true);
+      expect(pushedEvents.some((e) => e.conversationId === convLocked.agentId && e.eventType === 'conversation.deleted')).toBe(true);
+
+      // Path B (Unlocked + offline delete + restart): Delete `convOffline` while offline (push 500) -> `cloud-state.json` persists `deletedConversationIds` BEFORE push throws!
+      failPush = true;
+      orch.deleteAgent(convOffline.agentId);
+      diskCards.delete(convOffline.agentId);
+      await expect(connLocked.syncNow()).rejects.toThrow(/Cloud HTTP 500/);
+      connLocked.close();
+
+      const stateAfterOfflineDel = JSON.parse(await readFile(join(root, 'cloud-state.json'), 'utf8')) as {
+        deletedConversationIds: string[];
+      };
+      expect(stateAfterOfflineDel.deletedConversationIds).toContain(convOffline.agentId);
+
+      // Restart connector, reconnect, unlock while cloud replays stale `convOffline` delta -> 0 resurrection AND pushes tombstones!
+      failPush = false;
+      pushedItems.length = 0;
+      pushedEvents.length = 0;
+      remoteStalePullItems = [
+        { seq: 48, itemKind: 'conversation_meta', itemKey: convOffline.agentId, calibratedTsMs: 9_500, deviceId: 'dev-remote', envelope: enc({ conversationId: convOffline.agentId, title: 'Zombie Offline', modelId: 'gpt-4.1', engineType: 'native', createdAtMs: 1_000, updatedAtMs: 9_500 }, 9_500) },
+        { seq: 49, itemKind: 'conversation_state', itemKey: `card:${convOffline.agentId}`, calibratedTsMs: 9_500, deviceId: 'dev-remote', envelope: enc({ conversationId: convOffline.agentId, card: makeCard({ slot1_goalAndHardConstraintsRef: ['Zombie Offline Card'] }) }, 9_500) }
+      ];
+      remoteStalePullEvents = [
+        { seq: 50, eventId: 'evt-zombie-offline', conversationId: convOffline.agentId, eventType: 'message.user', calibratedTsMs: 9_500, deviceId: 'dev-remote', envelope: enc({ conversationId: convOffline.agentId, messageId: 'evt-zombie-offline', role: 'user', text: 'Zombie offline msg' }, 9_500) }
+      ];
+      const connRestarted = makeConnector();
+      await connRestarted.unlockSync({ passphrase: 's12-p12-pass' });
+      expect(orch.store.getAgent(convOffline.agentId)).toBeUndefined();
+      expect(diskCards.has(convOffline.agentId)).toBe(false);
+      expect(pushedItems.some((i) => i.itemKind === 'conversation_meta' && i.itemKey === convOffline.agentId && i.deleted === true)).toBe(true);
+      expect(pushedItems.some((i) => i.itemKind === 'conversation_state' && i.itemKey === `card:${convOffline.agentId}` && i.deleted === true)).toBe(true);
+      expect(pushedEvents.some((e) => e.conversationId === convOffline.agentId && e.eventType === 'conversation.deleted')).toBe(true);
+      connRestarted.close();
     } finally {
       orch.close();
     }

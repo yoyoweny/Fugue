@@ -255,6 +255,24 @@ export function scrubDeletedOutboxEntries(params: ScrubDeletedOutboxParams): {
   return { activeConvIds, ackedDeletedConvIds };
 }
 
+export function markMissingSyncedConversationsDeleted(
+  orchestrator: LocalWorkspaceOrchestrator,
+  stateStore: CloudStateStore
+): boolean {
+  const synced = stateStore.current.syncedConversationIds;
+  if (synced.length === 0) return false;
+  const activeConvIds = new Set(
+    orchestrator.store.listProjectAgents(GENERAL_WORKSPACE_PROJECT_ID).map((a) => a.agentId)
+  );
+  let added = false;
+  for (const id of synced) {
+    if (!activeConvIds.has(id) && stateStore.markConversationDeletedInMemory(id)) {
+      added = true;
+    }
+  }
+  return added;
+}
+
 export function stageDeletedConversationTombstones(
   stateStore: CloudStateStore,
   outbox: DeltaOutboxBuffers,

@@ -6,6 +6,7 @@ import {
   type AnchoredStateCard,
   type CanonicalMessage,
   type CloudAuthProvider,
+  type CloudConnectionStatus,
   type CloudDeviceEngineCapability,
   type CloudDevicePlatform,
   type CloudLanPairingInfo,
@@ -32,6 +33,8 @@ import {
 import type { LocalProviderVault } from '../provider-vault.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
+import type { CloudHttpClient } from './http-client.js';
+import type { CloudStateStore } from './state-store.js';
 
 declare const __FUGUE_BUILD_CLOUD_SERVER_URL__: string | undefined;
 
@@ -195,6 +198,28 @@ export class CloudHttpStatusError extends OrchestratorValidationError {
     super(message);
     this.status = status;
   }
+}
+
+export interface CloudE2eeSyncEngineDeps {
+  orchestrator: LocalWorkspaceOrchestrator;
+  providerVault: LocalProviderVault;
+  runtimeSettings?: RuntimeSettingsStore;
+  skillsManager?: SkillsManager;
+  anchors?: CloudStateCardAnchorAccess;
+  knowledge?: CloudKnowledgeClearanceReader;
+  isAgentRunActive?: (agentId: string) => boolean;
+  stateStore: CloudStateStore;
+  httpClient: CloudHttpClient;
+  isClosed: () => boolean;
+  getAuthEpoch?: () => number;
+  setLastError: (err: string | undefined) => void;
+  ensureRelayConnected: () => Promise<void>;
+  buildStatusSnapshot: () => Promise<CloudConnectionStatus>;
+  onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
+  onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
+  onStandaloneAgentConfigSynced?: (event: StandaloneAgentConfigSyncEvent) => Promise<void> | void;
+  onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
+  onProviderCredentialSynced?: (accountId: string, deleted: boolean) => void;
 }
 
 export interface CloudConnectorOptions {

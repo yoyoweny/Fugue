@@ -3,7 +3,7 @@ import type {
   CloudSyncItemRecord,
   ProviderModelConfigItem
 } from '@fugue/protocol';
-import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
+import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import { normalizeProviderId, type LocalProviderVault } from '../provider-vault.js';
 import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
@@ -207,8 +207,15 @@ export async function applyIncomingLwwItem(
     !ctx.stateStore.hasDeletedConversationId(itemConvId) &&
     (record.itemKind === 'conversation_plan' || record.itemKind === 'conversation_state')
   ) {
+    const existingAgent = ctx.orchestrator.store.getAgent(itemConvId);
     const liveMeta = ctx.stateStore.current;
-    if (!liveMeta.syncedConversationIds.includes(itemConvId)) liveMeta.syncedConversationIds.push(itemConvId);
+    if (
+      existingAgent &&
+      existingAgent.projectId === GENERAL_WORKSPACE_PROJECT_ID &&
+      !liveMeta.syncedConversationIds.includes(itemConvId)
+    ) {
+      liveMeta.syncedConversationIds.push(itemConvId);
+    }
   }
 }
 

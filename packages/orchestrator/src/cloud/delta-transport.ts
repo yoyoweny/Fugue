@@ -1,6 +1,7 @@
 import type {
   CloudDeltaPushRequest,
   CloudDeltaPushResponse,
+  CloudRelayFrame,
   CloudSyncEventPushInput,
   CloudSyncEventRecord,
   CloudSyncItemPushInput,
@@ -22,6 +23,29 @@ import {
 import type { CloudHttpClient } from './http-client.js';
 import type { CloudStateStore } from './state-store.js';
 import { itemCompositeKey, type LwwVersionStamp, type UnlockedE2eeState } from './types.js';
+
+export function analyzeIncomingSyncDeltaFrame(
+  frame: Extract<CloudRelayFrame, { type: 'sync.delta' }>,
+  startCursor: number
+): {
+  items: CloudSyncItemRecord[];
+  events: CloudSyncEventRecord[];
+  maxSeq: number | undefined;
+  needsFullPull: boolean;
+} {
+  const items = Array.isArray(frame.items) ? frame.items : [];
+  const events = Array.isArray(frame.events) ? frame.events : [];
+  const allSeqs = [...items.map((i) => i.seq), ...events.map((e) => e.seq)].filter(
+    (s): s is number => typeof s === 'number' && Number.isSafeInteger(s)
+  );
+  const uniqueSeqs = [...new Set(allSeqs)].sort((a, b) => a - b);
+  const minSeq = uniqueSeqs[0];
+  const maxSeq = uniqueSeqs[uniqueSeqs.length - 1];
+  const hasInternalGap = uniqueSeqs.some((seq, i) => i > 0 && seq > uniqueSeqs[i - 1]! + 1);
+  const hasLeadingOrInternalGap = (minSeq !== undefined && minSeq > startCursor + 1) || hasInternalGap;
+  const isEmptyHigherSeq = uniqueSeqs.length === 0 && typeof frame.latestSeq === 'number' && frame.latestSeq > startCursor;
+  return { items, events, maxSeq, needsFullPull: hasLeadingOrInternalGap || isEmptyHigherSeq };
+}
 
 export interface DeltaBatchContext {
   isClosed?: () => boolean;
