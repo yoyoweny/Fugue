@@ -14,27 +14,18 @@ import {
   sortMessagesDeterministically
 } from './selectors';
 import {
-  buildMetaDocFromSnapshot,
-  buildSeededHostWorkspaceForSession,
-  DOC_INDEX_CONVERSATIONS_PATH,
-  DOC_INDEX_DELETED_PATH,
-  DOC_INDEX_META_PATH,
-  LEGACY_STORAGE_AUTH_KEY,
-  LEGACY_STORAGE_STATE_KEY,
-  MAX_PERSISTED_SYNC_IDS,
-  migrateLegacyStateBlob,
-  readConversationDocBundle,
-  STORAGE_AUTH_KEY,
-  STORAGE_SECRETS_KEY,
-  STORAGE_STATE_KEY,
-  toConversationIndexEntry,
-  writeConversationArtifactsToDocs,
-  type PersistedConversationsIndexDoc, type PersistedDeletedConversationsDoc,
-  type PersistedMobileSecrets, type PersistedSyncMetaDoc
+  buildMetaDocFromSnapshot, buildSeededHostWorkspaceForSession,
+  DOC_INDEX_CONVERSATIONS_PATH, DOC_INDEX_DELETED_PATH, DOC_INDEX_META_PATH,
+  LEGACY_STORAGE_AUTH_KEY, LEGACY_STORAGE_STATE_KEY, MAX_PERSISTED_SYNC_IDS,
+  migrateLegacyStateBlob, readConversationDocBundle, STORAGE_AUTH_KEY,
+  STORAGE_SECRETS_KEY, STORAGE_STATE_KEY, toConversationIndexEntry, writeConversationArtifactsToDocs,
+  type PersistedConversationsIndexDoc, type PersistedDeletedConversationsDoc, type PersistedSyncMetaDoc
 } from './storage-migration';
+import { mergeMigratedSecrets, splitSensitivePersistenceData, type PersistedMobileSecrets } from './storage-secrets';
 import type { MobileStoreInternals, MobileStoreSnapshot } from './types';
 
 export { STORAGE_AUTH_KEY, LEGACY_STORAGE_AUTH_KEY, STORAGE_SECRETS_KEY, STORAGE_STATE_KEY, LEGACY_STORAGE_STATE_KEY };
+export { resetMobileLocalCache } from './account-cleanup';
 
 export function resolveHydratedCloudServerUrl(
   persistedUrl: string | undefined,
@@ -47,34 +38,6 @@ export function resolveHydratedCloudServerUrl(
     return normalizedDefault;
   }
   return normalizedPersisted;
-}
-
-export async function resetMobileLocalCache(store: MobileStoreInternals): Promise<void> {
-  const now = store.nowFn();
-  const freshSession = createInitialStandaloneSession(now);
-  store.outboxItems.clear();
-  store.outboxEvents.length = 0;
-  store.seenSyncEventIds.clear();
-  store.syncedLocalMessageIds.clear();
-  store.deletedConversationIds.clear();
-  store.dirtyConversationIds.clear();
-  store.dirtyConversationIds.add(freshSession.sessionId);
-  await store.documentStore.clearAll().catch(() => undefined);
-  store.updateSnapshot({
-    hostWorkspaces: {},
-    standaloneSessions: [{ ...freshSession, transcriptLoaded: true, messageCount: 0 }],
-    activeStandaloneSessionId: freshSession.sessionId,
-    deletedConversationIds: [],
-    queuedPromptsByTarget: {},
-    draftsByTargetKey: {},
-    unreadCountByTarget: {},
-    remoteGeneratingBySessionId: {},
-    diagnosticLogs: [],
-    syncCursorSeq: 0,
-    pendingOutboxCount: 0,
-    lastUiError: undefined,
-    lastBannerError: undefined
-  });
 }
 
 function applyMetaAndSecretsToPatch(
@@ -101,12 +64,8 @@ function applyMetaAndSecretsToPatch(
     if (meta.voiceLanguage) patch.voiceLanguage = meta.voiceLanguage;
     if (meta.voiceTriggerMode) patch.voiceTriggerMode = meta.voiceTriggerMode;
     if (meta.pushNotifications) patch.pushNotifications = meta.pushNotifications;
-    if (typeof meta.anonymousDiagnosticsEnabled === 'boolean') {
-      patch.anonymousDiagnosticsEnabled = meta.anonymousDiagnosticsEnabled;
-    }
-    if (typeof meta.shareCrossEngineMemory === 'boolean') {
-      patch.shareCrossEngineMemory = meta.shareCrossEngineMemory;
-    }
+    if (typeof meta.anonymousDiagnosticsEnabled === 'boolean') patch.anonymousDiagnosticsEnabled = meta.anonymousDiagnosticsEnabled;
+    if (typeof meta.shareCrossEngineMemory === 'boolean') patch.shareCrossEngineMemory = meta.shareCrossEngineMemory;
     if (meta.syncedGeneralPreferences && typeof meta.syncedGeneralPreferences === 'object') {
       patch.syncedGeneralPreferences = meta.syncedGeneralPreferences;
       if (typeof meta.syncedGeneralPreferences.shareCrossEngineMemory === 'boolean') {
@@ -118,48 +77,38 @@ function applyMetaAndSecretsToPatch(
       store.cloudApi.setServerUrl(patch.serverUrl);
     }
     if (Array.isArray(meta.directModels) && meta.directModels.length > 0) patch.directModels = meta.directModels;
-    if (Array.isArray(meta.lanHosts)) patch.lanHosts = meta.lanHosts;
+    if (Array.isArray(meta.lanHosts)) {
+      patch.lanHosts = meta.lanHosts.map((host) => ({ ...host, token: secrets?.lanHostTokens?.[host.deviceId] ?? host.token ?? '' }));
+    }
     if (Array.isArray(meta.globalSkills)) patch.globalSkills = meta.globalSkills;
     if (typeof meta.globalMemory === 'string') patch.globalMemory = meta.globalMemory;
     if (typeof meta.globalMemoryUpdatedAt === 'number') patch.globalMemoryUpdatedAt = meta.globalMemoryUpdatedAt;
     if (meta.draftsByTargetKey) patch.draftsByTargetKey = meta.draftsByTargetKey;
     if (meta.domainRevisions) patch.domainRevisions = meta.domainRevisions;
-    if (typeof meta.clockOffsetMs === 'number' && Number.isFinite(meta.clockOffsetMs)) {
-      patch.clockOffsetMs = meta.clockOffsetMs;
-    }
-    if (typeof meta.syncCursorSeq === 'number' && Number.isFinite(meta.syncCursorSeq)) {
-      patch.syncCursorSeq = meta.syncCursorSeq;
-    }
-    if (meta.itemTimestamps && typeof meta.itemTimestamps === 'object') {
-      patch.itemTimestamps = meta.itemTimestamps;
-    }
+    if (typeof meta.clockOffsetMs === 'number' && Number.isFinite(meta.clockOffsetMs)) patch.clockOffsetMs = meta.clockOffsetMs;
+    if (typeof meta.syncCursorSeq === 'number' && Number.isFinite(meta.syncCursorSeq)) patch.syncCursorSeq = meta.syncCursorSeq;
+    if (meta.itemTimestamps && typeof meta.itemTimestamps === 'object') patch.itemTimestamps = meta.itemTimestamps;
     if (meta.lastSyncedAt) patch.lastSyncedAt = meta.lastSyncedAt;
 
-    if (Array.isArray(meta.outboxItems)) {
-      for (const item of meta.outboxItems) {
-        if (item?.itemKind && item?.itemKey) store.outboxItems.set(`${item.itemKind}:${item.itemKey}`, item);
-      }
+    for (const item of meta.outboxItems ?? []) {
+      if (item?.itemKind && item.itemKind !== 'provider' && item?.itemKey) store.outboxItems.set(`${item.itemKind}:${item.itemKey}`, item);
     }
-    if (Array.isArray(meta.outboxEvents)) {
-      for (const ev of meta.outboxEvents) {
-        if (ev?.eventId && ev?.conversationId) store.outboxEvents.push(ev);
-      }
+    for (const ev of meta.outboxEvents ?? []) {
+      if (ev?.eventId && ev?.conversationId) store.outboxEvents.push(ev);
     }
-    for (const id of meta.seenSyncEventIds ?? []) {
-      if (typeof id === 'string' && id) store.seenSyncEventIds.add(id);
-    }
-    for (const id of meta.syncedLocalMessageIds ?? []) {
-      if (typeof id === 'string' && id) store.syncedLocalMessageIds.add(id);
-    }
+    for (const id of meta.seenSyncEventIds ?? []) { if (typeof id === 'string' && id) store.seenSyncEventIds.add(id); }
+    for (const id of meta.syncedLocalMessageIds ?? []) { if (typeof id === 'string' && id) store.syncedLocalMessageIds.add(id); }
   }
 
   if (secrets) {
     if (secrets.directCredentials) patch.directCredentials = secrets.directCredentials;
+    for (const item of secrets.pendingProviderOutboxItems ?? []) {
+      if (item?.itemKind === 'provider' && item?.itemKey) store.outboxItems.set(`${item.itemKind}:${item.itemKey}`, item);
+    }
+    if (typeof secrets.lastAccountUserId === 'string' && secrets.lastAccountUserId) store.lastAccountUserId = secrets.lastAccountUserId;
     if (secrets.kdfSaltBase64) patch.kdfSaltBase64 = secrets.kdfSaltBase64;
     if (secrets.keyFingerprint) patch.keyFingerprint = secrets.keyFingerprint;
-    if (typeof secrets.e2eePassphrase === 'string' && secrets.e2eePassphrase.length > 0) {
-      store.e2eePassphrase = secrets.e2eePassphrase;
-    }
+    if (typeof secrets.e2eePassphrase === 'string' && secrets.e2eePassphrase.length > 0) store.e2eePassphrase = secrets.e2eePassphrase;
   }
 }
 
@@ -208,15 +157,16 @@ export async function ensureStoreConversationLoaded(
 
 export async function hydrateMobileStoreFromStorage(store: MobileStoreInternals): Promise<void> {
   try {
-    const [rawAuth, rawSecrets, metaFromDoc, convsFromDoc, deletedFromDoc] = await Promise.all([
-      Promise.resolve(store.storage.getItem(STORAGE_AUTH_KEY)).then(
-        async (v) => v ?? (await store.storage.getItem(LEGACY_STORAGE_AUTH_KEY))
-      ),
+    const [v8Auth, rawSecrets, metaFromDoc, convsFromDoc, deletedFromDoc] = await Promise.all([
+      Promise.resolve(store.storage.getItem(STORAGE_AUTH_KEY)),
       Promise.resolve(store.storage.getItem(STORAGE_SECRETS_KEY)),
       store.documentStore.readJson<PersistedSyncMetaDoc>(DOC_INDEX_META_PATH),
       store.documentStore.readJson<PersistedConversationsIndexDoc>(DOC_INDEX_CONVERSATIONS_PATH),
       store.documentStore.readJson<PersistedDeletedConversationsDoc>(DOC_INDEX_DELETED_PATH)
     ]);
+    const legacyAuth =
+      v8Auth === null ? await Promise.resolve(store.storage.getItem(LEGACY_STORAGE_AUTH_KEY)) : null;
+    const rawAuth = v8Auth ?? legacyAuth;
 
     let meta = metaFromDoc;
     let conversationsDoc = convsFromDoc;
@@ -234,7 +184,7 @@ export async function hydrateMobileStoreFromStorage(store: MobileStoreInternals)
         meta = migrated.meta;
         conversationsDoc = migrated.conversationsDoc;
         deletedDoc = { deletedConversationIds: migrated.deletedIds };
-        secrets = { ...(migrated.secrets ?? {}), ...(secrets ?? {}) };
+        secrets = mergeMigratedSecrets(migrated.secrets, secrets);
         await store.storage.setItem(STORAGE_SECRETS_KEY, JSON.stringify(secrets));
         await store.storage.removeItem(STORAGE_STATE_KEY);
         await store.storage.removeItem(LEGACY_STORAGE_STATE_KEY);
@@ -315,7 +265,12 @@ export async function hydrateMobileStoreFromStorage(store: MobileStoreInternals)
         );
         patch.authSession = { ...session, serverUrl: upgradedServerUrl };
         patch.serverUrl = upgradedServerUrl;
+        store.lastAccountUserId = session.user.userId;
         store.cloudApi.setServerUrl(upgradedServerUrl);
+        if (legacyAuth) {
+          await Promise.resolve(store.storage.setItem(STORAGE_AUTH_KEY, JSON.stringify(patch.authSession)));
+          await Promise.resolve(store.storage.removeItem(LEGACY_STORAGE_AUTH_KEY));
+        }
         if (store.e2eePassphrase) {
           patch.e2eeUnlocked = true;
           patch.hostE2eeLockedByDeviceId = {};
@@ -366,8 +321,15 @@ async function flushStorePersistence(store: MobileStoreInternals): Promise<void>
     deletedConversationIds: Array.from(store.deletedConversationIds)
   };
 
+  const { lanHostTokens, pendingProviderOutboxItems } = splitSensitivePersistenceData(
+    s.lanHosts,
+    Array.from(store.outboxItems.values())
+  );
   const secrets: PersistedMobileSecrets = {
     directCredentials: s.directCredentials,
+    ...(Object.keys(lanHostTokens).length > 0 ? { lanHostTokens } : {}),
+    ...(pendingProviderOutboxItems.length > 0 ? { pendingProviderOutboxItems } : {}),
+    ...(store.lastAccountUserId ? { lastAccountUserId: store.lastAccountUserId } : {}),
     ...(s.kdfSaltBase64 ? { kdfSaltBase64: s.kdfSaltBase64 } : {}),
     ...(s.keyFingerprint ? { keyFingerprint: s.keyFingerprint } : {}),
     ...(store.e2eePassphrase ? { e2eePassphrase: store.e2eePassphrase } : {})
@@ -380,7 +342,10 @@ async function flushStorePersistence(store: MobileStoreInternals): Promise<void>
     Promise.resolve(store.storage.setItem(STORAGE_SECRETS_KEY, JSON.stringify(secrets))),
     s.authSession
       ? Promise.resolve(store.storage.setItem(STORAGE_AUTH_KEY, JSON.stringify(s.authSession)))
-      : Promise.resolve(store.storage.removeItem(STORAGE_AUTH_KEY))
+      : Promise.all([
+          Promise.resolve(store.storage.removeItem(STORAGE_AUTH_KEY)),
+          Promise.resolve(store.storage.removeItem(LEGACY_STORAGE_AUTH_KEY))
+        ]).then(() => undefined)
   ];
 
   for (const convId of dirtyIds) {

@@ -6,7 +6,7 @@ import type { Swipeable } from 'react-native-gesture-handler';
 import {
   CheckIcon, PlatformDeviceIcon, RefreshIcon, SearchIcon
 } from '../../../components/MobileIcons';
-import type { CloudDeviceSummary } from '../../../core';
+import { isDeltaEndpointUnsupportedError, type CloudDeviceSummary } from '../../../core';
 import {
   formatDevicePlatformLabel, formatLocalizedErrorMessage, formatRelayStateLabel
 } from '../../../i18n/mobile-i18n';
@@ -74,7 +74,8 @@ export function AccountSignedInView({
       try {
         await store.pullRemoteDeltas();
         await store.pushOutboxDeltas();
-      } catch {
+      } catch (deltaErr) {
+        if (!isDeltaEndpointUnsupportedError(deltaErr)) throw deltaErr;
         await store.syncAllDomains();
       }
       await store.refreshAccountDevices().catch(() => undefined);

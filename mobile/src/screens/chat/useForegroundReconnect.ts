@@ -33,7 +33,7 @@ export function useForegroundReconnect(store: MobileStore): void {
         snap.relayState !== 'connecting'
       ) {
         try {
-          store.getRelayClient().connect(snap.serverUrl, snap.authSession.accessToken);
+          void store.connectRelayWithFreshToken();
         } catch {
           // Non-blocking: relay client manages its own reconnect state.
         }

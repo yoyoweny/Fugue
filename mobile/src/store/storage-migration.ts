@@ -8,14 +8,11 @@ import type {
 } from '@fugue/protocol';
 import {
   GENERAL_WORKSPACE_PROJECT_ID,
-  type DirectVendorSlotId,
   type FontScalePreset,
   type HapticsIntensity,
-  type LanHostRecord,
   type MobileArtifactItem,
   type MobileChatMessage,
   type MobileDiffEntry,
-  type MobileDirectCredential,
   type MobileDirectModelSpec,
   type StandaloneMobileSession,
   type SyncedSkillEntry,
@@ -25,6 +22,11 @@ import {
   type VoiceTriggerMode
 } from '../core/mobile-types';
 import { createEmptyHostCache, rebuildSessionArtifacts } from './selectors';
+import {
+  splitSensitivePersistenceData,
+  type PersistedLanHostRecord,
+  type PersistedMobileSecrets
+} from './storage-secrets';
 import type {
   HostNodeWorkspaceCache,
   LwwItemTimestampEntry,
@@ -35,24 +37,18 @@ import type {
   PendingOutboxItemIntent
 } from './types';
 
-export const STORAGE_STATE_KEY = 'fugue.mobile.state.v080';
-export const LEGACY_STORAGE_STATE_KEY = 'fugue.mobile.state.v070';
-export const STORAGE_AUTH_KEY = 'fugue.mobile.session.v080';
-export const LEGACY_STORAGE_AUTH_KEY = 'fugue.mobile.session.v070';
-export const STORAGE_SECRETS_KEY = 'fugue.mobile.secrets.v090';
-
-export const DOC_INDEX_META_PATH = 'index/sync-meta.json';
-export const DOC_INDEX_CONVERSATIONS_PATH = 'index/conversations.json';
-export const DOC_INDEX_DELETED_PATH = 'index/deleted-conversations.json';
+export {
+  LEGACY_STORAGE_AUTH_KEY,
+  LEGACY_STORAGE_STATE_KEY,
+  splitSensitivePersistenceData,
+  STORAGE_AUTH_KEY,
+  STORAGE_SECRETS_KEY,
+  STORAGE_STATE_KEY,
+  type PersistedLanHostRecord,
+  type PersistedMobileSecrets
+} from './storage-secrets';
 
 export const MAX_PERSISTED_SYNC_IDS = 4_000;
-
-export interface PersistedMobileSecrets {
-  directCredentials?: Partial<Record<DirectVendorSlotId, MobileDirectCredential>>;
-  kdfSaltBase64?: string;
-  keyFingerprint?: string;
-  e2eePassphrase?: string;
-}
 
 export interface PersistedSyncMetaDoc {
   onboardingDismissed?: boolean;
@@ -72,7 +68,7 @@ export interface PersistedSyncMetaDoc {
   syncedGeneralPreferences?: Partial<GeneralUserPreferences>;
   serverUrl?: string;
   directModels?: MobileDirectModelSpec[];
-  lanHosts?: LanHostRecord[];
+  lanHosts?: PersistedLanHostRecord[];
   globalSkills?: SyncedSkillEntry[];
   globalMemory?: string;
   globalMemoryUpdatedAt?: number;
@@ -87,6 +83,10 @@ export interface PersistedSyncMetaDoc {
   syncedLocalMessageIds?: string[];
   lastSyncedAt?: number;
 }
+
+export const DOC_INDEX_META_PATH = 'index/sync-meta.json';
+export const DOC_INDEX_CONVERSATIONS_PATH = 'index/conversations.json';
+export const DOC_INDEX_DELETED_PATH = 'index/deleted-conversations.json';
 
 export interface PersistedConversationIndexEntry {
   sessionId: string;
@@ -219,6 +219,11 @@ export async function migrateLegacyStateBlob(
     }
   }
 
+  const splitSensitive = splitSensitivePersistenceData(
+    Array.isArray(parsed.lanHosts) ? parsed.lanHosts : [],
+    Array.isArray(parsed.outboxItems) ? parsed.outboxItems : []
+  );
+
   const meta: PersistedSyncMetaDoc = {
     ...(typeof parsed.onboardingDismissed === 'boolean'
       ? { onboardingDismissed: parsed.onboardingDismissed }
@@ -243,7 +248,7 @@ export async function migrateLegacyStateBlob(
     ...(parsed.syncedGeneralPreferences ? { syncedGeneralPreferences: parsed.syncedGeneralPreferences } : {}),
     ...(parsed.serverUrl ? { serverUrl: parsed.serverUrl } : {}),
     ...(parsed.directModels ? { directModels: parsed.directModels } : {}),
-    ...(parsed.lanHosts ? { lanHosts: parsed.lanHosts } : {}),
+    ...(Array.isArray(parsed.lanHosts) ? { lanHosts: splitSensitive.sanitizedLanHosts } : {}),
     ...(parsed.globalSkills ? { globalSkills: parsed.globalSkills } : {}),
     ...(typeof parsed.globalMemory === 'string' ? { globalMemory: parsed.globalMemory } : {}),
     ...(typeof parsed.globalMemoryUpdatedAt === 'number'
@@ -254,7 +259,7 @@ export async function migrateLegacyStateBlob(
     ...(typeof parsed.clockOffsetMs === 'number' ? { clockOffsetMs: parsed.clockOffsetMs } : {}),
     ...(typeof parsed.syncCursorSeq === 'number' ? { syncCursorSeq: parsed.syncCursorSeq } : {}),
     ...(parsed.itemTimestamps ? { itemTimestamps: parsed.itemTimestamps } : {}),
-    ...(Array.isArray(parsed.outboxItems) ? { outboxItems: parsed.outboxItems } : {}),
+    ...(Array.isArray(parsed.outboxItems) ? { outboxItems: splitSensitive.sanitizedOutboxItems } : {}),
     ...(Array.isArray(parsed.outboxEvents) ? { outboxEvents: parsed.outboxEvents } : {}),
     ...(Array.isArray(parsed.seenSyncEventIds) ? { seenSyncEventIds: parsed.seenSyncEventIds } : {}),
     ...(Array.isArray(parsed.syncedLocalMessageIds)
@@ -273,6 +278,12 @@ export async function migrateLegacyStateBlob(
 
   const secrets: PersistedMobileSecrets = {
     ...(parsed.directCredentials ? { directCredentials: parsed.directCredentials } : {}),
+    ...(Object.keys(splitSensitive.lanHostTokens).length > 0
+      ? { lanHostTokens: splitSensitive.lanHostTokens }
+      : {}),
+    ...(splitSensitive.pendingProviderOutboxItems.length > 0
+      ? { pendingProviderOutboxItems: splitSensitive.pendingProviderOutboxItems }
+      : {}),
     ...(parsed.kdfSaltBase64 ? { kdfSaltBase64: parsed.kdfSaltBase64 } : {}),
     ...(parsed.keyFingerprint ? { keyFingerprint: parsed.keyFingerprint } : {}),
     ...(parsed.e2eePassphrase ? { e2eePassphrase: parsed.e2eePassphrase } : {})
@@ -314,6 +325,10 @@ export function buildMetaDocFromSnapshot(
     syncedLocalMessageIds: string[];
   }
 ): PersistedSyncMetaDoc {
+  const { sanitizedLanHosts, sanitizedOutboxItems } = splitSensitivePersistenceData(
+    s.lanHosts,
+    storeExtra.outboxItems
+  );
   return {
     onboardingDismissed: s.onboardingDismissed,
     themePreference: s.themePreference,
@@ -332,7 +347,7 @@ export function buildMetaDocFromSnapshot(
     syncedGeneralPreferences: s.syncedGeneralPreferences,
     serverUrl: s.serverUrl,
     directModels: s.directModels,
-    lanHosts: s.lanHosts,
+    lanHosts: sanitizedLanHosts,
     globalSkills: s.globalSkills,
     globalMemory: s.globalMemory,
     globalMemoryUpdatedAt: s.globalMemoryUpdatedAt,
@@ -341,7 +356,7 @@ export function buildMetaDocFromSnapshot(
     clockOffsetMs: s.clockOffsetMs,
     syncCursorSeq: s.syncCursorSeq,
     itemTimestamps: s.itemTimestamps,
-    outboxItems: storeExtra.outboxItems,
+    outboxItems: sanitizedOutboxItems,
     outboxEvents: storeExtra.outboxEvents,
     seenSyncEventIds: storeExtra.seenSyncEventIds,
     syncedLocalMessageIds: storeExtra.syncedLocalMessageIds,

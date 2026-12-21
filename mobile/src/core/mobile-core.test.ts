@@ -871,11 +871,9 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
       expect(updatedMessages).toHaveLength(2);
       expect(updatedMessages[1]?.text).toBe('Encrypted E2EE relay delta.');
 
-      // Finish run_43 before dropping connection so offline sendPrompt hits transport offline (not mid-run queue)
-      activeWs!.pushServerFrame({
-        type: 'relay.event',
-        sourceDeviceId: 'host_macbook_pro',
-        envelope: {
+      // Finish run_43 via E2EE-encrypted `relay.event` before dropping connection
+      const finishEventPayload = await encryptE2eeEnvelope<EventEnvelope>(
+        {
           projectId: 'proj_fugue',
           agentId: 'agt_claude_1',
           runId: 'run_43',
@@ -891,8 +889,28 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
               outputTokens: 64
             }
           }
-        }
+        },
+        { passphrase: relayPassphrase, deviceId: 'host_macbook_pro' }
+      );
+      const runFinishedSettled = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for encrypted run.finished')), 2000);
+        const unsub = store.subscribe(() => {
+          const st = store.getSnapshot().hostWorkspaces.host_macbook_pro?.agentsByProject.proj_fugue?.find(
+            (a) => a.agentId === 'agt_claude_1'
+          )?.lifecycleState;
+          if (st === 'WAITING') {
+            clearTimeout(timer);
+            unsub();
+            resolve();
+          }
+        });
+      });
+      activeWs!.pushServerFrame({
+        type: 'relay.event',
+        sourceDeviceId: 'host_macbook_pro',
+        encryptedPayload: finishEventPayload
       } satisfies CloudRelayFrame);
+      await runFinishedSettled;
 
       // Offline draft protection & State 3 'degraded' with resolved host display name in `lastUiError.params`
       activeWs!.dropServerSide('tunnel_offline');

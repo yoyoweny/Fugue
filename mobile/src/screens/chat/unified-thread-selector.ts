@@ -67,7 +67,7 @@ export function resolveUnifiedChatStageState(store: MobileStore, snapshot: Mobil
   const hasAnyDirectKey = Object.values(snapshot.directCredentials).some((c) => Boolean(c?.apiKey?.trim()));
   const isOfflinePocketFallback =
     (selectedHostOffline && hasAnyDirectKey) ||
-    Boolean(isPocket && boundHostId && (!boundHostReachable || activeStandalone?.executionMode === 'pocket-direct'));
+    Boolean(isPocket && boundHostId && !boundHostReachable);
 
   const defaultEngineType: MessageOriginEngineType = isPocket
     ? 'direct'
@@ -75,12 +75,17 @@ export function resolveUnifiedChatStageState(store: MobileStore, snapshot: Mobil
       ? 'direct'
       : (activeHostAgent?.engineType ?? matchingStandalone?.engineType ?? 'native');
 
+  const targetDeviceId = !isPocket ? snapshot.selectedNodeId : boundHostId;
+  const accountDeviceName = targetDeviceId
+    ? snapshot.accountDevices.find((d) => d.deviceId === targetDeviceId)?.name
+    : undefined;
   const hostDisplayName =
     activeHostDevice?.name ??
     activeLanHost?.name ??
     boundHostDevice?.name ??
     boundLanHost?.name ??
-    (!isPocket ? snapshot.selectedNodeId : boundHostId ?? '');
+    accountDeviceName ??
+    '';
 
   return {
     isPocket,

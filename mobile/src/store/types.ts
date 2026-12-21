@@ -289,6 +289,7 @@ export interface MobileStoreInternals {
   readonly nowFn: () => number;
 
   e2eePassphrase: string | undefined;
+  lastAccountUserId?: string;
   readonly derivedKeyCache: Map<string, DerivedE2eeKeyMaterial>;
   activeDirectAbortController: AbortController | null;
   cloudRelayDevices: CloudDeviceSummary[];
@@ -342,6 +343,7 @@ export interface MobileStoreInternals {
   selectRemoteAgent(deviceId: string, projectId: string, agentId: string): Promise<void>;
   createRemoteAgentOnHost(deviceId: string, params: AgentCreateRpcParams): Promise<AgentInstanceSummary>;
   setServerUrl(serverUrl: string): void;
+  connectRelayWithFreshToken(): Promise<void>;
 
   recordLocalLwwAndEnqueue(params: { itemKind: CloudSyncItemKind; itemKey: string; payload: unknown; deleted?: boolean; calibratedTsMs?: number }): LwwItemTimestampEntry;
   enqueueConversationEvent(params: { eventId: string; conversationId: string; eventType: CloudSyncConversationEventType; payload: unknown; calibratedTsMs?: number }): void;

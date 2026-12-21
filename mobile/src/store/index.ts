@@ -13,5 +13,6 @@ export {
   type SendPromptOptions,
   type SendPromptResult
 } from './types';
-export { resolveHydratedCloudServerUrl, STORAGE_AUTH_KEY, STORAGE_SECRETS_KEY, STORAGE_STATE_KEY } from './storage-hydration';
+export { LEGACY_STORAGE_AUTH_KEY, resolveHydratedCloudServerUrl, STORAGE_AUTH_KEY, STORAGE_SECRETS_KEY, STORAGE_STATE_KEY } from './storage-hydration';
+export { isDeltaEndpointUnsupportedError } from './sync-outbox-helpers';
 export { MobileStore } from './mobile-store';

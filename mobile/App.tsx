@@ -520,8 +520,10 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
 
   const latestSummaryNotice = useMemo(() => {
     const notice = computeMobileHandoffDisplay(activeMessages, locale, defaultEngineType).latestSummaryNotice;
-    return notice && notice.id !== dismissedSummaryNoticeId ? notice : null;
-  }, [activeMessages, defaultEngineType, dismissedSummaryNoticeId, locale]);
+    if (!notice || notice.id === dismissedSummaryNoticeId) return null;
+    if (!isPocket && !isOfflinePocketFallback && notice.id.endsWith(':direct')) return null;
+    return notice;
+  }, [activeMessages, defaultEngineType, dismissedSummaryNoticeId, isOfflinePocketFallback, isPocket, locale]);
 
   const pendingApprovals =
     !isPocket && activeAgentId && !isOfflinePocketFallback
@@ -683,9 +685,7 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
             draftText={activeDraft}
             isRunning={isRunning}
             isPocketMode={isPocket}
-            activeHostName={
-              hostDevice?.name ?? lanHost?.name ?? snapshot.selectedNodeId
-            }
+            activeHostName={stage.hostDisplayName || undefined}
             activeMessages={activeMessages}
             activeSwarm={activeSwarm}
             queuedPrompts={queuedPrompts}

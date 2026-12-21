@@ -25,6 +25,7 @@ export interface MobileSettingsStrings {
   settingsNavProviders: string;
   settingsNavProvidersSummary: (configuredCount: number, synced: boolean) => string;
   settingsNavSkillsMemory: string;
+  settingsManageSkillsMemory: string;
   settingsNavSkillsSummary: (enabledCount: number) => string;
   settingsNavAppearance: string;
   settingsNavLanguageVoice: string;

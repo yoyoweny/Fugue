@@ -3,6 +3,7 @@ import type {
   SyncedConversationMetaPayload
 } from '@fugue/protocol';
 import {
+  GENERAL_WORKSPACE_PROJECT_ID,
   POCKET_DIRECT_NODE_ID,
   type StandaloneMobileSession
 } from '../core/mobile-types';
@@ -93,6 +94,14 @@ export function selectStoreStandaloneSession(
 ): void {
   const matched = store.snapshot.standaloneSessions.find((s) => s.sessionId === sessionId);
   if (!matched) return;
+  if (matched.boundHostId && store.isHostReachable(matched.boundHostId)) {
+    void store.selectRemoteAgent(
+      matched.boundHostId,
+      matched.boundProjectId ?? GENERAL_WORKSPACE_PROJECT_ID,
+      matched.boundAgentId ?? matched.sessionId
+    );
+    return;
+  }
   const targetKey = `${POCKET_DIRECT_NODE_ID}:${sessionId}`;
   store.updateSnapshot({
     selectedNodeId: POCKET_DIRECT_NODE_ID,
@@ -108,6 +117,13 @@ export function deleteStoreStandaloneSession(
   store: MobileStoreInternals,
   sessionId: string
 ): void {
+  const abortingActiveDirect =
+    store.snapshot.activeStandaloneSessionId === sessionId &&
+    (Boolean(store.activeDirectAbortController) || store.snapshot.activeDirectStreaming);
+  if (abortingActiveDirect) {
+    store.activeDirectAbortController?.abort();
+    store.activeDirectAbortController = null;
+  }
   const ts = store.calibratedNowMs();
   const existing = store.snapshot.standaloneSessions.find((s) => s.sessionId === sessionId);
   const hasRemoteOrHistory = Boolean(
@@ -158,7 +174,8 @@ export function deleteStoreStandaloneSession(
       deletedConversationIds: nextDeleted,
       standaloneSessions: [fresh],
       activeStandaloneSessionId: fresh.sessionId,
-      remoteGeneratingBySessionId: nextRemoteGen
+      remoteGeneratingBySessionId: nextRemoteGen,
+      ...(abortingActiveDirect ? { activeDirectStreaming: false } : {})
     });
     return;
   }
@@ -170,7 +187,8 @@ export function deleteStoreStandaloneSession(
     deletedConversationIds: nextDeleted,
     standaloneSessions: remaining,
     activeStandaloneSessionId: nextActive,
-    remoteGeneratingBySessionId: nextRemoteGen
+    remoteGeneratingBySessionId: nextRemoteGen,
+    ...(abortingActiveDirect ? { activeDirectStreaming: false } : {})
   });
 }
 
@@ -252,6 +270,7 @@ export async function sendStorePrompt(
     if (projId && agId && fallbackModelSpec) {
       const hostAgent = (cache?.agentsByProject[projId] ?? []).find((a) => a.agentId === agId);
       if (hostAgent) {
+        await store.ensureConversationLoaded(agId);
         const existingMirror = store.snapshot.standaloneSessions.find((s) => s.sessionId === agId);
         const usableModel =
           existingMirror &&

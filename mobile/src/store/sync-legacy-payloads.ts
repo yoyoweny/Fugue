@@ -204,7 +204,13 @@ export function mergeIncomingDomainPayload(
     const byId = new Map<string, StandaloneMobileSession>();
 
     for (const local of store.snapshot.standaloneSessions) {
-      if (local.messages.length > 0 || store.snapshot.standaloneSessions.length === 1) {
+      if (store.deletedConversationIds.has(local.sessionId)) continue;
+      if (
+        local.transcriptLoaded === false ||
+        (local.messageCount ?? 0) > 0 ||
+        local.messages.length > 0 ||
+        store.snapshot.standaloneSessions.length === 1
+      ) {
         byId.set(local.sessionId, local);
       }
     }
@@ -222,13 +228,20 @@ export function mergeIncomingDomainPayload(
     }
 
     for (const remote of incomingList) {
+      if (store.deletedConversationIds.has(remote.sessionId)) continue;
       const local = byId.get(remote.sessionId);
+      const localCount = local ? Math.max(local.messages.length, local.messageCount ?? 0) : 0;
       if (
         !local ||
-        remote.messages.length > local.messages.length ||
-        (remote.messages.length === local.messages.length && remote.updatedAt > local.updatedAt)
+        remote.messages.length > localCount ||
+        (remote.messages.length === localCount && remote.updatedAt > local.updatedAt)
       ) {
-        byId.set(remote.sessionId, remote);
+        byId.set(remote.sessionId, {
+          ...remote,
+          transcriptLoaded: true,
+          messageCount: remote.messages.length
+        });
+        store.markConversationDirty(remote.sessionId);
       }
     }
 
@@ -325,7 +338,9 @@ export function buildOutboundDomainPayload(
     };
   }
 
-  const nonEmptySessions = s.standaloneSessions.filter((sess) => sess.messages.length > 0);
+  const nonEmptySessions = s.standaloneSessions.filter(
+    (sess) => !store.deletedConversationIds.has(sess.sessionId) && sess.messages.length > 0
+  );
   return {
     sessions: nonEmptySessions.map(mobileSessionToDesktopRecord),
     mobileSessions: nonEmptySessions.map((sess) => ({

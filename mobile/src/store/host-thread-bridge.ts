@@ -4,6 +4,7 @@ import type {
   AgentPlanSnapshot,
   ReasoningEffortLevel
 } from '@fugue/protocol';
+import { extractArtifactsFromMarkdown, summarizeDiffCounts } from '../core/mobile-helpers';
 import {
   GENERAL_WORKSPACE_PROJECT_ID,
   type MobileArtifactItem,
@@ -137,6 +138,30 @@ export function mirrorPocketTurnToBoundHostWorkspace(
     },
     false
   );
+}
+
+export function extractHistoryVisuals(
+  projectId: string,
+  agentId: string,
+  messages: readonly MobileChatMessage[]
+): { artifacts: MobileArtifactItem[]; diffs: MobileDiffEntry[] } {
+  const artifacts: MobileArtifactItem[] = [];
+  const diffs: MobileDiffEntry[] = [];
+  for (const msg of messages) {
+    if (msg.role === 'assistant' && msg.text) {
+      artifacts.push(...extractArtifactsFromMarkdown(msg.text, msg.id, msg.createdAt));
+    }
+    for (const step of msg.toolSteps ?? []) {
+      if (step.diffPreview && step.filePath) {
+        const counts = summarizeDiffCounts(step.diffPreview);
+        diffs.push({
+          id: `diff-${step.callId}`, projectId, agentId, filePath: step.filePath, toolName: step.toolName,
+          additions: counts.additions, deletions: counts.deletions, diffPreview: step.diffPreview, updatedAt: step.finishedAt ?? msg.createdAt
+        });
+      }
+    }
+  }
+  return { artifacts, diffs };
 }
 
 async function callHostRpc(

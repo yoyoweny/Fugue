@@ -1,32 +1,9 @@
-function extractHistoryVisuals(
-  projectId: string,
-  agentId: string,
-  messages: readonly MobileChatMessage[]
-): { artifacts: MobileArtifactItem[]; diffs: MobileDiffEntry[] } {
-  const artifacts: MobileArtifactItem[] = [];
-  const diffs: MobileDiffEntry[] = [];
-  for (const msg of messages) {
-    if (msg.role === 'assistant' && msg.text) {
-      artifacts.push(...extractArtifactsFromMarkdown(msg.text, msg.id, msg.createdAt));
-    }
-    for (const step of msg.toolSteps ?? []) {
-      if (step.diffPreview && step.filePath) {
-        const counts = summarizeDiffCounts(step.diffPreview);
-        diffs.push({
-          id: `diff-${step.callId}`, projectId, agentId, filePath: step.filePath, toolName: step.toolName,
-          additions: counts.additions, deletions: counts.deletions, diffPreview: step.diffPreview, updatedAt: step.finishedAt ?? msg.createdAt
-        });
-      }
-    }
-  }
-  return { artifacts, diffs };
-}
 import type { AcpAgentDescriptor, AgentCreateRpcParams, AgentInstanceSummary, CloudDeviceSummary, EventEnvelope, ProjectWorkspace, SwarmSessionSnapshot, WorkspaceGitDiffRpcResult } from '@fugue/protocol';
-import { buildInteractionScopedKey, extractArtifactsFromMarkdown, summarizeDiffCounts } from '../core/mobile-helpers';
-import { POCKET_DIRECT_NODE_ID, type HostNodeSummary, type LanHostRecord, type MobileArtifactItem, type MobileChatMessage, type MobileDiffEntry, type PendingToolApproval } from '../core/mobile-types';
+import { buildInteractionScopedKey } from '../core/mobile-helpers';
+import { POCKET_DIRECT_NODE_ID, type HostNodeSummary, type LanHostRecord, type MobileChatMessage, type PendingToolApproval } from '../core/mobile-types';
 import { createEmptyHostCache, sortDevicesOnlineFirst } from './selectors';
 import { attachFetchedSwarmToHostAgent, reconcileHostE2eeLocksFromPresence } from './host-refresh-guard';
-import { mirrorHostAgentToUnifiedThread } from './host-thread-bridge';
+import { extractHistoryVisuals, mirrorHostAgentToUnifiedThread } from './host-thread-bridge';
 import type { MobileStoreInternals } from './types';
 
 export function buildCombinedHostDevicesList(
@@ -66,13 +43,29 @@ export function handleStorePresenceUpdate(store: MobileStoreInternals, devices: 
   store.cloudRelayDevices = devices;
   const sortedAccountDevices = sortDevicesOnlineFirst(devices);
   const combinedHosts = store.buildCombinedHostDevices(devices, store.snapshot.lanHosts);
-  const anyCameOnline = combinedHosts.some((h) => h.online && !prevOnlineIds.has(h.deviceId));
+  const cameOnlineIds = new Set(combinedHosts.filter((h) => h.online && !prevOnlineIds.has(h.deviceId)).map((h) => h.deviceId));
+  const anyCameOnline = cameOnlineIds.size > 0;
+  const clearedSessions = anyCameOnline && store.snapshot.standaloneSessions.some(
+    (s) => s.boundHostId && cameOnlineIds.has(s.boundHostId) && s.executionMode === 'pocket-direct'
+  )
+    ? store.snapshot.standaloneSessions.map((s) =>
+        s.boundHostId && cameOnlineIds.has(s.boundHostId) && s.executionMode === 'pocket-direct'
+          ? { ...s, executionMode: 'host-relay' as const }
+          : s
+      )
+    : undefined;
   const nextWorkspaces = { ...store.snapshot.hostWorkspaces };
   for (const host of combinedHosts) {
     if (!nextWorkspaces[host.deviceId]) nextWorkspaces[host.deviceId] = createEmptyHostCache(host.deviceId);
   }
   const { nextLockedByDeviceId, shouldAutoRefreshSelected } = reconcileHostE2eeLocksFromPresence(store, devices, prevSelectedOnline);
-  store.updateSnapshot({ accountDevices: sortedAccountDevices, hostDevices: combinedHosts, hostWorkspaces: nextWorkspaces, hostE2eeLockedByDeviceId: nextLockedByDeviceId });
+  store.updateSnapshot({
+    accountDevices: sortedAccountDevices,
+    hostDevices: combinedHosts,
+    hostWorkspaces: nextWorkspaces,
+    hostE2eeLockedByDeviceId: nextLockedByDeviceId,
+    ...(clearedSessions ? { standaloneSessions: clearedSessions } : {})
+  });
   if (anyCameOnline && store.snapshot.authSession && store.e2eePassphrase && !store.snapshot.syncInFlight) {
     void store.flushAndPullDeltasBestEffort();
   }
@@ -320,6 +313,7 @@ export async function selectStoreRemoteAgent(
 
     const historyMsgs = (history.messages ?? []).map((m) => ({ ...m }));
     const { artifacts, diffs } = extractHistoryVisuals(projectId, agentId, historyMsgs);
+    await store.ensureConversationLoaded(agentId);
     const latestCache = store.snapshot.hostWorkspaces[deviceId] ?? createEmptyHostCache(deviceId);
     const activeAgent = (latestCache.agentsByProject[projectId] ?? []).find((a) => a.agentId === agentId);
     const mergedMessages = activeAgent

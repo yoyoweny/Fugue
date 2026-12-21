@@ -14,7 +14,7 @@ import {
   type SyncedSkillEntry, type WorkspaceRootState
 } from '../core/mobile-types';
 import { CloudApiClient, HostRelayClient, LanDirectClient, normalizeCloudServerUrl, type LanEndpointTarget, type MobileFetchLike } from '../core/relay';
-import { applyAuthSession, checkStoreAndroidAppUpdate, loginStoreWithEmail, loginStoreWithOAuth, logoutStore, pairStoreWithDesktopQr, refreshStoreAccountDevices, refreshStoreRelayTokenIfExpiring, revokeStoreAccountDevice } from './auth-slice';
+import { applyAuthSession, checkStoreAndroidAppUpdate, connectStoreRelayWithFreshToken, loginStoreWithEmail, loginStoreWithOAuth, logoutStore, pairStoreWithDesktopQr, refreshStoreAccountDevices, refreshStoreRelayTokenIfExpiring, revokeStoreAccountDevice } from './auth-slice';
 import { handleStoreEncryptedEventError, handleStoreHostE2eeState, maybeAutoRefreshSelectedCloudHost, resetInFlightRefreshesForDisconnect, runDedupedHostRefresh } from './host-refresh-guard';
 import { buildCombinedHostDevicesList, connectStoreLanHost, createStoreRemoteAgentOnHost, getStoreHostWorkspaceGitDiff, handleStorePresenceUpdate, listStoreHostAcpAgents, reconnectStoreLanHost, refreshStoreHostWorkspace, removeStoreLanHost, selectStoreNode, selectStoreRemoteAgent, stopStoreAllSwarmOnHost } from './hosts-slice';
 import { switchStoreThreadToHostEngine } from './host-thread-bridge';
@@ -53,6 +53,7 @@ export class MobileStore implements MobileStoreInternals {
   readonly nowFn: () => number;
 
   e2eePassphrase: string | undefined;
+  lastAccountUserId: string | undefined = undefined;
   readonly derivedKeyCache = new Map<string, DerivedE2eeKeyMaterial>();
   activeDirectAbortController: AbortController | null = null;
   cloudRelayDevices: CloudDeviceSummary[] = [];
@@ -162,11 +163,7 @@ export class MobileStore implements MobileStoreInternals {
   dismissOnboarding(dismissed = true): void {
     if (this.snapshot.onboardingDismissed !== dismissed) this.updateSnapshot({ onboardingDismissed: dismissed });
   }
-  clearUiError(): void {
-    if (this.snapshot.lastUiError !== undefined || this.snapshot.lastBannerError !== undefined) {
-      this.updateSnapshot({ lastUiError: undefined, lastBannerError: undefined }, false);
-    }
-  }
+  clearUiError(): void { if (this.snapshot.lastUiError !== undefined || this.snapshot.lastBannerError !== undefined) this.updateSnapshot({ lastUiError: undefined, lastBannerError: undefined }, false); }
   clearBannerError(): void { this.clearUiError(); }
 
   raiseUiError(code: MobileUiErrorCode, params?: Record<string, string>, targetKey?: string): MobileUiError {
@@ -200,10 +197,7 @@ export class MobileStore implements MobileStoreInternals {
   }
   recordLog(category: DiagnosticLogCategory, level: DiagnosticLogLevel, summary: string, detail?: string): void {
     const cleanEntry = createRedactedDiagnosticEntry(this.nowFn, category, level, summary, detail);
-    this.snapshot = {
-      ...this.snapshot,
-      diagnosticLogs: [...this.snapshot.diagnosticLogs, cleanEntry].slice(-MAX_DIAGNOSTIC_LOG_ENTRIES)
-    };
+    this.snapshot = { ...this.snapshot, diagnosticLogs: [...this.snapshot.diagnosticLogs, cleanEntry].slice(-MAX_DIAGNOSTIC_LOG_ENTRIES) };
   }
   exportDiagnosticsReport(): string { return exportStoreDiagnosticsReport(this); }
   resetLocalCache(): Promise<void> { return resetMobileLocalCache(this); }
@@ -234,6 +228,7 @@ export class MobileStore implements MobileStoreInternals {
 
   setPreferences(patch: MobilePreferencesPatch): void { applyStorePreferences(this, patch); }
   setServerUrl(serverUrl: string): void { updateStoreServerUrl(this, serverUrl); }
+  connectRelayWithFreshToken(): Promise<void> { return connectStoreRelayWithFreshToken(this); }
 
   getActiveTargetKey(): string { return selectActiveTargetKey(this.snapshot); }
   getActiveDraft(): string { return this.snapshot.draftsByTargetKey[this.getActiveTargetKey()] ?? ''; }
@@ -324,8 +319,20 @@ export class MobileStore implements MobileStoreInternals {
   setActiveDirectModel(modelId: string): void { setStoreActiveDirectModel(this, modelId); }
   setActiveReasoningEffort(effort: ReasoningEffortLevel): void { setStoreActiveReasoningEffort(this, effort); }
   updateStandaloneSession(sessionId: string, updater: (session: StandaloneMobileSession) => StandaloneMobileSession): void {
-    this.markConversationDirty(sessionId);
-    this.updateSnapshot({ standaloneSessions: this.snapshot.standaloneSessions.map((s) => { if (s.sessionId !== sessionId) return s; const next = updater(s); return { ...next, transcriptLoaded: true, messageCount: next.messages.length }; }) });
+    let dirtied = false;
+    const nextSessions = this.snapshot.standaloneSessions.map((s) => {
+      if (s.sessionId !== sessionId) return s;
+      const next = updater(s);
+      const stayLazy = s.transcriptLoaded === false && next.messages.length === 0;
+      if (!stayLazy) dirtied = true;
+      return {
+        ...next,
+        transcriptLoaded: !stayLazy,
+        messageCount: stayLazy ? (s.messageCount ?? next.messageCount ?? 0) : next.messages.length
+      };
+    });
+    if (dirtied) this.markConversationDirty(sessionId);
+    this.updateSnapshot({ standaloneSessions: nextSessions });
   }
 
   upsertGlobalSkill(input: { id?: string; slug?: string; name: string; description?: string; enabled?: boolean; content: string }): SyncedSkillEntry {

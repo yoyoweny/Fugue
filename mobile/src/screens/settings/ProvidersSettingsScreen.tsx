@@ -75,48 +75,6 @@ export function ProvidersSettingsScreen({
       />
 
       <View>
-        <SettingsSectionHeader title={t.settingsNavSkillsMemory} palette={palette} />
-        <SettingsGroupSurface palette={palette}>
-          <View style={styles.switchRow}>
-            <View style={styles.switchTextCol}>
-              <Text
-                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                style={[styles.switchTitle, { color: palette.inkPrimary }]}
-              >
-                {t.settingsShareCrossEngineMemory}
-              </Text>
-              <Text style={[styles.switchSub, { color: palette.inkMuted }]}>
-                {t.settingsShareCrossEngineMemorySub}
-              </Text>
-            </View>
-            <Switch
-              value={snapshot.shareCrossEngineMemory}
-              onValueChange={(next) => {
-                triggerSelectionHaptic(snapshot.hapticsEnabled);
-                store.setPreferences({ shareCrossEngineMemory: next });
-              }}
-              trackColor={{ false: palette.field, true: palette.accentTint }}
-            />
-          </View>
-          {onOpenSkillsMemory ? (
-            <>
-              <SettingsHairline palette={palette} insetLeft={52} />
-              <SettingsNavRow
-                icon={<FileDocIcon size={18} color={palette.inkSecondary} />}
-                title={t.settingsNavSkillsMemory}
-                summary={t.settingsNavSkillsSummary(enabledSkillsCount)}
-                palette={palette}
-                onPress={() => {
-                  triggerSelectionHaptic(snapshot.hapticsEnabled);
-                  onOpenSkillsMemory();
-                }}
-              />
-            </>
-          ) : null}
-        </SettingsGroupSurface>
-      </View>
-
-      <View>
         <SettingsSectionHeader title={t.settingsDirectApiModelsSection} palette={palette} />
         <SettingsGroupSurface palette={palette}>
           {DIRECT_VENDOR_CATALOG.map((vendor, index) => {
@@ -195,6 +153,49 @@ export function ProvidersSettingsScreen({
               </React.Fragment>
             );
           })}
+        </SettingsGroupSurface>
+      </View>
+
+      <View>
+        <SettingsSectionHeader title={t.settingsNavSkillsMemory} palette={palette} />
+        <SettingsGroupSurface palette={palette}>
+          <View style={styles.switchRow}>
+            <View style={styles.switchTextCol}>
+              <Text
+                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                style={[styles.switchTitle, { color: palette.inkPrimary }]}
+              >
+                {t.settingsShareCrossEngineMemory}
+              </Text>
+              <Text style={[styles.switchSub, { color: palette.inkMuted }]}>
+                {t.settingsShareCrossEngineMemorySub}
+              </Text>
+            </View>
+            <Switch
+              value={snapshot.shareCrossEngineMemory}
+              onValueChange={(next) => {
+                triggerSelectionHaptic(snapshot.hapticsEnabled);
+                store.setPreferences({ shareCrossEngineMemory: next });
+              }}
+              trackColor={{ false: palette.field, true: palette.emerald }}
+              thumbColor="#FFFFFF"
+            />
+          </View>
+          {onOpenSkillsMemory ? (
+            <>
+              <SettingsHairline palette={palette} insetLeft={52} />
+              <SettingsNavRow
+                icon={<FileDocIcon size={18} color={palette.inkSecondary} />}
+                title={t.settingsManageSkillsMemory}
+                summary={t.settingsNavSkillsSummary(enabledSkillsCount)}
+                palette={palette}
+                onPress={() => {
+                  triggerSelectionHaptic(snapshot.hapticsEnabled);
+                  onOpenSkillsMemory();
+                }}
+              />
+            </>
+          ) : null}
         </SettingsGroupSurface>
       </View>
     </ScrollView>

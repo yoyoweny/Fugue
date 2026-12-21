@@ -244,7 +244,7 @@ export async function sendStorePocketDirectPrompt(
       reasoningEffort: options?.reasoningEffort ?? session.reasoningEffort,
       signal: abortController.signal
     })) {
-      if (abortController.signal.aborted) break;
+      if (abortController.signal.aborted || store.deletedConversationIds.has(session.sessionId)) break;
       if (chunk.type === 'delta') {
         if (chunk.channel === 'thinking') {
           if (thinkingStartedAt === undefined) thinkingStartedAt = store.nowFn();
@@ -274,7 +274,7 @@ export async function sendStorePocketDirectPrompt(
       }
     }
 
-    if (!abortController.signal.aborted) {
+    if (!abortController.signal.aborted && !store.deletedConversationIds.has(session.sessionId)) {
       completedNaturally = true;
       const wallEnd = store.nowFn();
       const doneCalibratedTs = Math.max(userTs + 1, store.calibratedNowMs());
@@ -353,7 +353,7 @@ export async function sendStorePocketDirectPrompt(
       });
     }
   } catch (err) {
-    if (abortController.signal.aborted) return;
+    if (abortController.signal.aborted || store.deletedConversationIds.has(session.sessionId)) return;
     const rawDetail = err instanceof Error ? err.message : String(err);
     const errDetail = redactDiagnosticText(rawDetail);
     const code = store.classifyErrorCode(err, 'ERR_NETWORK');

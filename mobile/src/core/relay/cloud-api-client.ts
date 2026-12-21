@@ -196,11 +196,14 @@ export class CloudApiClient {
     return { ...session, serverUrl: session.serverUrl || this.serverUrl };
   }
 
-  async logout(accessToken: string, deviceId?: string): Promise<void> {
+  async logout(accessToken: string, deviceId?: string, refreshToken?: string): Promise<void> {
     await this.requestJson('/v1/auth/logout', {
       method: 'POST',
       accessToken,
-      body: deviceId ? { deviceId } : {}
+      body: {
+        ...(deviceId ? { deviceId } : {}),
+        ...(refreshToken ? { refreshToken } : {})
+      }
     });
   }
 

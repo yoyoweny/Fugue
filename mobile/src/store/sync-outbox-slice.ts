@@ -17,38 +17,20 @@ import {
 import {
   buildStoreConversationMetaPayload,
   calibrateStoreClockWithServer,
+  collectReferencedConvIds,
   enqueuePreLoginStateIntoOutbox,
   enqueueStoreConversationEvent,
   getOrDeriveStoreKeyMaterial,
+  isDeltaEndpointUnsupportedError,
+  pruneDeletedOutboxEntries,
   recordStoreLocalLwwAndEnqueue
 } from './sync-outbox-helpers';
-import { parsePlanItemKey, parseWholeCardItemKey } from './sync-state-plan';
 import type { MobileStoreInternals } from './types';
 
 const DECRYPT_YIELD_BATCH_SIZE = 8;
 
 function yieldToUiLoop(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
-}
-
-function collectReferencedConvIds(
-  items: readonly CloudSyncItemRecord[],
-  events: readonly CloudSyncEventRecord[],
-  deletedIds: ReadonlySet<string>
-): string[] {
-  const ids = new Set<string>();
-  for (const item of items) {
-    let convId: string | null = null;
-    if (item.itemKind === 'conversation_state') convId = parseWholeCardItemKey(item.itemKey);
-    else if (item.itemKind === 'conversation_plan') convId = parsePlanItemKey(item.itemKey);
-    if (convId && !deletedIds.has(convId)) ids.add(convId);
-  }
-  for (const ev of events) {
-    if (ev.eventType !== 'conversation.deleted' && !deletedIds.has(ev.conversationId)) {
-      ids.add(ev.conversationId);
-    }
-  }
-  return Array.from(ids);
 }
 
 export {
@@ -77,8 +59,11 @@ export async function pushStoreOutboxDeltas(store: MobileStoreInternals): Promis
           currentPass,
           store.snapshot.kdfSaltBase64
         );
-        const batchItems = Array.from(store.outboxItems.entries());
-        const batchEvents = [...store.outboxEvents];
+        const { batchItems, batchEvents } = pruneDeletedOutboxEntries(store);
+        if (batchItems.length === 0 && batchEvents.length === 0) {
+          store.updateSnapshot({ pendingOutboxCount: store.computeOutboxCount() }, false);
+          break;
+        }
 
         const encryptedItems: CloudSyncItemPushInput[] = [];
         for (const [, intent] of batchItems) {
@@ -294,8 +279,10 @@ export async function flushAndPullStoreDeltasBestEffort(store: MobileStoreIntern
   try {
     await pullStoreRemoteDeltas(store);
     await pushStoreOutboxDeltas(store);
-  } catch {
-    await store.syncAllDomains().catch(() => undefined);
+  } catch (err) {
+    if (isDeltaEndpointUnsupportedError(err)) {
+      await store.syncAllDomains().catch(() => undefined);
+    }
   }
 }
 
@@ -354,12 +341,15 @@ export async function unlockStoreE2eeAndSync(
         lastUiError: undefined,
         lastBannerError: undefined
       });
+      store.relayClient.sendHelloIfConnected();
       triggerPostUnlockRefreshAndFlush(store);
       trackSyncUnlocked('delta', store.nowFn() - unlockStartedAt);
 
       return { keyFingerprint: activeKeyMat.keyFingerprint, syncedDomains: [...MOBILE_CLOUD_SYNC_DOMAINS] };
     } catch (deltaErr) {
-      if (deltaErr instanceof E2eeCryptoError || usedDeltaPipeline) throw deltaErr;
+      if (deltaErr instanceof E2eeCryptoError || usedDeltaPipeline || !isDeltaEndpointUnsupportedError(deltaErr)) {
+        throw deltaErr;
+      }
       store.outboxItems.clear();
       store.outboxEvents.length = 0;
       const fallbackMat = await getOrDeriveStoreKeyMaterial(store, passphrase, store.snapshot.kdfSaltBase64);
@@ -368,6 +358,7 @@ export async function unlockStoreE2eeAndSync(
         fallbackMat.keyFingerprint
       );
       store.updateSnapshot({ hostE2eeLockedByDeviceId: {} });
+      store.relayClient.sendHelloIfConnected();
       triggerPostUnlockRefreshAndFlush(store);
       trackSyncUnlocked('legacy', store.nowFn() - unlockStartedAt);
       return {

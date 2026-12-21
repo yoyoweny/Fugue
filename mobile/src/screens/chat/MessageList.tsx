@@ -378,8 +378,8 @@ const styles = StyleSheet.create({
   remoteGenText: { fontSize: 13 },
   scrollToBottomPill: {
     position: 'absolute',
-    right: STUDIO_SPACING.xl,
-    bottom: STUDIO_SPACING.lg,
+    alignSelf: 'center',
+    bottom: 10,
     width: STUDIO_METRICS.minTouchTarget,
     height: STUDIO_METRICS.minTouchTarget,
     borderRadius: STUDIO_METRICS.minTouchTarget / 2,

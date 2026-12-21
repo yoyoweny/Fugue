@@ -6,6 +6,7 @@ import {
   type MobileChatMessage,
   type PendingToolApproval
 } from '../core/mobile-types';
+import { mirrorPocketTurnToBoundHostWorkspace } from './host-thread-bridge';
 import { generateShortId } from './selectors';
 import type { MobileStoreInternals, SendPromptOptions } from './types';
 
@@ -123,7 +124,11 @@ export async function sendStoreHostRelayPrompt(
 }
 
 export function stopStoreActiveRun(store: MobileStoreInternals): void {
-  if (store.snapshot.selectedNodeId === POCKET_DIRECT_NODE_ID) {
+  if (
+    store.snapshot.selectedNodeId === POCKET_DIRECT_NODE_ID ||
+    store.activeDirectAbortController ||
+    store.snapshot.activeDirectStreaming
+  ) {
     if (store.activeDirectAbortController) {
       store.activeDirectAbortController.abort();
       store.activeDirectAbortController = null;
@@ -146,6 +151,8 @@ export function stopStoreActiveRun(store: MobileStoreInternals): void {
         ),
         updatedAt: now
       }));
+      const latest = store.snapshot.standaloneSessions.find((s) => s.sessionId === session.sessionId);
+      if (latest) mirrorPocketTurnToBoundHostWorkspace(store, latest);
     }
     store.updateSnapshot({ activeDirectStreaming: false }, false);
     return;

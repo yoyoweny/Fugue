@@ -1,6 +1,11 @@
 import { getEngineDisplayName, isGenericEngineModelAlias } from '@fugue/client-core';
+import type { AgentEngineType, MessageOriginEngineType } from '@fugue/protocol';
 import { POCKET_DIRECT_NODE_ID, type MobileStore, type MobileStoreSnapshot } from '../core';
-import { formatCompactModelShortName, type MobileStrings } from '../i18n/mobile-i18n';
+import {
+  formatCompactModelShortName,
+  type MobileStrings,
+  type ResolvedMobileLocale
+} from '../i18n/mobile-i18n';
 
 export interface TopBarCenterViewModel {
   primaryTitle: string;
@@ -14,11 +19,48 @@ export interface TopBarCenterViewModel {
   hasBackgroundApproval: boolean;
 }
 
+function shortModelForTopBar(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'gemini-2.5-pro' || lower === 'gemini 2.5 pro') return '2.5 Pro';
+  if (lower === 'gemini-2.5-flash' || lower === 'gemini 2.5 flash') return '2.5 Flash';
+  if (lower === 'deepseek-reasoner' || lower === 'deepseek r1') return 'R1';
+  if (lower === 'deepseek-chat' || lower === 'deepseek v3.2') return 'V3.2';
+  return formatCompactModelShortName(raw);
+}
+
+export function formatTopBarEngineModelTitle(
+  engineType: MessageOriginEngineType | AgentEngineType,
+  rawModelId: string | undefined,
+  locale: ResolvedMobileLocale,
+  fallbackDisplayName?: string
+): string {
+  const zh = locale === 'zh-CN';
+  const engineName =
+    engineType === 'direct'
+      ? zh ? '随身直连' : 'Pocket Direct'
+      : engineType === 'native'
+        ? zh ? '电脑直连' : 'Fugue Native'
+        : getEngineDisplayName(engineType);
+  const rawModel = rawModelId?.trim() || fallbackDisplayName?.trim();
+  if (engineType === 'direct' || engineType === 'native') {
+    const short = shortModelForTopBar(rawModel || 'deepseek-reasoner');
+    return `${engineName} · ${short}`;
+  }
+  const compactModel =
+    rawModel && !isGenericEngineModelAlias(engineType, rawModel)
+      ? shortModelForTopBar(rawModel)
+      : '';
+  return compactModel ? `${engineName} · ${compactModel}` : engineName;
+}
+
 export function resolveTopBarCenterViewModel(
   store: MobileStore,
   snapshot: MobileStoreSnapshot,
-  t: MobileStrings
+  t: MobileStrings,
+  locale?: ResolvedMobileLocale
 ): TopBarCenterViewModel {
+  const resolvedLocale: ResolvedMobileLocale =
+    locale ?? (t.pocketDirect === '通用对话' ? 'zh-CN' : store.resolveEffectiveLocale());
   const isPocket = snapshot.selectedNodeId === POCKET_DIRECT_NODE_ID;
   const activeStandalone = store.getActiveStandaloneSession();
   const targetHostId = !isPocket ? snapshot.selectedNodeId : activeStandalone?.boundHostId;
@@ -70,8 +112,12 @@ export function resolveTopBarCenterViewModel(
     snapshot.directModels.find((m) => m.modelId === activeStandalone?.modelId) ??
     snapshot.directModels.find((m) => Boolean(snapshot.directCredentials[m.slotId]?.apiKey?.trim())) ??
     snapshot.directModels[0];
-  const directDisplayTitle =
-    formatCompactModelShortName(activeDirectSpec?.displayName?.trim() || activeStandalone?.modelId || 'DeepSeek R1');
+  const directDisplayTitle = formatTopBarEngineModelTitle(
+    'direct',
+    activeStandalone?.modelId,
+    resolvedLocale,
+    activeDirectSpec?.displayName
+  );
 
   if (isUnconfigured) {
     primaryTitle = 'Fugue';
@@ -79,17 +125,13 @@ export function resolveTopBarCenterViewModel(
   } else if (!isPocket && isOnline) {
     const engineType = activeRemoteAgent?.engineType ?? 'native';
     const rawModelId = activeRemoteAgent?.modelId;
-    if (engineType === 'native') {
-      const matched = snapshot.directModels.find((m) => m.modelId === rawModelId);
-      primaryTitle = formatCompactModelShortName(matched?.displayName?.trim() || rawModelId || 'Fugue Native');
-    } else {
-      const engineName = getEngineDisplayName(engineType);
-      const compactModel =
-        rawModelId && !isGenericEngineModelAlias(engineType, rawModelId)
-          ? formatCompactModelShortName(rawModelId)
-          : '';
-      primaryTitle = compactModel ? `${engineName} · ${compactModel}` : engineName;
-    }
+    const matchedDirect = engineType === 'native' ? snapshot.directModels.find((m) => m.modelId === rawModelId) : undefined;
+    primaryTitle = formatTopBarEngineModelTitle(
+      engineType,
+      rawModelId,
+      resolvedLocale,
+      matchedDirect?.displayName
+    );
 
     const hostName =
       hostDevice?.name ??
@@ -130,23 +172,34 @@ export function resolveTopBarCenterViewModel(
   } else if (!isPocket) {
     const engineType = activeRemoteAgent?.engineType ?? 'native';
     const rawModelId = activeRemoteAgent?.modelId;
-    if (engineType === 'native') {
-      const matched = snapshot.directModels.find((m) => m.modelId === rawModelId);
-      primaryTitle = formatCompactModelShortName(matched?.displayName?.trim() || rawModelId || 'Fugue Native');
-    } else {
-      const engineName = getEngineDisplayName(engineType);
-      const compactModel =
-        rawModelId && !isGenericEngineModelAlias(engineType, rawModelId)
-          ? formatCompactModelShortName(rawModelId)
-          : '';
-      primaryTitle = compactModel ? `${engineName} · ${compactModel}` : engineName;
-    }
+    const matchedDirect = engineType === 'native' ? snapshot.directModels.find((m) => m.modelId === rawModelId) : undefined;
+    primaryTitle = formatTopBarEngineModelTitle(
+      engineType,
+      rawModelId,
+      resolvedLocale,
+      matchedDirect?.displayName
+    );
     const isReconnecting = !lanRecord && (snapshot.relayState === 'connecting' || snapshot.relayState === 'reconnecting');
     statusDotColorKey = isReconnecting ? 'amber' : 'muted';
     statusLineText = isReconnecting ? t.topBarStatusReconnecting : t.topBarStatusOffline;
     shouldPulseDot = isReconnecting;
   } else {
-    primaryTitle = directDisplayTitle;
+    let lastAssistantOrigin: MessageOriginEngineType | undefined;
+    for (let i = (activeStandalone?.messages.length ?? 0) - 1; i >= 0; i -= 1) {
+      const m = activeStandalone?.messages[i];
+      if (m?.role === 'assistant' && m.originEngineType) {
+        lastAssistantOrigin = m.originEngineType;
+        break;
+      }
+    }
+    const standaloneEngine: MessageOriginEngineType =
+      lastAssistantOrigin ?? activeStandalone?.engineType ?? 'direct';
+    primaryTitle = formatTopBarEngineModelTitle(
+      standaloneEngine,
+      activeStandalone?.modelId,
+      resolvedLocale,
+      activeDirectSpec?.displayName
+    );
     if (remoteGenerating) {
       statusDotColorKey = 'accent';
       statusLineText = t.remoteDeviceGenerating;

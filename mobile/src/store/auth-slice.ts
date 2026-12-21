@@ -11,42 +11,31 @@ import {
   parseDesktopPairingQr,
   parseLanPairingUri
 } from '../core/relay';
+import { enqueueAtomicAccountDiskWipe, wipeStoreAccountStateInMemory } from './account-cleanup';
 import { sortDevicesOnlineFirst } from './selectors';
+import { STORAGE_AUTH_KEY } from './storage-secrets';
 import type { MobileStoreInternals } from './types';
 
 export function applyAuthSession(store: MobileStoreInternals, session: CloudAuthSession): void {
   const normalizedServer = normalizeCloudServerUrl(session.serverUrl || store.snapshot.serverUrl);
-  const prevUserId = store.snapshot.authSession?.user?.userId;
+  const prevUserId = store.snapshot.authSession?.user?.userId ?? store.lastAccountUserId;
   const switchedAccount = Boolean(prevUserId && prevUserId !== session.user.userId);
+  let resetPatch = {};
   if (switchedAccount) {
-    store.e2eePassphrase = undefined;
-    store.derivedKeyCache.clear();
-    store.outboxItems.clear();
-    store.outboxEvents.length = 0;
-    store.seenSyncEventIds.clear();
-    store.syncedLocalMessageIds.clear();
-    store.deletedConversationIds.clear();
-    store.dirtyConversationIds.clear();
+    resetPatch = wipeStoreAccountStateInMemory(store, { mode: 'account_switch' });
+    void enqueueAtomicAccountDiskWipe(store, { preserveLastAccountUserId: session.user.userId });
   }
+  store.lastAccountUserId = session.user.userId;
   store.cloudApi.setServerUrl(normalizedServer);
   store.recordLog('auth', 'info', `Signed in as ${session.user.email}`);
   store.updateSnapshot({
+    ...resetPatch,
     onboardingDismissed: true,
     serverUrl: normalizedServer,
     authSession: {
       ...session,
       serverUrl: normalizedServer
     },
-    ...(switchedAccount
-      ? {
-          e2eeUnlocked: false,
-          kdfSaltBase64: undefined,
-          keyFingerprint: undefined,
-          syncCursorSeq: 0,
-          itemTimestamps: {},
-          deletedConversationIds: []
-        }
-      : {}),
     lastUiError: undefined,
     lastBannerError: undefined
   });
@@ -214,6 +203,7 @@ export async function ensureFreshStoreAuthSession(
     const serverUrl = normalizeCloudServerUrl(refreshed.serverUrl || store.snapshot.serverUrl);
     const nextSession: CloudAuthSession = { ...refreshed, serverUrl };
     store.updateSnapshot({ authSession: nextSession });
+    await Promise.resolve(store.storage.setItem(STORAGE_AUTH_KEY, JSON.stringify(nextSession))).catch(() => undefined);
     store.relayClient.setAccessToken(nextSession.accessToken);
     if (store.relayClient.getState() === 'reconnecting') {
       store.relayClient.connect(serverUrl, nextSession.accessToken);
@@ -361,35 +351,15 @@ export async function checkStoreAndroidAppUpdate(
 export async function logoutStore(store: MobileStoreInternals): Promise<void> {
   const existing = store.snapshot.authSession;
   if (existing) {
-    await store.cloudApi.logout(existing.accessToken, store.snapshot.deviceId).catch(() => undefined);
+    await store.cloudApi
+      .logout(existing.accessToken, store.snapshot.deviceId, existing.refreshToken)
+      .catch(() => undefined);
   }
   store.relayClient.disconnect();
-  store.e2eePassphrase = undefined;
-  store.derivedKeyCache.clear();
-  store.cloudRelayDevices = [];
-  store.outboxItems.clear();
-  store.outboxEvents.length = 0;
-  store.seenSyncEventIds.clear();
-  store.syncedLocalMessageIds.clear();
-  store.deletedConversationIds.clear();
-  store.dirtyConversationIds.clear();
-  const nextHosts = store.buildCombinedHostDevices([], store.snapshot.lanHosts);
-  const nextSelected = store.isLanNode(store.snapshot.selectedNodeId)
-    ? store.snapshot.selectedNodeId
-    : POCKET_DIRECT_NODE_ID;
-
-  store.updateSnapshot({
-    authSession: null,
-    e2eeUnlocked: false,
-    kdfSaltBase64: undefined,
-    keyFingerprint: undefined,
-    syncCursorSeq: 0,
-    itemTimestamps: {},
-    deletedConversationIds: [],
-    hostE2eeLockedByDeviceId: {},
-    relayState: 'disconnected',
-    accountDevices: [],
-    hostDevices: nextHosts,
-    selectedNodeId: nextSelected
-  });
+  const prevUserId = existing?.user?.userId ?? store.lastAccountUserId;
+  store.lastAccountUserId = prevUserId;
+  const resetPatch = wipeStoreAccountStateInMemory(store, { mode: 'logout' });
+  await enqueueAtomicAccountDiskWipe(store, { preserveLastAccountUserId: prevUserId });
+  store.updateSnapshot(resetPatch, false);
+  await store.persistToStorage();
 }

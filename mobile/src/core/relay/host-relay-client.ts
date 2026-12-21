@@ -8,8 +8,8 @@ import type {
 } from '@fugue/protocol';
 import { DEFAULT_CLOUD_SERVER_URL, MOBILE_APP_VERSION } from '../mobile-types';
 import {
-  dispatchEncryptedRelayEvent,
-  resolveEncryptedRelayRpcResponse,
+  handleInboundRelayEvent,
+  handleInboundRelayRpcResponse,
   type PendingRelayRpc
 } from './relay-e2ee';
 import type { HostRelayClientOptions, RelayConnectionState, WebSocketFactory, WebSocketLike } from './types';
@@ -33,6 +33,7 @@ export class HostRelayClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private requestCounter = 0;
   private readonly pendingRpcs = new Map<string, PendingRelayRpc>();
+  private readonly hostE2eeByDeviceId = new Map<string, boolean>();
   private devices: CloudDeviceSummary[] = [];
 
   constructor(options: HostRelayClientOptions) {
@@ -59,6 +60,26 @@ export class HostRelayClient {
 
   setAccessToken(accessToken: string | undefined): void {
     this.accessToken = accessToken;
+  }
+
+  sendHelloIfConnected(): void {
+    if (this.socket && this.socket.readyState === WS_READY_OPEN) {
+      this.sendHelloFrame();
+    }
+  }
+
+  private sendHelloFrame(): void {
+    this.sendFrame({
+      type: 'relay.hello',
+      deviceId: this.options.deviceId,
+      name: this.options.deviceName,
+      platform: this.options.platform,
+      isHostNode: false,
+      activeRunCount: 0,
+      engines: [],
+      appVersion: this.options.appVersion ?? MOBILE_APP_VERSION,
+      e2eeEnabled: Boolean(this.options.getE2eePassphrase?.())
+    });
   }
 
   disconnect(): void {
@@ -123,17 +144,7 @@ export class HostRelayClient {
     ws.onopen = () => {
       if (this.socket !== ws) return;
       this.reconnectAttempt = 0;
-      this.sendFrame({
-        type: 'relay.hello',
-        deviceId: this.options.deviceId,
-        name: this.options.deviceName,
-        platform: this.options.platform,
-        isHostNode: false,
-        activeRunCount: 0,
-        engines: [],
-        appVersion: this.options.appVersion ?? MOBILE_APP_VERSION,
-        e2eeEnabled: Boolean(this.options.getE2eePassphrase?.())
-      });
+      this.sendHelloFrame();
       this.setState('connected');
     };
 
@@ -219,52 +230,37 @@ export class HostRelayClient {
       }
       case 'relay.presence': {
         this.devices = frame.devices;
+        this.hostE2eeByDeviceId.clear();
+        for (const dev of frame.devices) {
+          if (typeof dev.e2eeEnabled === 'boolean') {
+            this.hostE2eeByDeviceId.set(dev.deviceId, dev.e2eeEnabled);
+          }
+        }
         this.options.onPresenceUpdate?.(frame.devices);
         return;
       }
       case 'relay.rpc_response': {
         if (frame.targetDeviceId && frame.targetDeviceId !== this.options.deviceId) return;
         if (typeof frame.e2eeEnabled === 'boolean' && frame.sourceDeviceId) {
+          this.hostE2eeByDeviceId.set(frame.sourceDeviceId, frame.e2eeEnabled);
           this.options.onHostE2eeState?.(frame.sourceDeviceId, frame.e2eeEnabled);
         }
         const pending = this.pendingRpcs.get(frame.requestId);
         if (!pending) return;
         this.pendingRpcs.delete(frame.requestId);
         clearTimeout(pending.timer);
-        if (frame.encryptedPayload && frame.result === undefined) {
-          void resolveEncryptedRelayRpcResponse(
-            frame,
-            frame.encryptedPayload,
-            pending,
-            this.options.getE2eePassphrase,
-            this.options.resolveE2eeKey
-          );
-          return;
-        }
-        if (!frame.ok) {
-          pending.reject(new Error(frame.error?.message || `Remote RPC ${pending.method} failed`));
-          return;
-        }
-        pending.resolve(frame.result);
+        handleInboundRelayRpcResponse(frame, pending, this.options.getE2eePassphrase, this.options.resolveE2eeKey);
         return;
       }
       case 'relay.event': {
         if (frame.sourceDeviceId === this.options.deviceId) return;
         if (frame.targetDeviceId && frame.targetDeviceId !== this.options.deviceId) return;
-        if (frame.envelope !== undefined) {
-          this.options.onRemoteEvent?.(frame.sourceDeviceId, frame.envelope);
-          return;
-        }
-        if (frame.encryptedPayload) {
-          void dispatchEncryptedRelayEvent(
-            frame.sourceDeviceId,
-            frame.encryptedPayload,
-            this.options.getE2eePassphrase,
-            this.options.onRemoteEvent,
-            this.options.onEncryptedEventError,
-            this.options.resolveE2eeKey
-          );
-        }
+        handleInboundRelayEvent(frame, this.hostE2eeByDeviceId.get(frame.sourceDeviceId) === true, {
+          getPassphrase: this.options.getE2eePassphrase,
+          resolveE2eeKey: this.options.resolveE2eeKey,
+          onRemoteEvent: this.options.onRemoteEvent,
+          onEncryptedEventError: this.options.onEncryptedEventError
+        });
         return;
       }
       default:
@@ -292,23 +288,27 @@ export class HostRelayClient {
     this.requestCounter += 1;
     const requestId = `mob-rpc-${Date.now()}-${this.requestCounter}`;
     const passphrase = this.options.getE2eePassphrase?.();
+    if (
+      this.options.encryptOutboundRpc &&
+      !passphrase &&
+      this.hostE2eeByDeviceId.get(targetDeviceId) === true &&
+      method !== 'project.list'
+    ) {
+      throw new Error('E2EE_REQUIRED: unlock sync passphrase before sending RPC to an E2EE-enabled host');
+    }
     const shouldEncrypt = Boolean(this.options.encryptOutboundRpc && passphrase);
     const cachedSalt = this.options.getE2eeKdfSalt?.();
     const cachedKey =
       shouldEncrypt && passphrase && cachedSalt && this.options.resolveE2eeKey
         ? await this.options.resolveE2eeKey(passphrase, cachedSalt)
         : undefined;
-    const encryptedPayload =
-      shouldEncrypt && passphrase
-        ? await encryptE2eeEnvelope(
-            { method, params: params ?? {} },
-            {
-              passphrase,
-              deviceId: this.options.deviceId,
-              ...(cachedKey ? { kdfSaltBase64: cachedKey.kdfSaltBase64, cachedKey } : {})
-            }
-          )
-        : undefined;
+    const encryptedPayload = shouldEncrypt && passphrase
+      ? await encryptE2eeEnvelope({ method, params: params ?? {} }, {
+          passphrase,
+          deviceId: this.options.deviceId,
+          ...(cachedKey ? { kdfSaltBase64: cachedKey.kdfSaltBase64, cachedKey } : {})
+        })
+      : undefined;
     const effectiveTimeout = timeoutMs ?? this.options.rpcTimeoutMs ?? 15_000;
 
     return new Promise<TResult>((resolve, reject) => {
@@ -321,7 +321,8 @@ export class HostRelayClient {
         reject,
         timer,
         targetDeviceId,
-        method
+        method,
+        encrypted: shouldEncrypt
       });
       try {
         this.sendFrame({

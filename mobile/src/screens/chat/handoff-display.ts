@@ -111,6 +111,7 @@ export function computeMobileHandoffDisplay(
     }
 
     if (engineChanged && engineType) {
+      latestSummaryNotice = null;
       const anchorId = messages[i - 1]?.role === 'user' ? messages[i - 1]!.id : msg.id;
       const engineName = formatLocalizedEngineName(engineType, zh);
       const label = zh

@@ -171,6 +171,10 @@ export function applyDecryptedLwwItemToStore(
   if (record.itemKind === 'conversation_meta' && resolvedConvId) {
     const meta = rawPayload as Partial<SyncedConversationMetaPayload> | undefined;
     const convId = meta?.conversationId?.trim() || resolvedConvId;
+    if (store.deletedConversationIds.has(convId)) {
+      store.recordLog('sync', 'info', `Skipped conversation_meta:${convId} (deleted in payload id)`);
+      return;
+    }
     const nextRemoteGen = { ...store.snapshot.remoteGeneratingBySessionId };
 
     if (record.deleted || meta?.archived) {

@@ -156,9 +156,9 @@ export function MobileComposer({
     ? t.composerChoiceCustomPlaceholder
     : isRunning
       ? t.composerRunningSteerOrQueue
-      : isPocketMode
+      : isPocketMode || Boolean(offlinePocketBannerText) || !activeHostName
         ? t.composerIdleGeneral
-        : t.composerIdleHost(activeHostName || 'Host');
+        : t.composerIdleHost(activeHostName);
   const resolvedBottomPadding = ui.keyboardVisible ? STUDIO_SPACING.md : Math.max(16, bottomInset + 6);
   const isMultilineOrAttached = hasAttachments || draftText.includes('\n') || draftText.length > 36;
 

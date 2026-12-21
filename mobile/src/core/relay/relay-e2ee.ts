@@ -7,6 +7,7 @@ export interface PendingRelayRpc {
   timer: ReturnType<typeof setTimeout>;
   targetDeviceId: string;
   method: string;
+  encrypted: boolean;
 }
 
 export type RelayE2eeKeyResolver = (
@@ -90,4 +91,59 @@ export async function dispatchEncryptedRelayEvent(
       err instanceof Error ? err : new Error(String(err))
     );
   }
+}
+
+export function handleInboundRelayRpcResponse(
+  frame: Extract<CloudRelayFrame, { type: 'relay.rpc_response' }>,
+  pending: PendingRelayRpc,
+  getPassphrase?: () => string | undefined,
+  resolveE2eeKey?: RelayE2eeKeyResolver
+): void {
+  if (frame.encryptedPayload) {
+    void resolveEncryptedRelayRpcResponse(frame, frame.encryptedPayload, pending, getPassphrase, resolveE2eeKey);
+    return;
+  }
+  if (!frame.ok) {
+    pending.reject(new Error(frame.error?.message || `Remote RPC ${pending.method} failed`));
+    return;
+  }
+  if (pending.encrypted) {
+    pending.reject(new Error('E2EE_REQUIRED: remote host returned an unencrypted response to an encrypted request'));
+    return;
+  }
+  pending.resolve(frame.result);
+}
+
+export function handleInboundRelayEvent(
+  frame: Extract<CloudRelayFrame, { type: 'relay.event' }>,
+  sourceDeclaresE2ee: boolean,
+  options: {
+    getPassphrase?: () => string | undefined;
+    resolveE2eeKey?: RelayE2eeKeyResolver;
+    onRemoteEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void;
+    onEncryptedEventError?: (sourceDeviceId: string, reason: 'locked' | 'decrypt_failed', error?: Error) => void;
+  }
+): void {
+  if (frame.encryptedPayload) {
+    void dispatchEncryptedRelayEvent(
+      frame.sourceDeviceId,
+      frame.encryptedPayload,
+      options.getPassphrase,
+      options.onRemoteEvent,
+      options.onEncryptedEventError,
+      options.resolveE2eeKey
+    );
+    return;
+  }
+  if (frame.envelope === undefined) return;
+  const unlocked = Boolean(options.getPassphrase?.());
+  if (unlocked || sourceDeclaresE2ee) {
+    options.onEncryptedEventError?.(
+      frame.sourceDeviceId,
+      unlocked ? 'decrypt_failed' : 'locked',
+      new Error('E2EE_REQUIRED: rejected unencrypted relay event')
+    );
+    return;
+  }
+  options.onRemoteEvent?.(frame.sourceDeviceId, frame.envelope);
 }

@@ -12,7 +12,16 @@ import { triggerSelectionHaptic } from '../../utils/native-bridge';
 import { CheckIcon, ChevronRightIcon, PlusIcon, SparkleEngineIcon } from '../MobileIcons';
 import type { MobileAcpEngineItem } from './acp-switcher-model';
 import { LocalAgentAccordionList } from './LocalAgentAccordionList';
-import { modelEngineStyles as styles } from './model-engine-styles';
+import { EFFORT_LEVELS, modelEngineStyles as styles } from './model-engine-styles';
+
+function effortChipLabel(effort: ReasoningEffortLevel, t: MobileStrings): string {
+  switch (effort) {
+    case 'low': return t.effortShortLow;
+    case 'high': return t.effortShortHigh;
+    case 'max': return t.effortShortMax;
+    default: return t.effortShortMedium;
+  }
+}
 
 export interface ConfiguredVendorGroup {
   slotId: DirectVendorSlotId;
@@ -36,6 +45,7 @@ export interface ModelsEnginesTabProps {
   activeDirectModelId?: string;
   onSelectAcpAgentModel: (agent: MobileAcpEngineItem, modelId?: string, effort?: ReasoningEffortLevel) => void;
   onSelectDirectModel: (modelId: string) => void;
+  onSelectDirectEffort?: (effort: ReasoningEffortLevel) => void;
   onOpenQuickProvider?: () => void;
   onOpenConfigureProviders: (slot?: DirectVendorSlotId) => void;
   onClose: () => void;
@@ -62,6 +72,7 @@ export function ModelsEnginesTab({
   activeDirectModelId,
   onSelectAcpAgentModel,
   onSelectDirectModel,
+  onSelectDirectEffort,
   onOpenQuickProvider,
   onOpenConfigureProviders,
   onClose
@@ -105,56 +116,104 @@ export function ModelsEnginesTab({
           {group.models.map((model) => {
             const isActive = isPocket && model.modelId === activeDirectModelId;
             return (
-              <Pressable
+              <View
                 key={model.modelId}
-                onPress={() => {
-                  triggerSelectionHaptic(hapticsEnabled);
-                  onSelectDirectModel(model.modelId);
-                  onClose();
+                style={{
+                  borderRadius: 10,
+                  backgroundColor: isActive ? palette.elevated : 'transparent',
+                  overflow: 'hidden'
                 }}
-                style={({ pressed }) => [
-                  styles.modelRow,
-                  { backgroundColor: isActive || pressed ? palette.elevated : 'transparent' }
-                ]}
               >
-                <SparkleEngineIcon
-                  size={15}
-                  color={isActive ? palette.inkPrimary : palette.inkMuted}
-                />
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.modelName,
-                    { color: palette.inkPrimary, fontWeight: isActive ? '600' : '500' }
+                <Pressable
+                  onPress={() => {
+                    triggerSelectionHaptic(hapticsEnabled);
+                    onSelectDirectModel(model.modelId);
+                    onClose();
+                  }}
+                  style={({ pressed }) => [
+                    styles.modelRow,
+                    { backgroundColor: pressed ? palette.field : 'transparent' }
                   ]}
                 >
-                  {model.displayName}
-                </Text>
+                  <SparkleEngineIcon
+                    size={15}
+                    color={isActive ? palette.inkPrimary : palette.inkMuted}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.modelName,
+                      { color: palette.inkPrimary, fontWeight: isActive ? '600' : '500' }
+                    ]}
+                  >
+                    {model.displayName}
+                  </Text>
 
-                {model.supportsVision ? (
-                  <View style={[styles.capabilityTag, { backgroundColor: palette.field }]}>
-                    <Text
-                      maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                      style={[styles.capabilityTagText, { color: palette.inkSecondary }]}
-                    >
-                      {t.modelCapabilityVision}
-                    </Text>
+                  {model.supportsVision ? (
+                    <View style={[styles.capabilityTag, { backgroundColor: palette.field }]}>
+                      <Text
+                        maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                        style={[styles.capabilityTagText, { color: palette.inkSecondary }]}
+                      >
+                        {t.modelCapabilityVision}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  {model.supportsThinking ? (
+                    <View style={[styles.capabilityTag, { backgroundColor: palette.field }]}>
+                      <Text
+                        maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                        style={[styles.capabilityTagText, { color: palette.inkSecondary }]}
+                      >
+                        {t.modelCapabilityReasoning}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  {isActive ? <CheckIcon size={17} color={palette.emerald} /> : null}
+                </Pressable>
+                {isActive && model.supportsThinking && onSelectDirectEffort ? (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                      paddingHorizontal: 12,
+                      paddingTop: 6,
+                      paddingBottom: 10,
+                      borderTopWidth: 0.5,
+                      borderTopColor: palette.hairline
+                    }}
+                  >
+                    {EFFORT_LEVELS.map((eff) => {
+                      const effSelected = currentEffort === eff || (currentEffort === 'default' && eff === 'medium');
+                      return (
+                        <Pressable
+                          key={eff}
+                          hitSlop={4}
+                          onPress={() => onSelectDirectEffort(eff)}
+                          style={{
+                            minHeight: 30,
+                            paddingHorizontal: 10,
+                            borderRadius: 999,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            backgroundColor: effSelected ? palette.ctaBg : palette.field
+                          }}
+                        >
+                          <Text
+                            maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                            style={{ fontSize: 11.5, fontWeight: '600', color: effSelected ? palette.ctaFg : palette.inkSecondary }}
+                          >
+                            {effortChipLabel(eff, t)}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
                   </View>
                 ) : null}
-
-                {model.supportsThinking ? (
-                  <View style={[styles.capabilityTag, { backgroundColor: palette.field }]}>
-                    <Text
-                      maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                      style={[styles.capabilityTagText, { color: palette.inkSecondary }]}
-                    >
-                      {t.modelCapabilityReasoning}
-                    </Text>
-                  </View>
-                ) : null}
-
-                {isActive ? <CheckIcon size={17} color={palette.emerald} /> : null}
-              </Pressable>
+              </View>
             );
           })}
         </View>

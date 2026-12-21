@@ -104,6 +104,7 @@ describe('Phase U5 — ACP Switcher Order, Handoff Dividers & Unified Stage Sele
     const offlineStage = resolveUnifiedChatStageState(store, store.getSnapshot());
     const offlineVm = resolveTopBarCenterViewModel(store, store.getSnapshot(), t);
     expect(offlineStage.isOfflinePocketFallback).toBe(true);
+    expect(offlineVm.primaryTitle).toBe('随身直连 · R1');
     expect(offlineVm.statusLineText).toBe(t.pocketDirect);
 
     // Host toggles relay off (drops from hostDevices while relay stays connected and name stays in accountDevices)
@@ -117,25 +118,54 @@ describe('Phase U5 — ACP Switcher Order, Handoff Dividers & Unified Stage Sele
     const relayDisabledStage = resolveUnifiedChatStageState(store, store.getSnapshot());
     const relayDisabledVm = resolveTopBarCenterViewModel(store, store.getSnapshot(), t);
     expect(relayDisabledStage.isOfflinePocketFallback).toBe(true);
+    expect(relayDisabledStage.hostDisplayName).toBe('MacBook Pro');
+    expect(relayDisabledVm.primaryTitle).toBe('随身直连 · R1');
     expect(relayDisabledVm.statusLineText).toBe(t.pocketDirect);
+
+    // When neither hostDevices nor accountDevices has a friendly name, hostDisplayName stays '' (never raw dev_... ID)
+    store.updateSnapshot({ accountDevices: [] });
+    expect(resolveUnifiedChatStageState(store, store.getSnapshot()).hostDisplayName).toBe('');
+    store.updateSnapshot({
+      accountDevices: [{ deviceId: 'mac_host', name: 'MacBook Pro', platform: 'macos', isHostNode: false, online: true, lastSeenAt: 5200, activeRunCount: 0, engines: [] }]
+    });
+
+    // Gemini CLI compact title format
+    store.updateSnapshot({
+      hostDevices: [{ deviceId: 'mac_host', name: 'MacBook Pro', platform: 'macos', isHostNode: true, online: true, lastSeenAt: 5300, activeRunCount: 0, engines: [] }],
+      hostWorkspaces: {
+        ...store.getSnapshot().hostWorkspaces,
+        mac_host: {
+          ...store.getSnapshot().hostWorkspaces.mac_host!,
+          agentsByProject: { 'proj-general': [{ agentId: 'conv_1', projectId: 'proj-general', displayName: 'Gemini Session', engineType: 'acp:gemini', modelId: 'gemini-2.5-pro', isolationMode: 'shared_tree', lifecycleState: 'WAITING', createdAt: 1000 }] }
+        }
+      }
+    });
+    expect(resolveTopBarCenterViewModel(store, store.getSnapshot(), t).primaryTitle).toBe('Gemini CLI · 2.5 Pro');
   });
 
-  it('localizes Pocket Direct and Fugue Native origin attribution and divider labels in zh-CN', () => {
+  it('localizes Pocket Direct & Fugue Native labels, and clears stale direct summary notice upon converging to native host', () => {
     const msgs: MobileChatMessage[] = [
       { id: 'u1', projectId: 'p', agentId: 'a', runId: 'r1', role: 'user', turn: 1, text: 'Host turn', createdAt: 100 },
       { id: 'a1', projectId: 'p', agentId: 'a', runId: 'r1', role: 'assistant', turn: 1, text: 'Done on host', originEngineType: 'acp:codex', originModelId: 'gpt-5.3-codex', createdAt: 110 },
       { id: 'u2', projectId: 'p', agentId: 'a', runId: 'r2', role: 'user', turn: 2, text: 'Offline turn', createdAt: 120 },
-      { id: 'a2', projectId: 'p', agentId: 'a', runId: 'r2', role: 'assistant', turn: 2, text: 'Pocket reply', originEngineType: 'direct', originModelId: 'deepseek-reasoner', handoffSummary: { syncedTurnCount: 1, fromEngineType: 'acp:codex', fromModelId: 'gpt-5.3-codex', handoffMode: 'full_projection' }, createdAt: 130 },
+      { id: 'a2', projectId: 'p', agentId: 'a', runId: 'r2', role: 'assistant', turn: 2, text: 'Pocket reply', originEngineType: 'direct', originModelId: 'deepseek-reasoner', handoffSummary: { syncedTurnCount: 1, fromEngineType: 'acp:codex', fromModelId: 'gpt-5.3-codex', handoffMode: 'full_projection' }, createdAt: 130 }
+    ];
+    const offlineDisp = computeMobileHandoffDisplay(msgs, 'zh-CN');
+    expect(offlineDisp.dividerBeforeMsgId.get('u2')?.label).toContain('随身直连');
+    expect(offlineDisp.dividerBeforeMsgId.get('u2')?.label).not.toContain('Direct API');
+    expect(offlineDisp.attributionLabelByMsgId.get('a2')).toBe('随身直连 · DeepSeek R1');
+    expect(offlineDisp.latestSummaryNotice?.text).toContain('随身直连');
+
+    // Once host converges with T14 (`native`), stale direct summary notice clears automatically
+    const convergedMsgs: MobileChatMessage[] = [
+      ...msgs,
       { id: 'u3', projectId: 'p', agentId: 'a', runId: 'r3', role: 'user', turn: 3, text: 'Native converged', createdAt: 140 },
       { id: 'a3', projectId: 'p', agentId: 'a', runId: 'r3', role: 'assistant', turn: 3, text: 'Mac reply', originEngineType: 'native', originModelId: 'deepseek-reasoner', createdAt: 150 }
     ];
-    const disp = computeMobileHandoffDisplay(msgs, 'zh-CN');
-    expect(disp.dividerBeforeMsgId.get('u2')?.label).toContain('随身直连');
-    expect(disp.dividerBeforeMsgId.get('u2')?.label).not.toContain('Direct API');
-    expect(disp.attributionLabelByMsgId.get('a2')).toBe('随身直连 · DeepSeek R1');
-    expect(disp.latestSummaryNotice?.text).toContain('随身直连');
-    expect(disp.dividerBeforeMsgId.get('u3')?.label).toContain('电脑直连');
-    expect(disp.dividerBeforeMsgId.get('u3')?.label).not.toContain('Direct API');
-    expect(disp.attributionLabelByMsgId.get('a3')).toBe('电脑直连 · DeepSeek R1');
+    const convergedDisp = computeMobileHandoffDisplay(convergedMsgs, 'zh-CN');
+    expect(convergedDisp.dividerBeforeMsgId.get('u3')?.label).toContain('电脑直连');
+    expect(convergedDisp.dividerBeforeMsgId.get('u3')?.label).not.toContain('Direct API');
+    expect(convergedDisp.attributionLabelByMsgId.get('a3')).toBe('电脑直连 · DeepSeek R1');
+    expect(convergedDisp.latestSummaryNotice).toBeNull();
   });
 });

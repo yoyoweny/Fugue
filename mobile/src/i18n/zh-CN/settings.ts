@@ -32,6 +32,7 @@ export const ZH_CN_SETTINGS: MobileSettingsStrings = {
         : `已添加 ${n} 个`
       : '未添加',
   settingsNavSkillsMemory: '技能与记忆',
+  settingsManageSkillsMemory: '管理技能与记忆',
   settingsNavSkillsSummary: (n) => `${n} 个已启用`,
   settingsNavAppearance: '外观与语言',
   settingsNavLanguageVoice: '语音与通知',

@@ -22,6 +22,68 @@ export async function calibrateStoreClockWithServer(
   return { serverTimeMs: sample.serverTimeMs, clockOffsetMs, rttMs: sample.rttMs };
 }
 
+export function resolveLwwConversationId(
+  itemKind: CloudSyncItemKind,
+  itemKey: string
+): string | null {
+  if (itemKind === 'conversation_meta') return itemKey.trim() || null;
+  if (itemKind === 'conversation_state' && itemKey.startsWith('card:')) {
+    return itemKey.slice('card:'.length).trim() || null;
+  }
+  if (itemKind === 'conversation_plan' && itemKey.startsWith('plan:')) {
+    return itemKey.slice('plan:'.length).trim() || null;
+  }
+  return null;
+}
+
+export function isDeltaEndpointUnsupportedError(err: unknown): boolean {
+  if (typeof err === 'object' && err !== null && [404, 405, 501].includes((err as { status?: number }).status ?? 0)) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /failed\s*\(\s*(404|405|501)\b/i.test(msg);
+}
+
+export function collectReferencedConvIds(
+  items: readonly { itemKind: CloudSyncItemKind; itemKey: string }[],
+  events: readonly { eventType: string; conversationId: string }[],
+  deletedIds: ReadonlySet<string>
+): string[] {
+  const ids = new Set<string>();
+  for (const item of items) {
+    const convId = resolveLwwConversationId(item.itemKind, item.itemKey);
+    if (convId && !deletedIds.has(convId)) ids.add(convId);
+  }
+  for (const ev of events) {
+    if (ev.eventType !== 'conversation.deleted' && !deletedIds.has(ev.conversationId)) {
+      ids.add(ev.conversationId);
+    }
+  }
+  return Array.from(ids);
+}
+
+export function pruneDeletedOutboxEntries(store: MobileStoreInternals): {
+  batchItems: Array<[string, import('./types').PendingOutboxItemIntent]>;
+  batchEvents: import('./types').PendingOutboxEventIntent[];
+} {
+  const batchItems: Array<[string, import('./types').PendingOutboxItemIntent]> = [];
+  for (const [k, intent] of store.outboxItems.entries()) {
+    const cid = resolveLwwConversationId(intent.itemKind, intent.itemKey);
+    if (!intent.deleted && cid && store.deletedConversationIds.has(cid)) {
+      store.outboxItems.delete(k);
+    } else {
+      batchItems.push([k, intent]);
+    }
+  }
+  for (let i = store.outboxEvents.length - 1; i >= 0; i -= 1) {
+    const ev = store.outboxEvents[i]!;
+    if (ev.eventType !== 'conversation.deleted' && store.deletedConversationIds.has(ev.conversationId)) {
+      store.outboxEvents.splice(i, 1);
+    }
+  }
+  return { batchItems, batchEvents: [...store.outboxEvents] };
+}
+
 export function recordStoreLocalLwwAndEnqueue(
   store: MobileStoreInternals,
   params: {
@@ -35,6 +97,10 @@ export function recordStoreLocalLwwAndEnqueue(
   const ts = params.calibratedTsMs ?? store.calibratedNowMs();
   const deviceId = store.snapshot.deviceId;
   const compositeKey = `${params.itemKind}:${params.itemKey}`;
+  const convId = resolveLwwConversationId(params.itemKind, params.itemKey);
+  if (!params.deleted && convId && store.deletedConversationIds.has(convId)) {
+    return store.snapshot.itemTimestamps[compositeKey] ?? { ts, deviceId };
+  }
   const entry: LwwItemTimestampEntry = { ts, deviceId };
 
   store.outboxItems.set(compositeKey, {
@@ -68,6 +134,9 @@ export function enqueueStoreConversationEvent(
     calibratedTsMs?: number;
   }
 ): void {
+  if (params.eventType !== 'conversation.deleted' && store.deletedConversationIds.has(params.conversationId)) {
+    return;
+  }
   if (store.seenSyncEventIds.has(params.eventId)) return;
   store.seenSyncEventIds.add(params.eventId);
   const ts = params.calibratedTsMs ?? store.calibratedNowMs();

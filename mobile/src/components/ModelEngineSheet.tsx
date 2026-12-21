@@ -11,8 +11,7 @@ import { AndroidSafeModal } from './AndroidSafeModal';
 import type {
   DirectVendorSlotId,
   MobileStore,
-  MobileStoreSnapshot,
-  ReasoningEffortLevel
+  MobileStoreSnapshot
 } from '../core';
 import type { MobileStrings, ResolvedMobileLocale } from '../i18n/mobile-i18n';
 import {
@@ -23,10 +22,7 @@ import {
 import { triggerSelectionHaptic } from '../utils/native-bridge';
 import { CloseIcon } from './MobileIcons';
 import { ComputersTab } from './model-engine/ComputersTab';
-import {
-  EFFORT_LEVELS,
-  modelEngineStyles as styles
-} from './model-engine/model-engine-styles';
+import { modelEngineStyles as styles } from './model-engine/model-engine-styles';
 import { ModelsEnginesTab } from './model-engine/ModelsEnginesTab';
 import { useModelEngineController } from './model-engine/useModelEngineController';
 
@@ -42,24 +38,6 @@ export interface ModelEngineSheetProps {
   onOpenQuickProvider?: () => void;
   onOpenConnectHost?: (initialTab?: 'qr' | 'lan') => void;
   onOpenSwitchHost?: () => void;
-}
-
-function resolveEffortShortLabel(
-  eff: ReasoningEffortLevel,
-  t: MobileStrings
-): string {
-  switch (eff) {
-    case 'low':
-      return t.effortShortLow;
-    case 'medium':
-      return t.effortShortMedium;
-    case 'high':
-      return t.effortShortHigh;
-    case 'max':
-      return t.effortShortMax;
-    default:
-      return eff;
-  }
 }
 
 /**
@@ -181,44 +159,6 @@ export function ModelEngineSheet({
             </View>
           </View>
 
-          {ctrl.showReasoningBar ? (
-            <View style={styles.effortBlock}>
-              <Text
-                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                style={[styles.effortCaption, { color: palette.inkMuted }]}
-              >
-                {t.effortLabel}
-              </Text>
-              <View style={[styles.segmentedTrack, { backgroundColor: palette.field }]}>
-                {EFFORT_LEVELS.map((eff) => {
-                  const selected =
-                    ctrl.currentEffort === eff ||
-                    (ctrl.currentEffort === 'default' && eff === 'medium');
-                  return (
-                    <Pressable
-                      key={eff}
-                      onPress={() => ctrl.handleSelectEffort(eff)}
-                      style={[
-                        styles.segmentBtn,
-                        { backgroundColor: selected ? palette.ctaBg : 'transparent' }
-                      ]}
-                    >
-                      <Text
-                        maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                        style={[
-                          styles.segmentText,
-                          { color: selected ? palette.ctaFg : palette.inkSecondary }
-                        ]}
-                      >
-                        {resolveEffortShortLabel(eff, t)}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          ) : null}
-
           <ScrollView
             style={styles.scroll}
             contentContainerStyle={styles.scrollContent}
@@ -244,6 +184,7 @@ export function ModelEngineSheet({
                   void ctrl.handleSelectAcpAgentModel(agent, modelId, effort)
                 }
                 onSelectDirectModel={ctrl.handleSelectDirectModel}
+                onSelectDirectEffort={ctrl.handleSelectEffort}
                 onOpenQuickProvider={onOpenQuickProvider}
                 onOpenConfigureProviders={onOpenConfigureProviders}
                 onClose={onClose}

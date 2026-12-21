@@ -70,7 +70,13 @@ export function LocalAgentAccordionList({
         const isExpanded = expandedEngine === agent.engineType;
 
         return (
-          <View key={agent.engineType}>
+          <View
+            key={agent.engineType}
+            style={[
+              styles.agentGroup,
+              { backgroundColor: isCurrent || isExpanded ? palette.elevated : 'transparent' }
+            ]}
+          >
             <Pressable
               disabled={isBusy}
               hitSlop={4}
@@ -89,7 +95,7 @@ export function LocalAgentAccordionList({
               style={({ pressed }) => [
                 styles.row,
                 {
-                  backgroundColor: isCurrent || isExpanded || pressed ? palette.elevated : 'transparent',
+                  backgroundColor: pressed ? palette.field : 'transparent',
                   opacity: !hostOnline ? 0.52 : isBusy ? 0.6 : 1
                 }
               ]}
@@ -127,7 +133,7 @@ export function LocalAgentAccordionList({
             </Pressable>
 
             {isExpanded && agent.authRequired ? (
-              <View style={[styles.accordionBody, { backgroundColor: palette.field }]}>
+              <View style={[styles.accordionBody, { borderTopColor: palette.hairline }]}>
                 <Text style={[styles.authHintText, { color: palette.inkSecondary }]}>
                   {t.agentGoLoginHint(agent.displayName)}
                 </Text>
@@ -135,7 +141,7 @@ export function LocalAgentAccordionList({
             ) : null}
 
             {isExpanded && hostOnline && agent.ready && !agent.authRequired ? (
-              <View style={[styles.accordionBody, { backgroundColor: palette.field }]}>
+              <View style={[styles.accordionBody, { borderTopColor: palette.hairline }]}>
                 {agent.models.length > 0 ? (
                   <View style={styles.pillWrap}>
                     {agent.models.map((m) => {
@@ -148,7 +154,7 @@ export function LocalAgentAccordionList({
                             triggerSelectionHaptic(hapticsEnabled);
                             onSelectAgentAndModel(agent, m.modelId, currentEffort);
                           }}
-                          style={[styles.subPill, { backgroundColor: activeModel ? palette.ctaBg : palette.elevated }]}
+                          style={[styles.subPill, { backgroundColor: activeModel ? palette.ctaBg : palette.field }]}
                         >
                           <Text maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier} style={[styles.subPillText, { color: activeModel ? palette.ctaFg : palette.inkPrimary }]}>
                             {m.label}
@@ -167,9 +173,9 @@ export function LocalAgentAccordionList({
                         hitSlop={4}
                         onPress={() => {
                           triggerSelectionHaptic(hapticsEnabled);
-                          onSelectAgentAndModel(agent, agent.defaultModel, eff);
+                          onSelectAgentAndModel(agent, isCurrent && activeModelId ? activeModelId : agent.defaultModel, eff);
                         }}
-                        style={[styles.effortPill, { backgroundColor: selected ? palette.ctaBg : palette.elevated }]}
+                        style={[styles.effortPill, { backgroundColor: selected ? palette.ctaBg : palette.field }]}
                       >
                         <Text maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier} style={[styles.effortPillText, { color: selected ? palette.ctaFg : palette.inkSecondary }]}>
                           {effortLabel(eff, t)}
@@ -198,9 +204,10 @@ const styles = StyleSheet.create({
   dot: { width: 6, height: 6, borderRadius: 3 },
   hostTagText: { fontSize: 11.5, fontWeight: '500' },
   row: {
-    flexDirection: 'row', alignItems: 'center', minHeight: 50,
-    paddingHorizontal: STUDIO_SPACING.lg, borderRadius: STUDIO_METRICS.radiusSm, gap: STUDIO_SPACING.md
+    flexDirection: 'row', alignItems: 'center', minHeight: 46,
+    paddingHorizontal: STUDIO_SPACING.lg, gap: STUDIO_SPACING.md
   },
+  agentGroup: { borderRadius: STUDIO_METRICS.radiusSm, overflow: 'hidden' },
   textCol: { flex: 1, minWidth: 0, gap: 1 },
   agentTitle: { fontSize: 14.5 },
   agentSub: { fontSize: 11.5 },
@@ -212,8 +219,8 @@ const styles = StyleSheet.create({
   loginBadgeText: { fontSize: 11.5, fontWeight: '600' },
   statusMuted: { fontSize: 11.5 },
   accordionBody: {
-    marginHorizontal: STUDIO_SPACING.lg, marginBottom: STUDIO_SPACING.xs,
-    padding: STUDIO_SPACING.md, borderRadius: STUDIO_METRICS.radiusSm, gap: STUDIO_SPACING.sm
+    paddingHorizontal: STUDIO_SPACING.lg, paddingTop: STUDIO_SPACING.sm, paddingBottom: STUDIO_SPACING.md,
+    borderTopWidth: StyleSheet.hairlineWidth, gap: STUDIO_SPACING.sm
   },
   authHintText: { fontSize: 12.5, lineHeight: 17 },
   pillWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },

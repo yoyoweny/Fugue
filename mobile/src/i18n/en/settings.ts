@@ -28,6 +28,7 @@ export const EN_US_SETTINGS: MobileSettingsStrings = {
   settingsNavProvidersSummary: (n, synced) =>
     n > 0 ? (synced ? `${n} added · Synced` : `${n} added`) : 'None',
   settingsNavSkillsMemory: 'Skills & Memory',
+  settingsManageSkillsMemory: 'Manage Skills & Memory',
   settingsNavSkillsSummary: (n) => `${n} enabled`,
   settingsNavAppearance: 'Appearance & Language',
   settingsNavLanguageVoice: 'Voice & Notifications',
