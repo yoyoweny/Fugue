@@ -2,7 +2,9 @@
 
 # Fugue
 
-**A transparent, zero-black-box AI Agent Harness, cross-platform workbench (`Desktop · Mobile · Cloud E2EE Relay`), and multi-project, multi-agent orchestration runtime (`v0.8.0`).**
+**A transparent, zero-black-box AI Agent Harness, cross-platform workbench (`Desktop · Mobile · Cloud E2EE Relay`), and multi-project, multi-agent orchestration runtime (`v0.8.4`).**
+
+[Website & Downloads](https://fugue.ravokitor.com) · [Privacy Policy](https://fugue.ravokitor.com/privacy.html) · [Terms of Service](https://fugue.ravokitor.com/terms.html) · [Apache-2.0 License](./LICENSE)
 
 Fugue is engineered from first principles—without black-box agent frameworks—to unify heterogeneous LLM providers (OpenAI, Anthropic, Google Gemini, DeepSeek, Qwen, MiniMax, GLM, and custom OpenAI-compatible endpoints) alongside local ACP CLI engines (`Claude Code`, `Codex`, `Gemini CLI`, `DSH CLI`, `OpenCode`) across desktop, mobile (`Fugue Go`), and optional end-to-end encrypted cloud sync.
 
@@ -33,3 +35,11 @@ Fugue is engineered from first principles—without black-box agent frameworks�
 | **Engineering Backlog** | [docs/BACKLOG.md](./docs/BACKLOG.md) | [docs/BACKLOG.zh-CN.md](./docs/BACKLOG.zh-CN.md) |
 | **Collaboration & Security Guidelines** | [AGENTS.md](./AGENTS.md) | [AGENTS.zh-CN.md](./AGENTS.zh-CN.md) |
 | **Remote Build & Release Details** | [docs/CONTRIBUTING.md](./docs/CONTRIBUTING.md) | [docs/CONTRIBUTING.zh-CN.md](./docs/CONTRIBUTING.zh-CN.md) |
+
+---
+
+## Website, Downloads & License
+
+* **Website & Downloads**: [https://fugue.ravokitor.com](https://fugue.ravokitor.com)
+* **Privacy Policy & Terms**: [Privacy Policy](https://fugue.ravokitor.com/privacy.html) · [Terms of Service](https://fugue.ravokitor.com/terms.html)
+* **License**: Licensed under the **Apache License, Version 2.0** — see [LICENSE](./LICENSE) for details.

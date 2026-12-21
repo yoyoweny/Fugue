@@ -2,7 +2,7 @@
   "expo": {
     "name": "Fugue Go",
     "slug": "fugue-go",
-    "version": "0.8.3",
+    "version": "0.8.4",
     "orientation": "default",
     "userInterfaceStyle": "automatic",
     "scheme": "fugue",
@@ -16,7 +16,7 @@
     "backgroundColor": "#111214",
     "ios": {
       "bundleIdentifier": "dev.fugue.go",
-      "buildNumber": "11",
+      "buildNumber": "12",
       "supportsTablet": true,
       "usesAppleSignIn": true,
       "infoPlist": {
@@ -35,7 +35,7 @@
     },
     "android": {
       "package": "dev.fugue.go",
-      "versionCode": 11,
+      "versionCode": 12,
       "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
@@ -91,10 +91,11 @@
             "com.vivo.voicerecognition"
           ]
         }
-      ]
+      ],
+      "./plugins/withAndroidReleaseSigning"
     ],
     "extra": {
-      "defaultCloudUrl": "https://cloud.fugue.app",
+      "defaultCloudUrl": "https://fugue-cloud.ravokitor.com",
       "eas": {
         "projectId": "00000000-0000-4000-8000-000000000700"
       }

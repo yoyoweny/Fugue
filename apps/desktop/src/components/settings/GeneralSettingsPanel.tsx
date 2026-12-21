@@ -9,6 +9,7 @@ import {
 import type { EffectiveLocale, LocalePreference } from '../../i18n';
 import type { AppUpdateState } from '../../services/updater-client';
 import type { SendShortcutPreference, ThemePreference } from '../../state/workbench-store';
+import { LegalComplianceLinks } from '../account-sync/AccountComplianceFooter';
 import { AppearanceSection } from './general/AppearanceSection';
 import { ConversationSection } from './general/ConversationSection';
 import { DiagnosticsSection } from './general/DiagnosticsSection';
@@ -104,6 +105,10 @@ export function GeneralSettingsPanel({
         onExportDiagnosticsBundle={onExportDiagnosticsBundle}
         onError={onError}
       />
+
+      <div className="border-t border-[var(--edge-whisper)] pt-4">
+        <LegalComplianceLinks locale={locale} />
+      </div>
     </div>
   );
 }

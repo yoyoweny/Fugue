@@ -4,6 +4,7 @@ import type {
   CloudCompleteOAuthRpcResult,
   CloudConnectionStatus,
   CloudCreatePairTokenRpcResult,
+  CloudDeleteAccountRpcResult,
   CloudDeviceSummary,
   CloudLogoutRpcResult,
   CloudRequestEmailCodeRpcParams,
@@ -348,6 +349,22 @@ export class CloudAuthClient {
     };
   }
 
+  private async clearLocalAccountState(): Promise<void> {
+    this.loginAttemptSeq += 1;
+    const epoch = this.deps.bumpAuthEpoch
+      ? this.deps.bumpAuthEpoch()
+      : (this.deps.getAuthEpoch?.() ?? 0);
+    this.deps.onLogoutReset();
+    this.deps.setLastError(undefined);
+    const canCommit = () =>
+      !this.deps.isClosed?.() &&
+      (!this.deps.getAuthEpoch || this.deps.getAuthEpoch() === epoch);
+    await Promise.all([
+      this.deps.providerVault.clearCloudSession({ shouldProceed: canCommit }).catch(() => undefined),
+      this.deps.stateStore.resetAccountSyncState({ shouldProceed: canCommit }).catch(() => undefined)
+    ]);
+  }
+
   async logout(): Promise<CloudLogoutRpcResult> {
     if (this.deps.isClosed?.()) {
       return { status: await this.deps.buildStatusSnapshot() };
@@ -358,23 +375,8 @@ export class CloudAuthClient {
         `VAULT_${vaultState.toUpperCase()}: Local provider vault is ${vaultState}; cannot clear cloud session.`
       );
     }
-    this.loginAttemptSeq += 1;
     const existing = this.deps.httpClient.safeGetCloudSession();
-    const logoutEpoch = this.deps.bumpAuthEpoch
-      ? this.deps.bumpAuthEpoch()
-      : (this.deps.getAuthEpoch?.() ?? 0);
-    this.deps.onLogoutReset();
-    this.deps.setLastError(undefined);
-    const canCommitLogout = () =>
-      !this.deps.isClosed?.() &&
-      (!this.deps.getAuthEpoch || this.deps.getAuthEpoch() === logoutEpoch);
-    const clearVaultP = this.deps.providerVault
-      .clearCloudSession({ shouldProceed: canCommitLogout })
-      .catch(() => undefined);
-    const resetStateP = this.deps.stateStore
-      .resetAccountSyncState({ shouldProceed: canCommitLogout })
-      .catch(() => undefined);
-    await Promise.all([clearVaultP, resetStateP]);
+    await this.clearLocalAccountState();
     if (existing && !this.deps.isClosed?.()) {
       await this.deps.httpClient
         .requestJson<unknown>({
@@ -389,7 +391,32 @@ export class CloudAuthClient {
         })
         .catch(() => undefined);
     }
+    return { status: await this.deps.buildStatusSnapshot() };
+  }
+
+  async deleteAccount(): Promise<CloudDeleteAccountRpcResult> {
+    this.assertOpen();
+    const vaultState = this.deps.providerVault.getVaultState();
+    if (vaultState === 'locked' || vaultState === 'corrupt') {
+      throw new OrchestratorValidationError(
+        `VAULT_${vaultState.toUpperCase()}: Local provider vault is ${vaultState}; cannot delete cloud account.`
+      );
+    }
+    const existing = this.deps.httpClient.safeGetCloudSession();
+    if (!existing) {
+      throw new OrchestratorValidationError(
+        'CLOUD_UNAUTHENTICATED: Sign in to Fugue Cloud before deleting your account.'
+      );
+    }
+    await this.deps.httpClient.requestJson<unknown>({
+      serverUrl: existing.serverUrl,
+      path: '/v1/account',
+      method: 'DELETE',
+      authenticated: true
+    });
+    await this.clearLocalAccountState();
     return {
+      ok: true,
       status: await this.deps.buildStatusSnapshot()
     };
   }

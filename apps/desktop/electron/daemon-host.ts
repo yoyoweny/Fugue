@@ -270,7 +270,7 @@ export class ElectronDaemonHost {
       FUGUE_DAEMON_PORT: '0',
       FUGUE_DATA_DIR: dataDir,
       FUGUE_ALLOWED_ORIGINS: buildAllowedOrigins(),
-      FUGUE_APP_VERSION: app.getVersion() || '0.8.3'
+      FUGUE_APP_VERSION: app.getVersion() || '0.8.4'
     };
 
     if (vaultKey) {

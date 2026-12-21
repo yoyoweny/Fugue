@@ -2,6 +2,7 @@ import type {
   CloudCompleteOAuthRpcParams,
   CloudCompleteOAuthRpcResult,
   CloudCreatePairTokenRpcResult,
+  CloudDeleteAccountRpcResult,
   CloudGetStatusRpcResult,
   CloudLogoutRpcResult,
   CloudProxyRemoteRpcParams,
@@ -66,6 +67,10 @@ export function createCloudApi(call: DaemonRpcCaller) {
 
     logoutCloud(signal?: AbortSignal): Promise<CloudLogoutRpcResult> {
       return call('cloud.logout', undefined, signal);
+    },
+
+    deleteCloudAccount(signal?: AbortSignal): Promise<CloudDeleteAccountRpcResult> {
+      return call('cloud.deleteAccount', undefined, signal);
     },
 
     unlockCloudSync(

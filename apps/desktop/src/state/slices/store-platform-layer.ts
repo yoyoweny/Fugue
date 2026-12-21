@@ -258,6 +258,9 @@ export class WorkbenchStorePlatformLayer extends WorkbenchStoreWorkspaceLayer {
   logoutCloud(): Promise<CloudConnectionStatus> {
     return cloudSlice.logoutCloud(this.ctx);
   }
+  deleteCloudAccount(): Promise<CloudConnectionStatus> {
+    return cloudSlice.deleteCloudAccount(this.ctx);
+  }
   unlockCloudSync(passphrase: string): Promise<CloudUnlockSyncRpcResult> {
     return cloudSlice.unlockCloudSync(this.ctx, passphrase);
   }

@@ -297,7 +297,7 @@ EOF
     \$dir = '${WIN_BUILD_DIR}' -replace '/', '\\'
     Set-Location \$dir
     \$env:ELECTRON_SKIP_BINARY_DOWNLOAD = '1'
-    \$env:FUGUE_CLOUD_SERVER_URL = '${FUGUE_CLOUD_SERVER_URL:-}'
+    \$env:FUGUE_CLOUD_SERVER_URL = '${FUGUE_CLOUD_SERVER_URL:-https://fugue-cloud.ravokitor.com}'
     if ('${has_overlay}' -eq '1') {
       \$env:FUGUE_BUILD_OVERLAY_DIR = Join-Path \$env:TEMP 'fugue-build-overlay'
       \$env:FUGUE_TELEMETRY_ENDPOINT = '${FUGUE_TELEMETRY_ENDPOINT:-}'
@@ -373,7 +373,48 @@ cmd_build_android() {
     \$env:ANDROID_HOME = [Environment]::GetEnvironmentVariable('ANDROID_HOME', 'Machine')
     \$env:ANDROID_SDK_ROOT = \$env:ANDROID_HOME
     \$env:CI = '1'
-    \$env:EXPO_PUBLIC_FUGUE_CLOUD_SERVER_URL = '${FUGUE_CLOUD_SERVER_URL:-}'
+    \$env:EXPO_PUBLIC_FUGUE_CLOUD_SERVER_URL = '${FUGUE_CLOUD_SERVER_URL:-https://fugue-cloud.ravokitor.com}'
+    \$signingKeys = @(
+      'FUGUE_ANDROID_STORE_FILE',
+      'FUGUE_ANDROID_STORE_PASSWORD',
+      'FUGUE_ANDROID_KEY_ALIAS',
+      'FUGUE_ANDROID_KEY_PASSWORD'
+    )
+    foreach (\$k in \$signingKeys) {
+      Remove-Item ('Env:' + \$k) -ErrorAction SilentlyContinue
+    }
+    \$signingEnvPath = 'C:\BuildTools\fugue-signing\android-signing.env'
+    \$useReleaseSigning = \$false
+    if (Test-Path \$signingEnvPath) {
+      foreach (\$rawLine in (Get-Content -Path \$signingEnvPath -Encoding UTF8)) {
+        \$line = \$rawLine.Trim()
+        if ((-not \$line) -or \$line.StartsWith('#')) { continue }
+        \$eqIdx = \$line.IndexOf('=')
+        if (\$eqIdx -le 0) { continue }
+        \$k = \$line.Substring(0, \$eqIdx).Trim()
+        \$v = \$line.Substring(\$eqIdx + 1).Trim()
+        if (\$v.Length -ge 2) {
+          if ((\$v.StartsWith([char]34) -and \$v.EndsWith([char]34)) -or (\$v.StartsWith([char]39) -and \$v.EndsWith([char]39))) {
+            \$v = \$v.Substring(1, \$v.Length - 2)
+          }
+        }
+        if (\$signingKeys -contains \$k) {
+          [Environment]::SetEnvironmentVariable(\$k, \$v, 'Process')
+        }
+      }
+      foreach (\$k in \$signingKeys) {
+        if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable(\$k, 'Process'))) {
+          throw (\"[pve-win] Missing required key \" + \$k + \" in \" + \$signingEnvPath)
+        }
+      }
+      if (-not (Test-Path \$env:FUGUE_ANDROID_STORE_FILE)) {
+        throw (\"[pve-win] Configured Android keystore not found: \" + \$env:FUGUE_ANDROID_STORE_FILE)
+      }
+      \$useReleaseSigning = \$true
+      Write-Output (\"[pve-win] Loaded Android release signing config from \" + \$signingEnvPath + \" (alias=\" + \$env:FUGUE_ANDROID_KEY_ALIAS + \")\")
+    } else {
+      Write-Output (\"[pve-win] No Android release signing config at \" + \$signingEnvPath + \"; building with debug signing.\")
+    }
     if ('${has_overlay}' -eq '1') {
       \$env:FUGUE_BUILD_OVERLAY_DIR = Join-Path \$env:TEMP 'fugue-build-overlay'
       \$env:FUGUE_TELEMETRY_ENDPOINT = '${FUGUE_TELEMETRY_ENDPOINT:-}'
@@ -430,6 +471,35 @@ cmd_build_android() {
     Push-Location 'android'
     & .\gradlew.bat assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a; Check-Exit 'gradlew assembleRelease'
     Pop-Location
+    if (\$useReleaseSigning) {
+      \$apkOut = 'android\app\build\outputs\apk\release\app-release.apk'
+      if (-not (Test-Path \$apkOut)) {
+        throw (\"[pve-win] Expected release APK missing: \" + \$apkOut)
+      }
+      \$apksigner = Get-ChildItem -Path (Join-Path \$env:ANDROID_HOME 'build-tools') -Filter 'apksigner.bat' -Recurse -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending |
+        Select-Object -First 1
+      if (-not \$apksigner) {
+        throw (\"[pve-win] apksigner.bat not found under \" + \$env:ANDROID_HOME + \"\build-tools; cannot verify release APK signature.\")
+      }
+      Write-Output (\"[pve-win] Verifying Android release APK signature via \" + \$apksigner.FullName + \" ...\")
+      \$prevEap = \$ErrorActionPreference
+      \$ErrorActionPreference = 'Continue'
+      \$sigLines = & \$apksigner.FullName verify --print-certs \$apkOut 2>&1
+      \$sigExit = \$LASTEXITCODE
+      \$ErrorActionPreference = \$prevEap
+      \$sigText = (\$sigLines | Out-String)
+      if (\$sigExit -ne 0) {
+        throw (\"[pve-win] apksigner verify failed (exit \" + \$sigExit + \"): \" + \$sigText)
+      }
+      if (\$sigText -match 'CN=Android Debug') {
+        throw (\"[pve-win] Release APK is signed with Android Debug certificate; aborting!\" + [Environment]::NewLine + \$sigText)
+      }
+      if (\$sigText -notmatch 'Signer #1 certificate DN:') {
+        throw (\"[pve-win] apksigner output missing signer certificate DN; aborting!\" + [Environment]::NewLine + \$sigText)
+      }
+      Write-Output \$sigText.Trim()
+    }
     \$ovCleanup = Join-Path \$env:TEMP 'fugue-build-overlay'
     if (Test-Path \$ovCleanup) { Remove-Item -Recurse -Force \$ovCleanup }
   "
@@ -481,7 +551,7 @@ cmd_build_ios() {
     export LC_ALL=en_US.UTF-8
     export CI=1
     export NODE_BINARY=\"\$(command -v node)\"
-    export EXPO_PUBLIC_FUGUE_CLOUD_SERVER_URL='${FUGUE_CLOUD_SERVER_URL:-}'
+    export EXPO_PUBLIC_FUGUE_CLOUD_SERVER_URL='${FUGUE_CLOUD_SERVER_URL:-https://fugue-cloud.ravokitor.com}'
     if [[ '${has_overlay}' == '1' ]]; then
       export FUGUE_BUILD_OVERLAY_DIR=\"\$HOME/.fugue-build-overlay\"
       export FUGUE_TELEMETRY_ENDPOINT='${FUGUE_TELEMETRY_ENDPOINT:-}'
@@ -632,7 +702,7 @@ cmd_build_mac() {
       set +a
     fi
     cd '${MAC_BUILD_DIR}'
-    export FUGUE_CLOUD_SERVER_URL='${FUGUE_CLOUD_SERVER_URL:-}'
+    export FUGUE_CLOUD_SERVER_URL='${FUGUE_CLOUD_SERVER_URL:-https://fugue-cloud.ravokitor.com}'
     if [[ '${has_overlay}' == '1' ]]; then
       export FUGUE_BUILD_OVERLAY_DIR=\"\$HOME/.fugue-build-overlay\"
       export FUGUE_TELEMETRY_ENDPOINT='${FUGUE_TELEMETRY_ENDPOINT:-}'

@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { CheckCircle, WarningCircle } from '@phosphor-icons/react';
 import { getMessages } from '../i18n';
+import { AccountComplianceFooter } from './account-sync/AccountComplianceFooter';
 import { DevicesSection } from './account-sync/DevicesSection';
 import { getVisibleOAuthProviders, resolveAccountSyncPlatform } from './account-sync/helpers';
 import { SignedInSyncView } from './account-sync/SignedInSyncView';
@@ -139,6 +140,18 @@ export function AccountSyncDialog(props: AccountSyncDialogProps) {
           />
         </>
       )}
+
+      <AccountComplianceFooter
+        locale={locale}
+        m={m}
+        isSignedIn={ctrl.isSignedIn}
+        hasDeleteAccount={Boolean(props.onDeleteAccount)}
+        confirmDeleteOpen={ctrl.confirmDeleteAccount}
+        deletingAccount={ctrl.deletingAccount}
+        onRequestDeleteConfirm={() => ctrl.setConfirmDeleteAccount(true)}
+        onCancelDeleteConfirm={() => ctrl.setConfirmDeleteAccount(false)}
+        onConfirmDeleteAccount={() => void ctrl.handleDeleteAccount()}
+      />
     </div>
   );
 

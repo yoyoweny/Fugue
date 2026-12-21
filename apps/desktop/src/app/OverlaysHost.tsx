@@ -272,6 +272,7 @@ export function OverlaysHost({
             onStartOAuth={(params) => store.startCloudOAuth(params)}
             onCompleteOAuth={(params) => store.completeCloudOAuth(params)}
             onLogout={() => store.logoutCloud()}
+            onDeleteAccount={() => store.deleteCloudAccount()}
             onUnlockSync={({ passphrase }) => store.unlockCloudSync(passphrase)}
             onSyncNow={() => store.syncCloudNow()}
             onSetHostRelay={(params) => store.setCloudHostRelay(params)}

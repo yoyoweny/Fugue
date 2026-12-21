@@ -359,7 +359,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
             accessToken: 'jwt_access_demo',
             refreshToken: 'jwt_refresh_demo',
             expiresAt: Date.now() + 3_600_000,
-            serverUrl: 'https://cloud.fugue.app',
+            serverUrl: 'https://fugue-cloud.ravokitor.com',
             user: {
               userId: 'usr_founder',
               email: 'founder@fugue.app',
@@ -521,7 +521,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
         accessToken: 'tok_live',
         refreshToken: 'ref_live',
         expiresAt: Date.now() + 7_200_000,
-        serverUrl: 'https://cloud.fugue.app',
+        serverUrl: 'https://fugue-cloud.ravokitor.com',
         user: {
           userId: 'u_1',
           email: 'dev@fugue.app',
@@ -928,11 +928,11 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
       expect(ALL_CLOUD_SYNC_ITEM_KINDS).toContain('conversation_meta');
 
       expect(
-        toRelayWebSocketUrl('https://cloud.fugue.app/', {
+        toRelayWebSocketUrl('https://fugue-cloud.ravokitor.com/', {
           deviceId: 'mob_1',
           accessToken: 'jwt_1'
         })
-      ).toBe('wss://cloud.fugue.app/v1/relay?deviceId=mob_1&token=jwt_1');
+      ).toBe('wss://fugue-cloud.ravokitor.com/v1/relay?deviceId=mob_1&token=jwt_1');
 
       expect(computeReconnectDelayMs(0, 800, 20_000)).toBe(800);
       expect(computeReconnectDelayMs(1, 800, 20_000)).toBe(1_600);
@@ -1088,7 +1088,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
         accessToken: 'jwt_v08',
         refreshToken: 'ref_v08',
         expiresAt: serverClockMs + 3_600_000,
-        serverUrl: 'https://cloud.fugue.app',
+        serverUrl: 'https://fugue-cloud.ravokitor.com',
         user: {
           userId: 'usr_v08',
           email: 'v08@fugue.app',
@@ -1715,7 +1715,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
         accessToken: 'jwt_devices',
         refreshToken: 'ref_devices',
         expiresAt: Date.now() + 3_600_000,
-        serverUrl: 'https://cloud.fugue.app',
+        serverUrl: 'https://fugue-cloud.ravokitor.com',
         user: {
           userId: 'u_7',
           email: 'multi@fugue.app',
@@ -1756,7 +1756,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
       const secretPrefixKey = `${'s' + 'k'}-liveDemoSecret99887766`;
       expect(
         redactDiagnosticText(
-          `GET wss://cloud.fugue.app/v1/relay?token=jwt_query_999 Authorization: Bearer bearer_tok_888 {"apiKey":"json_secret_777"} ${secretPrefixKey}`
+          `GET wss://fugue-cloud.ravokitor.com/v1/relay?token=jwt_query_999 Authorization: Bearer bearer_tok_888 {"apiKey":"json_secret_777"} ${secretPrefixKey}`
         )
       ).not.toContain('jwt_query_999');
 
@@ -1885,7 +1885,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
 
   describe('7. Cloud Server URL Normalization & Silent Hydration Placeholder Upgrade', () => {
     it('normalizes http/https/ws/wss/IPv4/localhost cloud URLs and silently upgrades persisted placeholder URLs on hydrateFromStorage', async () => {
-      expect(PLACEHOLDER_CLOUD_SERVER_URL).toBe('https://cloud.fugue.app');
+      expect(PLACEHOLDER_CLOUD_SERVER_URL).toBe('https://fugue-cloud.ravokitor.com');
       expect(normalizeCloudServerUrl('http://10.0.0.8:8787/')).toBe('http://10.0.0.8:8787');
       expect(normalizeCloudServerUrl('ws://10.0.0.8:8787///')).toBe('http://10.0.0.8:8787');
       expect(normalizeCloudServerUrl('10.0.0.8:8787')).toBe('http://10.0.0.8:8787');
@@ -1917,7 +1917,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
 
       // Pure helper upgrade rules
       expect(
-        resolveHydratedCloudServerUrl('https://cloud.fugue.app/', 'http://10.0.0.8:8787/')
+        resolveHydratedCloudServerUrl('https://fugue-cloud.ravokitor.com/', 'http://10.0.0.8:8787/')
       ).toBe('http://10.0.0.8:8787');
       expect(
         resolveHydratedCloudServerUrl(
@@ -1931,7 +1931,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
       storage.setItem(
         'fugue.mobile.state.v080',
         JSON.stringify({
-          serverUrl: 'https://cloud.fugue.app',
+          serverUrl: 'https://fugue-cloud.ravokitor.com',
           themeTint: 'mist'
         })
       );
@@ -1941,7 +1941,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
           accessToken: 'jwt_legacy_saved',
           refreshToken: 'ref_legacy_saved',
           expiresAt: Date.now() + 3_600_000,
-          serverUrl: 'https://cloud.fugue.app',
+          serverUrl: 'https://fugue-cloud.ravokitor.com',
           user: {
             userId: 'usr_up',
             email: 'upgrade@fugue.app',
@@ -2117,7 +2117,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
               accessToken: 'jwt_5c',
               refreshToken: 'ref_5c',
               expiresAt: Date.now() + 3_600_000,
-              serverUrl: 'https://cloud.fugue.app',
+              serverUrl: 'https://fugue-cloud.ravokitor.com',
               user: { userId: 'u_5c', email: '5c@fugue.test', displayName: '5C', providers: ['email'], createdAt: 1 }
             });
           }
@@ -2167,7 +2167,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
         return methods;
       };
 
-      await store.pairWithDesktopQr('fugue://pair?server=https%3A%2F%2Fcloud.fugue.app&token=tok_5c&deviceId=host_5c');
+      await store.pairWithDesktopQr('fugue://pair?server=https%3A%2F%2Ffugue-cloud.ravokitor.com&token=tok_5c&deviceId=host_5c');
       expect(redeemBody?.deviceId).toBe('mob_android_5c');
       expect(redeemBody?.platform).toBe('android');
 
@@ -2197,7 +2197,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
 
       historyMsgText = 'Reconnected catchup reply';
       ws1.dropServerSide('drop');
-      store.getRelayClient().connect('https://cloud.fugue.app', 'jwt_5c');
+      store.getRelayClient().connect('https://fugue-cloud.ravokitor.com', 'jwt_5c');
       const ws2 = sockets[1]!;
       ws2.openServerSide();
       ws2.pushServerFrame({

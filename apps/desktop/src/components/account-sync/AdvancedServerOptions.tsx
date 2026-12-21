@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { CaretDown, CaretRight, Check, Copy, SlidersHorizontal } from '@phosphor-icons/react';
 import type { CloudConnectionStatus } from '@fugue/protocol';
 import type { EffectiveLocale, Messages } from '../../i18n';
+import { DEFAULT_PRODUCTION_CLOUD_SERVER_URL } from '../../state/helpers/provider-defaults';
 import { INPUT_FIELD_CLASS } from '../settings/shared';
 import { QrCodeSvg } from '../ui/QrCodeSvg';
 import { copyTextToClipboard } from './helpers';
@@ -70,7 +71,7 @@ export function AdvancedServerOptions({
               data-testid="custom-server-url-input"
               value={customServerUrl}
               onChange={(e) => onCustomServerUrlChange(e.target.value)}
-              placeholder={status?.serverUrl || 'https://cloud.fugue.dev'}
+              placeholder={status?.serverUrl || DEFAULT_PRODUCTION_CLOUD_SERVER_URL}
               className={`w-full px-3 py-2 font-mono text-[12px] ${INPUT_FIELD_CLASS}`}
             />
             <p className="text-[11.5px] leading-relaxed text-[var(--ink-muted)]">

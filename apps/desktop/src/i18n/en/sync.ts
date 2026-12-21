@@ -29,6 +29,17 @@ export const EN_SYNC: SyncDomainMessages = {
       'Leave default for Fugue Cloud, or point to your own self-hosted Fugue Cloud instance.',
     signOut: 'Sign out',
     signingOut: 'Signing out…',
+    deleteAccount: 'Delete Account',
+    deletingAccount: 'Deleting…',
+    deleteAccountHint:
+      'Permanently delete your cloud account and synced ciphertext. Local workspace files stay untouched.',
+    deleteAccountConfirmTitle: 'Permanently delete this account?',
+    deleteAccountConfirmDesc:
+      'This cannot be undone. Your cloud account, device sessions, and encrypted sync data will be permanently deleted, and this device will be signed out.',
+    deleteAccountConfirmAction: 'Confirm Permanent Deletion',
+    accountDeletedNotice: 'Cloud account permanently deleted and signed out on this device.',
+    privacyPolicy: 'Privacy Policy',
+    termsOfService: 'Terms of Service',
     e2eeTitle: 'End-to-End Encrypted Sync',
     e2eeReady: 'Ready',
     e2eeLocked: 'Locked',

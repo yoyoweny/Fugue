@@ -41,4 +41,12 @@ export interface MobileSyncStrings {
   voiceNeedsProviderHint: string;
   voiceAddModelCta: string;
   voiceTranscribeFailed: string;
+
+  // v0.8.4 App Store Compliance: Account Deletion
+  deleteAccountCta: string;
+  deleteAccountFootnote: string;
+  deleteAccountConfirmTitle: string;
+  deleteAccountConfirmMessage: (email: string) => string;
+  deleteAccountConfirmAction: string;
+  deletingAccountStatus: string;
 }

@@ -293,4 +293,62 @@ export class UsersRepo {
       .prepare('DELETE FROM email_otp_codes WHERE email = ?')
       .run(email.trim().toLowerCase());
   }
+
+  deleteUserAccount(userId: string, now: number): boolean {
+    return this.ctx.withTransaction(() => {
+      const userRow = this.ctx.db
+        .prepare('SELECT email FROM users WHERE user_id = ?')
+        .get(userId) as SqlRow | undefined;
+      if (!userRow) {
+        return false;
+      }
+
+      const emails = new Set<string>();
+      const primaryEmail = asOptionalString(userRow.email)?.trim().toLowerCase();
+      if (primaryEmail) {
+        emails.add(primaryEmail);
+      }
+      const oauthRows = this.ctx.db
+        .prepare('SELECT email FROM oauth_identities WHERE user_id = ?')
+        .all(userId) as SqlRow[];
+      for (const row of oauthRows) {
+        const oauthEmail = asOptionalString(row.email)?.trim().toLowerCase();
+        if (oauthEmail) {
+          emails.add(oauthEmail);
+        }
+      }
+
+      // Explicitly revoke refresh tokens before purging every user-owned table atomically.
+      this.ctx.db
+        .prepare(
+          'UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?'
+        )
+        .run(now, userId);
+
+      const deleteOtpStmt = this.ctx.db.prepare('DELETE FROM email_otp_codes WHERE email = ?');
+      for (const email of emails) {
+        deleteOtpStmt.run(email);
+      }
+
+      const userOwnedTables = [
+        'pairing_tokens',
+        'refresh_tokens',
+        'push_tokens',
+        'devices',
+        'sync_items',
+        'sync_events',
+        'user_sync_cursors',
+        'sync_envelopes',
+        'oauth_identities'
+      ] as const;
+      for (const table of userOwnedTables) {
+        this.ctx.db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).run(userId);
+      }
+
+      const deletedUser = this.ctx.db
+        .prepare('DELETE FROM users WHERE user_id = ?')
+        .run(userId);
+      return Number(deletedUser.changes) > 0;
+    });
+  }
 }

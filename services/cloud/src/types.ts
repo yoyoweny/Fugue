@@ -75,6 +75,12 @@ export interface AppleOAuthConfig {
 
 export interface EmailDeliveryConfig {
   fromAddress: string;
+  smtpHost?: string;
+  smtpPort?: number;
+  smtpSecure?: boolean;
+  smtpUser?: string;
+  smtpPass?: string;
+  smtpEhloDomain?: string;
   resendApiKey?: string;
   webhookUrl?: string;
   webhookBearerToken?: string;
@@ -225,6 +231,7 @@ export interface StoredPushToken extends CloudPushTokenRegistration {
  */
 export interface CloudStore {
   getUserById(userId: string): CloudUserProfile | null;
+  deleteUserAccount(userId: string, now: number): boolean;
   getUserByEmail(email: string): StoredUserRecord | null;
   createUserWithEmail(params: {
     email: string;

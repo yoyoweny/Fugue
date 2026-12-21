@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-lang="zh"
+  data-title-zh="服务条款 — Fugue（赋格）"
+  data-title-en="Terms of Service — Fugue">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    (() => {
+      try {
+        const p = new URLSearchParams(location.search);
+        const t = p.get('theme') || localStorage.getItem('fugue-color-scheme');
+        if (t === 'dark' || t === 'light') {
+          document.querySelector('meta[name="color-scheme"]').content = t;
+          document.documentElement.setAttribute('data-theme', t);
+        }
+        const l = p.get('lang') || localStorage.getItem('fugue-lang') || ((navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en');
+        document.documentElement.setAttribute('data-lang', l === 'en' ? 'en' : 'zh');
+        document.documentElement.setAttribute('lang', l === 'en' ? 'en' : 'zh-CN');
+      } catch {}
+    })();
+  </script>
+  <title>服务条款 — Fugue（赋格）</title>
+  <meta name="description" content="Fugue Terms of Service: Apache-2.0 open-source software license, fair use of optional E2EE cloud sync, third-party model responsibility, and disclaimers.">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="canonical" href="https://fugue.ravokitor.com/terms.html">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link visually-hidden" href="#main">
+    <span class="l-zh">跳至正文</span><span class="l-en">Skip to main content</span>
+  </a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand-link" href="./index.html" aria-label="Fugue">
+        <svg class="brand-mark" viewBox="0 0 240 240" fill="currentColor" aria-hidden="true">
+          <path d="M 60 78 A 40 40 0 0 1 100 38 L 170 38 A 12 12 0 0 1 182 50 L 182 68 A 12 12 0 0 1 170 80 L 114.72 80 A 6.72 6.72 0 0 0 108 86.72 L 108 91.51 A 6 6 0 0 1 106.24 95.76 L 70.24 131.76 A 6 6 0 0 1 60 127.51 Z"/>
+          <path d="M 116.24 105.76 A 6 6 0 0 1 120.49 104 L 156 104 A 12 12 0 0 1 168 116 L 168 132 A 12 12 0 0 1 156 144 L 118 144 A 10 10 0 0 0 108 154 L 108 190 A 12 12 0 0 1 96 202 L 72 202 A 12 12 0 0 1 60 190 L 60 164.49 A 6 6 0 0 1 61.76 160.24 Z"/>
+        </svg>
+        <span>Fugue</span>
+        <span class="brand-sub l-zh">赋格</span>
+      </a>
+
+      <div class="header-right">
+        <nav aria-label="Primary">
+          <ul class="site-nav">
+            <li><a href="./index.html"><span class="l-zh">首页</span><span class="l-en">Home</span></a></li>
+            <li><a href="./privacy.html"><span class="l-zh">隐私</span><span class="l-en">Privacy</span></a></li>
+            <li><a href="./terms.html" aria-current="page"><span class="l-zh">条款</span><span class="l-en">Terms</span></a></li>
+            <li><a href="./delete-account.html"><span class="l-zh">账号注销</span><span class="l-en">Deletion</span></a></li>
+          </ul>
+        </nav>
+
+        <div class="header-controls">
+          <button class="ctrl-btn" type="button" data-lang-toggle aria-label="Switch language to English">EN</button>
+          <button class="ctrl-btn ctrl-btn-icon" type="button" data-theme-toggle aria-label="切换主题">
+            <span class="icon-sun" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/>
+              </svg>
+            </span>
+            <span class="icon-moon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20.2 14.5A8.2 8.2 0 1 1 9.5 3.8a6.5 6.5 0 0 0 10.7 10.7Z"/>
+              </svg>
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="doc-page" tabindex="-1">
+    <article class="wrap-read">
+      <header class="doc-header">
+        <h1 class="doc-title">
+          <span class="l-zh">Fugue（赋格）服务条款</span>
+          <span class="l-en">Fugue Terms of Service</span>
+        </h1>
+        <div class="doc-meta">
+          <span><span class="l-zh">生效日期：2026-04-01</span><span class="l-en">Effective Date: April 1, 2026</span></span>
+          <span><span class="l-zh">开源协议：Apache-2.0</span><span class="l-en">License: Apache-2.0</span></span>
+        </div>
+      </header>
+
+      <!-- Simplified Chinese Version -->
+      <div class="doc-body" data-lang-block="zh" lang="zh-CN">
+        <section class="doc-summary">
+          <h2>条款要点</h2>
+          <ul>
+            <li><strong>客户端遵循 Apache-2.0 开源协议</strong>：你可自由使用、审计、修改、分发及自托管 Fugue 开源软件。</li>
+            <li><strong>可选云端同步合理使用</strong>：我们提供托管于 <code>fugue-cloud.ravokitor.com</code> 的可选 E2EE 同步中继，请勿滥用带宽、攻击接口或用于违法用途。</li>
+            <li><strong>用户自主审查 AI 输出</strong>：你对本机智能体与第三方模型生成的命令、代码变更及 API 费用自行承担审核与决策责任。</li>
+          </ul>
+        </section>
+
+        <h2>1. 适用范围与同意</h2>
+        <p>本服务条款适用于你对 Fugue 桌面客户端、Fugue Go 移动客户端、官方网站 <code>https://fugue.ravokitor.com</code> 以及可选云端同步与中继服务 <code>https://fugue-cloud.ravokitor.com</code>（合称“本服务”）的访问与使用。使用托管云端同步服务即表示你同意遵守本条款及<a href="./privacy.html">《隐私政策》</a>。</p>
+
+        <h2>2. Apache-2.0 开源软件声明</h2>
+        <p>Fugue 客户端与运行时源代码依照 <strong>Apache License, Version 2.0</strong> 公开发布（完整许可文本见 <a href="https://github.com/yoyoweny/Fugue/blob/main/LICENSE" rel="noopener noreferrer" target="_blank">GitHub LICENSE</a>）。你在本地离线使用、二次开发、商业集成或自建同步服务时，享有 Apache-2.0 授予的全部开源权利，并应遵守其中的版权与 <code>NOTICE</code> 声明要求。本条款不限制 Apache-2.0 已授予你的源码许可权利。</p>
+
+        <h2>3. 可选云端同步服务的合理使用</h2>
+        <p>当你选择使用我们托管的云端同步与设备中继服务时，你同意：</p>
+        <ul>
+          <li><strong>账号与密钥保管</strong>：妥善保管你的登录凭证与端到端加密恢复密钥。由于采用零知识端到端加密架构，我们无法代你找回遗失的本地加密密钥。</li>
+          <li><strong>合理使用边界</strong>：不得利用同步或中继服务发起拒绝服务攻击、自动化刷量、传播恶意软件、绕过速率限制，或存储/传输违反适用法律法规的内容。</li>
+          <li><strong>服务维护与变更</strong>：我们将尽力保障云端同步的稳定运行，但保留在合理通知（或紧急安全处置）后进行维护、容量调整、限流或终止托管服务的权利。</li>
+        </ul>
+
+        <h2>4. 本机智能体与第三方模型服务</h2>
+        <p>Fugue 允许你连接本机安装的智能体（DSH、Claude Code、Codex、Gemini、OpenCode）及自行配置的第三方大模型 API。第三方服务的可用性、计费规则、内容合规与隐私处理由各服务商独立负责。AI 模型可能产生不准确或不安全的输出，<strong>在执行终端命令、修改本地文件或发布代码前，你应自行复核并确认风险</strong>。</p>
+
+        <h2>5. 账号暂停与自主注销</h2>
+        <p>若发现严重滥用、安全入侵或违法使用托管云端服务的行为，我们有权暂停或终止对应云端同步账号。你亦可在任何时候自行永久注销账号并清除全部云端数据，详见<a href="./delete-account.html">《账号与数据删除指引》</a>。</p>
+
+        <h2>6. 免责声明与责任限制</h2>
+        <p>在适用法律允许的最大范围内，Fugue 开源软件及可选云端同步服务均按<strong>“现状（AS IS）”</strong>提供，不附带任何明示或默示的适销性、特定用途适用性或不侵权担保（与 Apache-2.0 第 7、8 条保持一致）。对于因本机命令执行、第三方 API 故障、网络中断、密钥遗失或不可抗力导致的间接损失、数据丢失或业务中断，在法律允许范围内我们不承担连带赔偿责任。</p>
+
+        <h2>7. 条款更新与联系方式</h2>
+        <p>我们可能随产品演进更新本条款，并在本页标注最新生效日期。如有疑问或反馈，请联系 <a href="mailto:support@ravokitor.com">support@ravokitor.com</a>。</p>
+      </div>
+
+      <!-- English Version -->
+      <div class="doc-body" data-lang-block="en" lang="en" hidden>
+        <section class="doc-summary">
+          <h2>Key Highlights</h2>
+          <ul>
+            <li><strong>Apache-2.0 Open-Source Client</strong>: You are free to inspect, use, modify, distribute, and self-host the Fugue open-source software under Apache-2.0.</li>
+            <li><strong>Fair Use of Optional Cloud Sync</strong>: Use our hosted E2EE sync relay at <code>fugue-cloud.ravokitor.com</code> responsibly—no abuse, attacks, or unlawful use.</li>
+            <li><strong>You Stay in Control of AI Actions</strong>: You are responsible for reviewing AI-generated code, commands, and third-party model API usage before execution.</li>
+          </ul>
+        </section>
+
+        <h2>1. Scope &amp; Acceptance</h2>
+        <p>These Terms of Service govern your use of Fugue desktop apps, Fugue Go mobile apps, the website at <code>https://fugue.ravokitor.com</code>, and the optional hosted Cloud Sync &amp; Relay service at <code>https://fugue-cloud.ravokitor.com</code> (collectively, the "Service"). By using hosted Cloud Sync, you agree to these Terms and our <a href="./privacy.html">Privacy Policy</a>.</p>
+
+        <h2>2. Apache-2.0 Open-Source Software License</h2>
+        <p>The Fugue client and runtime source code is licensed under the <strong>Apache License, Version 2.0</strong> (<a href="https://github.com/yoyoweny/Fugue/blob/main/LICENSE" rel="noopener noreferrer" target="_blank">full license on GitHub</a>). Nothing in these Terms restricts any rights granted to you under Apache-2.0 for local use, modification, redistribution, or self-hosting, provided you retain required copyright and <code>NOTICE</code> attributions.</p>
+
+        <h2>3. Fair Use of Optional Cloud Sync</h2>
+        <p>If you choose to register for our hosted Cloud Sync &amp; Relay service, you agree to:</p>
+        <ul>
+          <li><strong>Credential &amp; Key Custody</strong>: Safeguard your account credentials and end-to-end encryption keys. Because sync is zero-knowledge, we cannot recover lost encryption keys.</li>
+          <li><strong>Acceptable Use</strong>: Do not abuse relay capacity, circumvent rate limits, launch denial-of-service attacks, distribute malware, or transmit unlawful material through hosted endpoints.</li>
+          <li><strong>Availability</strong>: We strive to keep hosted sync reliable on a best-effort basis, and reserve the right to perform maintenance, enforce fair usage quotas, or modify or discontinue hosted infrastructure with reasonable notice (or immediately in security emergencies).</li>
+        </ul>
+
+        <h2>4. Local Agents &amp; Third-Party Model Providers</h2>
+        <p>Fugue integrates with local agents installed on your machine (DSH, Claude Code, Codex, Gemini, OpenCode) and third-party LLM APIs configured with your own credentials. Third-party availability, billing, and policies are solely between you and those providers. AI outputs can be erroneous or unsafe; <strong>you are responsible for reviewing commands, diffs, and generated code before applying or shipping them</strong>.</p>
+
+        <h2>5. Suspension &amp; Account Termination</h2>
+        <p>We may suspend or terminate hosted Cloud Sync accounts that engage in abuse, security threats, or unlawful activity. You may permanently delete your account and cloud sync data at any time by following our <a href="./delete-account.html">Account &amp; Data Deletion Guide</a>.</p>
+
+        <h2>6. Disclaimers &amp; Limitation of Liability</h2>
+        <p>To the maximum extent permitted by applicable law, the Fugue software and optional hosted Service are provided on an <strong>"AS IS"</strong> and <strong>"AS AVAILABLE"</strong> basis without warranties of any kind, express or implied, including merchantability, fitness for a particular purpose, or non-infringement (consistent with Sections 7 and 8 of Apache-2.0). To the fullest extent allowed by law, the Fugue contributors and operators shall not be liable for indirect, incidental, consequential, or data-loss damages arising from local command execution, third-party API errors, lost encryption keys, or service interruptions.</p>
+
+        <h2>7. Changes &amp; Contact</h2>
+        <p>We may update these Terms as Fugue evolves and will post the effective date at the top of this page. Questions? Contact us at <a href="mailto:support@ravokitor.com">support@ravokitor.com</a>.</p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div><strong>Fugue</strong> · Apache-2.0 · © 2026 Fugue Contributors</div>
+      <nav aria-label="Footer">
+        <ul class="footer-links">
+          <li><a href="./index.html"><span class="l-zh">官网首页</span><span class="l-en">Home</span></a></li>
+          <li><a href="https://github.com/yoyoweny/Fugue" rel="noopener noreferrer" target="_blank">GitHub</a></li>
+          <li><a href="./privacy.html"><span class="l-zh">隐私政策</span><span class="l-en">Privacy Policy</span></a></li>
+          <li><a href="./terms.html"><span class="l-zh">服务条款</span><span class="l-en">Terms of Service</span></a></li>
+          <li><a href="./delete-account.html"><span class="l-zh">账号注销</span><span class="l-en">Delete Account</span></a></li>
+        </ul>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="./site.js" defer></script>
+</body>
+</html>

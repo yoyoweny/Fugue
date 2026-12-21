@@ -17,6 +17,7 @@ export function useAccountSyncController(
     onStartOAuth,
     onCompleteOAuth,
     onLogout,
+    onDeleteAccount,
     onUnlockSync,
     onSyncNow,
     onSetHostRelay,
@@ -52,11 +53,14 @@ export function useAccountSyncController(
   const [updatingHostRelay, setUpdatingHostRelay] = useState(false);
   const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const copyTimerRef = useRef<number | null>(null);
   const pairRequestSeqRef = useRef(0);
+  const deletedNoticePendingRef = useRef(false);
   const isSignedIn = Boolean(status?.loggedIn && status.user);
   const effectiveServerUrl = customServerUrl.trim() || undefined;
 
@@ -70,22 +74,30 @@ export function useAccountSyncController(
 
   useEffect(() => {
     if (!open) {
+      deletedNoticePendingRef.current = false;
       setPairQr(null);
       setPairQrError(null);
       setCopiedPairLink(false);
+      setConfirmDeleteAccount(false);
       return;
     }
     setErrorMessage(null);
-    setStatusNotice(null);
+    if (deletedNoticePendingRef.current && !status?.loggedIn) {
+      deletedNoticePendingRef.current = false;
+      setStatusNotice(copy.accountDeletedNotice);
+    } else {
+      setStatusNotice(null);
+    }
     setPassphrase('');
     setPendingOAuth(null);
     setOauthCodeDraft('');
     setDevCodeHint(null);
     setCopiedPairLink(false);
     setAdvancedServerOpen(false);
+    setConfirmDeleteAccount(false);
     setDeviceNameDraft(status?.deviceName ?? '');
     setDeviceNameDirty(false);
-  }, [open, status?.loggedIn, status?.deviceName]);
+  }, [open, status?.loggedIn, status?.deviceName, copy.accountDeletedNotice]);
 
   const fetchCloudPairQr = useCallback(async () => {
     if (!onCreatePairToken) {
@@ -287,8 +299,24 @@ export function useAccountSyncController(
 
   const handleLogout = async () => {
     if (!onLogout || loggingOut) return;
+    setConfirmDeleteAccount(false);
     await runAction(setLoggingOut, async () => {
       await onLogout();
+    });
+  };
+
+  const handleDeleteAccount = async () => {
+    if (!onDeleteAccount || deletingAccount) return;
+    deletedNoticePendingRef.current = true;
+    await runAction(setDeletingAccount, async () => {
+      try {
+        await onDeleteAccount();
+        setConfirmDeleteAccount(false);
+        setStatusNotice(copy.accountDeletedNotice);
+      } catch (err) {
+        deletedNoticePendingRef.current = false;
+        throw err;
+      }
     });
   };
 
@@ -321,6 +349,9 @@ export function useAccountSyncController(
     updatingHostRelay,
     revokingDeviceId,
     loggingOut,
+    confirmDeleteAccount,
+    setConfirmDeleteAccount,
+    deletingAccount,
     errorMessage,
     statusNotice,
     fetchCloudPairQr,
@@ -333,6 +364,7 @@ export function useAccountSyncController(
     handleSyncNow,
     handleSetHostRelay,
     handleRevokeDevice,
-    handleLogout
+    handleLogout,
+    handleDeleteAccount
   };
 }

@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-lang="zh"
+  data-title-zh="账号与数据删除指引 — Fugue（赋格）"
+  data-title-en="Account &amp; Data Deletion — Fugue">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    (() => {
+      try {
+        const p = new URLSearchParams(location.search);
+        const t = p.get('theme') || localStorage.getItem('fugue-color-scheme');
+        if (t === 'dark' || t === 'light') {
+          document.querySelector('meta[name="color-scheme"]').content = t;
+          document.documentElement.setAttribute('data-theme', t);
+        }
+        const l = p.get('lang') || localStorage.getItem('fugue-lang') || ((navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en');
+        document.documentElement.setAttribute('data-lang', l === 'en' ? 'en' : 'zh');
+        document.documentElement.setAttribute('lang', l === 'en' ? 'en' : 'zh-CN');
+      } catch {}
+    })();
+  </script>
+  <title>账号与数据删除指引 — Fugue（赋格）</title>
+  <meta name="description" content="How to permanently delete your Fugue and Fugue Go account and cloud sync data instantly in-app or by email request.">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="canonical" href="https://fugue.ravokitor.com/delete-account.html">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link visually-hidden" href="#main">
+    <span class="l-zh">跳至正文</span><span class="l-en">Skip to main content</span>
+  </a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand-link" href="./index.html" aria-label="Fugue">
+        <svg class="brand-mark" viewBox="0 0 240 240" fill="currentColor" aria-hidden="true">
+          <path d="M 60 78 A 40 40 0 0 1 100 38 L 170 38 A 12 12 0 0 1 182 50 L 182 68 A 12 12 0 0 1 170 80 L 114.72 80 A 6.72 6.72 0 0 0 108 86.72 L 108 91.51 A 6 6 0 0 1 106.24 95.76 L 70.24 131.76 A 6 6 0 0 1 60 127.51 Z"/>
+          <path d="M 116.24 105.76 A 6 6 0 0 1 120.49 104 L 156 104 A 12 12 0 0 1 168 116 L 168 132 A 12 12 0 0 1 156 144 L 118 144 A 10 10 0 0 0 108 154 L 108 190 A 12 12 0 0 1 96 202 L 72 202 A 12 12 0 0 1 60 190 L 60 164.49 A 6 6 0 0 1 61.76 160.24 Z"/>
+        </svg>
+        <span>Fugue</span>
+        <span class="brand-sub l-zh">赋格</span>
+      </a>
+
+      <div class="header-right">
+        <nav aria-label="Primary">
+          <ul class="site-nav">
+            <li><a href="./index.html"><span class="l-zh">首页</span><span class="l-en">Home</span></a></li>
+            <li><a href="./privacy.html"><span class="l-zh">隐私</span><span class="l-en">Privacy</span></a></li>
+            <li><a href="./terms.html"><span class="l-zh">条款</span><span class="l-en">Terms</span></a></li>
+            <li><a href="./delete-account.html" aria-current="page"><span class="l-zh">账号注销</span><span class="l-en">Deletion</span></a></li>
+          </ul>
+        </nav>
+
+        <div class="header-controls">
+          <button class="ctrl-btn" type="button" data-lang-toggle aria-label="Switch language to English">EN</button>
+          <button class="ctrl-btn ctrl-btn-icon" type="button" data-theme-toggle aria-label="切换主题">
+            <span class="icon-sun" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/>
+              </svg>
+            </span>
+            <span class="icon-moon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20.2 14.5A8.2 8.2 0 1 1 9.5 3.8a6.5 6.5 0 0 0 10.7 10.7Z"/>
+              </svg>
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="doc-page" tabindex="-1">
+    <article class="wrap-read">
+      <header class="doc-header">
+        <h1 class="doc-title">
+          <span class="l-zh">账号与数据删除指引</span>
+          <span class="l-en">Account &amp; Data Deletion</span>
+        </h1>
+        <div class="doc-meta">
+          <span><span class="l-zh">适用应用：Fugue 桌面端 &amp; Fugue Go 移动端</span><span class="l-en">Applies to: Fugue Desktop &amp; Fugue Go (iOS / Android)</span></span>
+          <span><span class="l-zh">生效时间：应用内操作即时生效</span><span class="l-en">Timing: Immediate in-app erasure</span></span>
+        </div>
+      </header>
+
+      <!-- Simplified Chinese Version -->
+      <div class="doc-body" data-lang-block="zh" lang="zh-CN">
+        <section class="doc-summary">
+          <h2>一键自助注销，即时永久生效</h2>
+          <ul>
+            <li><strong>应用内直达注销</strong>：在 Fugue 桌面端（macOS / Windows）或 Fugue Go 移动端（iOS / Android）均可直接完成永久注销，无需等待人工审核。</li>
+            <li><strong>即时清除云端数据</strong>：确认后立即吊销登录会话、解除 Apple / Google OAuth 绑定，并永久删除全部端到端加密云端同步数据。</li>
+            <li><strong>保留离线使用权</strong>：注销云端账号后，你仍可在纯本地离线模式下继续使用开源版 Fugue。</li>
+          </ul>
+        </section>
+
+        <h2>方式一：在客户端内一键永久注销（推荐 · 即时生效）</h2>
+        <ol>
+          <li>打开 <strong>Fugue 桌面端</strong>（macOS / Windows）或 <strong>Fugue Go 移动端</strong>（iOS / Android），登录你要注销的账号。</li>
+          <li>进入 <strong>设置 → 账号 → 注销账号</strong>（英文界面为 <strong>Settings → Account → Delete Account</strong>）。</li>
+          <li>阅读不可逆提示并在二次确认对话框中点击确认。</li>
+          <li>系统将<strong>立即</strong>永久删除你的云端账号与全部同步数据，并自动退出所有已登录设备。</li>
+        </ol>
+
+        <h2>方式二：通过邮件申请人工注销（适用于已卸载应用或无法登录时）</h2>
+        <p>如果你已卸载客户端或暂时无法访问已登录设备，请使用你注册 Fugue 时绑定的电子邮箱发送邮件至 <a href="mailto:support@ravokitor.com?subject=Fugue%20%E8%B4%A6%E5%8F%B7%E6%B3%A8%E9%94%80%E7%94%B3%E8%AF%B7">support@ravokitor.com</a>，并在邮件中注明注册邮箱及“账号注销申请”。我们核验所有权后将在 <strong>7 个工作日内</strong>（通常 48 小时内）完成彻底删除并邮件回复确认。</p>
+
+        <div class="action-strip">
+          <div>
+            <strong>无法打开客户端？</strong>
+            <div style="font-size:0.86rem;color:var(--ink-secondary);">直接发信至 support@ravokitor.com 申请人工核销</div>
+          </div>
+          <a class="btn btn-primary" href="mailto:support@ravokitor.com?subject=Fugue%20%E8%B4%A6%E5%8F%B7%E6%B3%A8%E9%94%80%E7%94%B3%E8%AF%B7">发送注销申请邮件</a>
+        </div>
+
+        <h2>删除范围与生效规则</h2>
+        <div class="doc-table-wrap">
+          <table class="doc-table">
+            <caption>账号注销时各类数据的处理方式</caption>
+            <thead>
+              <tr>
+                <th scope="col">数据类别</th>
+                <th scope="col">处理结果</th>
+                <th scope="col">生效时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>账号档案、邮箱、Apple / Google OAuth 绑定</td>
+                <td>永久删除，无法恢复</td>
+                <td>立即生效</td>
+              </tr>
+              <tr>
+                <td>已配对设备列表与远程中继会话令牌</td>
+                <td>立即吊销并永久删除</td>
+                <td>立即生效</td>
+              </tr>
+              <tr>
+                <td>云端端到端加密同步信封与删除墓碑</td>
+                <td>活跃库永久删除；底层加密容灾快照 30 天内自动轮转销毁</td>
+                <td>立即生效（快照 ≤ 30 天）</td>
+              </tr>
+              <tr>
+                <td>本机代码文件、本地 SQLite 对话库、本地 API 密钥</td>
+                <td>始终仅存本机，从未上传云端；如需清除请在设备本地删除数据目录或卸载应用</td>
+                <td>由用户在设备本地自主控制</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>重要提示</h2>
+        <ul>
+          <li><strong>操作不可逆</strong>：账号注销后，云端同步密文即被永久清除且无法找回；如需保留历史对话，请在注销前先在本地确认备份。</li>
+          <li><strong>第三方服务独立性</strong>：注销 Fugue 账号不会自动取消你向 OpenAI、Anthropic、Google、DeepSeek 等第三方模型服务商独立开通的付费订阅或 API 计费。</li>
+        </ul>
+      </div>
+
+      <!-- English Version -->
+      <div class="doc-body" data-lang-block="en" lang="en" hidden>
+        <section class="doc-summary">
+          <h2>Self-Service, Permanent &amp; Immediate</h2>
+          <ul>
+            <li><strong>Instant In-App Deletion</strong>: Delete your account directly inside Fugue Desktop (macOS / Windows) or Fugue Go (iOS / Android) with no manual wait.</li>
+            <li><strong>Immediate Cloud Erasure</strong>: Confirming deletion immediately revokes active sessions, unlinks Apple / Google OAuth identities, and erases all encrypted cloud sync envelopes.</li>
+            <li><strong>Keep Using Fugue Locally</strong>: You can continue using the open-source Fugue desktop app completely offline without an account.</li>
+          </ul>
+        </section>
+
+        <h2>Option 1: Delete Instantly In-App (Recommended)</h2>
+        <ol>
+          <li>Open <strong>Fugue Desktop</strong> (macOS / Windows) or <strong>Fugue Go</strong> (iOS / Android) while signed in to the account you want to remove.</li>
+          <li>Go to <strong>Settings → Account → Delete Account</strong> (in Chinese UI: <strong>设置 → 账号 → 注销账号</strong>).</li>
+          <li>Review the irreversible notice and confirm permanent deletion.</li>
+          <li>Your cloud account, linked devices, and encrypted sync records are purged <strong>immediately</strong>, and all active devices are signed out.</li>
+        </ol>
+
+        <h2>Option 2: Request Deletion by Email (If App Is Uninstalled)</h2>
+        <p>If you have already uninstalled Fugue or cannot sign in, email <a href="mailto:support@ravokitor.com?subject=Fugue%20Account%20Deletion%20Request">support@ravokitor.com</a> from your registered email address with the subject <code>Fugue Account Deletion Request</code>. Once ownership is verified, we will permanently erase your account within <strong>7 business days</strong> (typically within 48 hours) and send a completion reply.</p>
+
+        <div class="action-strip">
+          <div>
+            <strong>Already uninstalled the app?</strong>
+            <div style="font-size:0.86rem;color:var(--ink-secondary);">Email support@ravokitor.com from your registered address for assisted erasure.</div>
+          </div>
+          <a class="btn btn-primary" href="mailto:support@ravokitor.com?subject=Fugue%20Account%20Deletion%20Request">Email Deletion Request</a>
+        </div>
+
+        <h2>Scope of Deleted Data &amp; Retention Timing</h2>
+        <div class="doc-table-wrap">
+          <table class="doc-table">
+            <caption>What happens to each category of data upon account deletion</caption>
+            <thead>
+              <tr>
+                <th scope="col">Data Category</th>
+                <th scope="col">Action Taken</th>
+                <th scope="col">Timing</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Account profile, email, Sign in with Apple / Google OAuth link</td>
+                <td>Permanently deleted and unrecoverable</td>
+                <td>Immediate</td>
+              </tr>
+              <tr>
+                <td>Paired device registry &amp; active relay tokens</td>
+                <td>Immediately revoked and permanently deleted</td>
+                <td>Immediate</td>
+              </tr>
+              <tr>
+                <td>End-to-end encrypted cloud sync envelopes &amp; tombstones</td>
+                <td>Permanently deleted from active storage; rolling encrypted backups auto-expire within 30 days</td>
+                <td>Immediate (backups ≤ 30 days)</td>
+              </tr>
+              <tr>
+                <td>Local workspace code, local SQLite sessions, local API keys</td>
+                <td>Stored strictly on your device and never uploaded; uninstall the app or remove local app data if desired</td>
+                <td>Controlled locally by you</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>Important Notes</h2>
+        <ul>
+          <li><strong>Irreversible Action</strong>: Once deleted, encrypted cloud sync records cannot be restored. Verify local backups before deleting if you need local history preserved.</li>
+          <li><strong>Third-Party Providers</strong>: Deleting your Fugue account does not cancel independent subscriptions or API billing you maintain directly with third-party providers (such as OpenAI, Anthropic, Google, or DeepSeek).</li>
+        </ul>
+      </div>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div><strong>Fugue</strong> · Apache-2.0 · © 2026 Fugue Contributors</div>
+      <nav aria-label="Footer">
+        <ul class="footer-links">
+          <li><a href="./index.html"><span class="l-zh">官网首页</span><span class="l-en">Home</span></a></li>
+          <li><a href="https://github.com/yoyoweny/Fugue" rel="noopener noreferrer" target="_blank">GitHub</a></li>
+          <li><a href="./privacy.html"><span class="l-zh">隐私政策</span><span class="l-en">Privacy Policy</span></a></li>
+          <li><a href="./terms.html"><span class="l-zh">服务条款</span><span class="l-en">Terms of Service</span></a></li>
+          <li><a href="./delete-account.html"><span class="l-zh">账号注销</span><span class="l-en">Delete Account</span></a></li>
+        </ul>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="./site.js" defer></script>
+</body>
+</html>

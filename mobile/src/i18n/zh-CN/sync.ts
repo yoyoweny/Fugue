@@ -42,5 +42,14 @@ export const ZH_CN_SYNC: MobileSyncStrings = {
   voiceOpenSettingsCta: '前往设置',
   voiceNeedsProviderHint: '系统语音服务暂不可用，添加 OpenAI / Gemini 模型即可云端转文字',
   voiceAddModelCta: '添加模型',
-  voiceTranscribeFailed: '未能识别到清晰语音，请重试'
+  voiceTranscribeFailed: '未能识别到清晰语音，请重试',
+
+  // v0.8.4 App Store Compliance: Account Deletion
+  deleteAccountCta: '永久注销账号',
+  deleteAccountFootnote: '注销将从服务器永久删除云端账号与同步记录，并清除本机缓存，操作不可撤销。',
+  deleteAccountConfirmTitle: '确认永久注销账号？',
+  deleteAccountConfirmMessage: (email) =>
+    `账号 ${email} 及全部云端同步对话、密钥与设备绑定将被永久清除，本机缓存也将一并清空，且无法恢复。`,
+  deleteAccountConfirmAction: '确认注销账号',
+  deletingAccountStatus: '正在注销账号…'
 };

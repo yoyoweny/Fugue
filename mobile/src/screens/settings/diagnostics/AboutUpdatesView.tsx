@@ -3,7 +3,7 @@ import {
   ActivityIndicator, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View
 } from 'react-native';
 import {
-  CheckIcon, ChevronRightIcon, DownloadIcon, ExternalLinkIcon, FugueMark
+  CheckIcon, ChevronRightIcon, DownloadIcon, ExternalLinkIcon, FileDocIcon, FugueMark, LockShieldIcon
 } from '../../../components/MobileIcons';
 import { MOBILE_APP_VERSION } from '../../../core';
 import { formatLocalizedErrorMessage } from '../../../i18n/mobile-i18n';
@@ -13,7 +13,7 @@ import {
   triggerSuccessHaptic, triggerWarningHaptic, type ApkDownloadCancelHandle
 } from '../../../utils/native-bridge';
 import {
-  formatApkMegabytes, SettingsGroupSurface, SettingsHairline,
+  formatApkMegabytes, SettingsGroupSurface, SettingsHairline, SettingsNavRow, SettingsSectionHeader,
   type SettingsSubScreenCommonProps
 } from '../SettingsShared';
 import { AboutDiagnosticsSection } from './AboutDiagnosticsSection';
@@ -269,6 +269,31 @@ export function AboutUpdatesView({
             <Text style={[styles.updateErrorText, { color: palette.rose }]}>{updateError}</Text>
           </View>
         ) : null}
+      </View>
+
+      <View>
+        <SettingsSectionHeader title={t.aboutLegalSection} palette={palette} />
+        <SettingsGroupSurface palette={palette}>
+          <SettingsNavRow
+            icon={<LockShieldIcon size={18} color={palette.inkSecondary} />}
+            title={t.aboutPrivacyPolicy}
+            palette={palette}
+            onPress={() => {
+              triggerSelectionHaptic(snapshot.hapticsEnabled);
+              void Linking.openURL('https://fugue.ravokitor.com/privacy.html').catch(() => undefined);
+            }}
+          />
+          <SettingsHairline palette={palette} insetLeft={52} />
+          <SettingsNavRow
+            icon={<FileDocIcon size={18} color={palette.inkSecondary} />}
+            title={t.aboutTermsOfService}
+            palette={palette}
+            onPress={() => {
+              triggerSelectionHaptic(snapshot.hapticsEnabled);
+              void Linking.openURL('https://fugue.ravokitor.com/terms.html').catch(() => undefined);
+            }}
+          />
+        </SettingsGroupSurface>
       </View>
 
       <AboutDiagnosticsSection

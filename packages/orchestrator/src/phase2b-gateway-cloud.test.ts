@@ -421,4 +421,163 @@ describe('Phase 2B Gateway RPC Wiring & Cloud Modularization', () => {
     expect(isBlockedSensitiveKbPath('.env.local')).toBe(true);
     expect(isBlockedSensitiveKbPath('notes.md')).toBe(false);
   });
+
+  it('executes cloud.deleteAccount via DELETE /v1/account, fails closed on server error, and clears local session on success', async () => {
+    const dataDir = await makeTempDir('fugue-delete-account-');
+    // Also verify legacy `https://cloud.fugue.dev` auto-upgrades cleanly to production defaultServerUrl
+    await writeFile(
+      join(dataDir, 'cloud-state.json'),
+      JSON.stringify({
+        version: 2,
+        deviceId: 'dev_delete_test',
+        deviceName: 'Test Mac',
+        serverUrl: 'https://cloud.fugue.dev',
+        hostRelayEnabled: false,
+        domainRevisions: {},
+        syncCursorSeq: 0,
+        clockOffsetMs: 0,
+        itemVersions: {},
+        itemDigests: {},
+        syncedConversationIds: [],
+        appliedEventIds: []
+      }),
+      'utf8'
+    );
+
+    let failNextDelete = true;
+    const deleteCalls: Array<{ url: string; method: string; auth: string | null }> = [];
+    const fetchImpl = async (input: string | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (url.endsWith('/v1/auth/email/verify') && method === 'POST') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accessToken: 'acc-del-tok-1',
+            refreshToken: 'ref-del-tok-1',
+            expiresAt: Date.now() + 3_600_000,
+            user: {
+              userId: 'usr-del-1',
+              email: 'delete-me@example.test',
+              displayName: 'Delete Test',
+              providers: ['email'],
+              createdAt: 1_000
+            }
+          }),
+          text: async () => ''
+        };
+      }
+      if (url.endsWith('/v1/clock')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ serverTimeMs: Date.now() }),
+          text: async () => ''
+        };
+      }
+      if (url.endsWith('/v1/devices')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ devices: [] }),
+          text: async () => ''
+        };
+      }
+      if (url.endsWith('/v1/account') && method === 'DELETE') {
+        deleteCalls.push({ url, method, auth: headers.get('authorization') });
+        if (failNextDelete) {
+          failNextDelete = false;
+          return {
+            ok: false,
+            status: 500,
+            json: async () => ({ error: 'server busy' }),
+            text: async () => JSON.stringify({ error: 'server busy' })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true }),
+          text: async () => JSON.stringify({ ok: true })
+        };
+      }
+      return {
+        ok: false,
+        status: 404,
+        json: async () => ({ error: 'not found' }),
+        text: async () => 'not found'
+      };
+    };
+
+    const orch = new LocalWorkspaceOrchestrator();
+    orchestratorsToClose.push(orch);
+    const vault = new LocalProviderVault({
+      dataDir,
+      encryptionKeyHex: randomBytes(32).toString('hex')
+    });
+    const connector = new CloudConnector({
+      dataDir,
+      orchestrator: orch,
+      providerVault: vault,
+      defaultServerUrl: 'https://fugue-cloud.ravokitor.com',
+      fetchImpl
+    });
+    connectorsToClose.push(connector);
+
+    const gateway = new LocalDaemonGateway(orch, {
+      daemonToken: 'd'.repeat(64),
+      cloudConnector: connector
+    });
+    const started = await gateway.start();
+    gatewaysToStop.push(gateway);
+
+    const callRpc = async <T>(method: string, params?: unknown) => {
+      const res = await fetch(`${started.baseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${started.token}`
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+      });
+      return (await res.json()) as { result?: T; error?: { code: number; message: string } };
+    };
+
+    // 1. Persisted legacy `https://cloud.fugue.dev` upgraded to production domain
+    const initial = await callRpc<{ status: { serverUrl: string; loggedIn: boolean } }>('cloud.getStatus');
+    expect(initial.result?.status.serverUrl).toBe('https://fugue-cloud.ravokitor.com');
+    expect(initial.result?.status.loggedIn).toBe(false);
+
+    // 2. Signed-out deleteAccount must reject with CLOUD_UNAUTHENTICATED
+    const unauthErr = await callRpc('cloud.deleteAccount');
+    expect(unauthErr.error?.message).toContain('CLOUD_UNAUTHENTICATED');
+
+    // 3. Sign in, verify failed DELETE keeps local session intact (fail-closed)
+    const loginRes = await callRpc<{ status: { loggedIn: boolean } }>('cloud.verifyEmail', {
+      email: 'delete-me@example.test',
+      code: '123456'
+    });
+    expect(loginRes.result?.status.loggedIn).toBe(true);
+
+    const failedDelete = await callRpc('cloud.deleteAccount');
+    expect(failedDelete.error).toBeDefined();
+    expect(vault.getCloudSession()?.user.userId).toBe('usr-del-1');
+
+    // 4. Successful DELETE /v1/account clears vault session and signs out cleanly
+    const okDelete = await callRpc<{ ok: boolean; status: { loggedIn: boolean; e2eeUnlocked: boolean; devices: unknown[] } }>('cloud.deleteAccount');
+    expect(okDelete.error).toBeUndefined();
+    expect(okDelete.result?.ok).toBe(true);
+    expect(okDelete.result?.status.loggedIn).toBe(false);
+    expect(okDelete.result?.status.e2eeUnlocked).toBe(false);
+    expect(okDelete.result?.status.devices).toEqual([]);
+    expect(vault.getCloudSession()).toBeUndefined();
+    expect(deleteCalls).toHaveLength(2);
+    expect(deleteCalls[1]).toEqual({
+      url: 'https://fugue-cloud.ravokitor.com/v1/account',
+      method: 'DELETE',
+      auth: 'Bearer acc-del-tok-1'
+    });
+  });
 });

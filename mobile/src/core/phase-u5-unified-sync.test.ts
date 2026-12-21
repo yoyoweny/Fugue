@@ -86,7 +86,7 @@ function makeAuthSession(userId = 'usr_u5', email = 'u5@fugue.app'): CloudAuthSe
     accessToken: `tok_${userId}`,
     refreshToken: `ref_${userId}`,
     expiresAt: Date.now() + 3_600_000,
-    serverUrl: 'https://cloud.fugue.app',
+    serverUrl: 'https://fugue-cloud.ravokitor.com',
     user: { userId, email, displayName: 'U5 Tester', providers: ['email'], createdAt: 1_765_000_000_000 }
   };
 }

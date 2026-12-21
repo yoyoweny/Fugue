@@ -150,5 +150,8 @@ export const EN_US_SETTINGS: MobileSettingsStrings = {
   settingsLocalAgentConfigured: 'Ready',
   settingsLocalAgentUnavailable: 'Computer offline',
   settingsShareCrossEngineMemory: 'Share conversation memory across engines',
-  settingsShareCrossEngineMemorySub: 'Carry key decisions and recent turns across engines and Pocket Direct'
+  settingsShareCrossEngineMemorySub: 'Carry key decisions and recent turns across engines and Pocket Direct',
+  aboutLegalSection: 'Legal & Privacy',
+  aboutPrivacyPolicy: 'Privacy Policy',
+  aboutTermsOfService: 'Terms of Service'
 };

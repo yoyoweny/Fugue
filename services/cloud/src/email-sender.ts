@@ -1,3 +1,4 @@
+import { sendSmtpMail } from './smtp-client.js';
 import {
   CloudHttpError,
   type CloudFetchLike,
@@ -18,9 +19,46 @@ export function createDefaultEmailSender(
 
   return {
     async sendOtp(message: EmailOtpMessage): Promise<void> {
-      const subject = `Your Fugue verification code: ${message.code}`;
-      const text = `Your Fugue verification code is ${message.code}. It expires in ${Math.max(1, Math.round(message.expiresInSec / 60))} minutes.`;
-      const html = `<p>Your Fugue verification code is <strong>${message.code}</strong>.</p><p>This code expires in ${Math.max(1, Math.round(message.expiresInSec / 60))} minutes.</p>`;
+      const expiresMin = Math.max(1, Math.round(message.expiresInSec / 60));
+      const subject = `Fugue 验证码 / Verification Code: ${message.code}`;
+      const text = `Your Fugue verification code is ${message.code} (expires in ${expiresMin} minutes).\n您的 Fugue 登录验证码为 ${message.code}，${expiresMin} 分钟内有效。`;
+      const html = `<p>Your Fugue verification code is <strong>${message.code}</strong> (expires in ${expiresMin} minutes).</p><p>您的 Fugue 登录验证码为 <strong>${message.code}</strong>，${expiresMin} 分钟内有效。</p>`;
+
+      if (config.email.smtpHost) {
+        try {
+          await sendSmtpMail(
+            {
+              host: config.email.smtpHost,
+              ...(config.email.smtpPort !== undefined ? { port: config.email.smtpPort } : {}),
+              ...(config.email.smtpSecure !== undefined
+                ? { secure: config.email.smtpSecure }
+                : {}),
+              ...(config.email.smtpUser ? { user: config.email.smtpUser } : {}),
+              ...(config.email.smtpPass ? { pass: config.email.smtpPass } : {}),
+              ...(config.email.smtpEhloDomain
+                ? { ehloDomain: config.email.smtpEhloDomain }
+                : {})
+            },
+            {
+              from: config.email.fromAddress,
+              to: message.email,
+              subject,
+              text,
+              html
+            }
+          );
+          return;
+        } catch (err) {
+          if (err instanceof CloudHttpError) {
+            throw err;
+          }
+          throw new CloudHttpError(
+            502,
+            'email_delivery_failed',
+            `SMTP delivery failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
 
       if (config.email.resendApiKey) {
         const res = await fetchImpl('https://api.resend.com/emails', {

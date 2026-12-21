@@ -1,6 +1,6 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type {
   AgentInstanceSummary,
   CloudConnectionStatus,
@@ -18,6 +18,16 @@ import {
   AccountSyncDialog,
   getVisibleOAuthProviders
 } from './components/AccountSyncDialog';
+import {
+  AccountComplianceFooter,
+  FUGUE_PRIVACY_POLICY_URL,
+  FUGUE_TERMS_OF_SERVICE_URL
+} from './components/account-sync/AccountComplianceFooter';
+import { GeneralSettingsPanel } from './components/settings/GeneralSettingsPanel';
+import {
+  DEFAULT_PRODUCTION_CLOUD_SERVER_URL,
+  defaultCloudConnectionStatus
+} from './state/helpers/provider-defaults';
 import {
   CommandPalette,
   buildCommandPaletteItems,
@@ -82,7 +92,7 @@ const SAMPLE_COLLAB_GROUP: CollabGroup = {
 
 const SIGNED_OUT_CLOUD: CloudConnectionStatus = {
   loggedIn: false,
-  serverUrl: 'https://cloud.fugue.dev',
+  serverUrl: 'https://fugue-cloud.ravokitor.com',
   deviceId: 'dev-win-1',
   deviceName: 'Windows Studio',
   hostRelayEnabled: false,
@@ -320,7 +330,7 @@ describe('Phase 3B Shell & Sidebar UI discipline', () => {
         locale: 'zh-CN',
         status: SIGNED_OUT_CLOUD,
         platform: 'windows',
-        onStartOAuth: async () => ({ authorizeUrl: 'https://cloud.fugue.dev/oauth', state: 'st' }),
+        onStartOAuth: async () => ({ authorizeUrl: 'https://fugue-cloud.ravokitor.com/oauth', state: 'st' }),
         onVerifyEmail: asyncNoop
       })
     );
@@ -343,11 +353,84 @@ describe('Phase 3B Shell & Sidebar UI discipline', () => {
         locale: 'en',
         status: SIGNED_OUT_CLOUD,
         platform: 'macos',
-        onStartOAuth: async () => ({ authorizeUrl: 'https://cloud.fugue.dev/oauth', state: 'st' }),
+        onStartOAuth: async () => ({ authorizeUrl: 'https://fugue-cloud.ravokitor.com/oauth', state: 'st' }),
         onVerifyEmail: asyncNoop
       })
     );
     expect(macHtml).toContain('data-oauth-provider="apple"');
+    expect(winHtml).toContain(`href="${FUGUE_PRIVACY_POLICY_URL}"`);
+    expect(winHtml).toContain(`href="${FUGUE_TERMS_OF_SERVICE_URL}"`);
+    expect(winHtml).toContain('隐私政策');
+    expect(winHtml).toContain('服务条款');
+    expect(winHtml).not.toContain('data-testid="account-delete-section"');
+    expect(defaultCloudConnectionStatus().serverUrl).toBe('https://fugue-cloud.ravokitor.com');
+    expect(DEFAULT_PRODUCTION_CLOUD_SERVER_URL).toBe('https://fugue-cloud.ravokitor.com');
+
+    // Signed-in state surfaces permanent delete account trigger + 2-step confirmation + legal links
+    const signedInStatus: CloudConnectionStatus = {
+      ...SIGNED_OUT_CLOUD,
+      loggedIn: true,
+      user: {
+        userId: 'usr-1',
+        email: 'founder@example.test',
+        displayName: 'Founder',
+        providers: ['email'],
+        createdAt: 100
+      }
+    };
+    const signedInHtml = renderToStaticMarkup(
+      createElement(AccountSyncDialog, {
+        open: true,
+        onClose: noop,
+        locale: 'zh-CN',
+        status: signedInStatus,
+        onLogout: asyncNoop,
+        onDeleteAccount: asyncNoop
+      })
+    );
+    expect(signedInHtml).toContain('data-testid="account-delete-section"');
+    expect(signedInHtml).toContain('data-testid="account-delete-trigger-btn"');
+    expect(signedInHtml).toContain('永久注销账号');
+    expect(signedInHtml).toContain(`href="${FUGUE_PRIVACY_POLICY_URL}"`);
+    expect(signedInHtml).toContain(`href="${FUGUE_TERMS_OF_SERVICE_URL}"`);
+
+    const onConfirmDelete = vi.fn();
+    const confirmFooterHtml = renderToStaticMarkup(
+      createElement(AccountComplianceFooter, {
+        locale: 'en',
+        m: getMessages('en'),
+        isSignedIn: true,
+        hasDeleteAccount: true,
+        confirmDeleteOpen: true,
+        deletingAccount: false,
+        onRequestDeleteConfirm: noop,
+        onCancelDeleteConfirm: noop,
+        onConfirmDeleteAccount: onConfirmDelete
+      })
+    );
+    expect(confirmFooterHtml).toContain('data-testid="account-delete-confirm-panel"');
+    expect(confirmFooterHtml).toContain('data-testid="account-delete-confirm-btn"');
+    expect(confirmFooterHtml).toContain('Confirm Permanent Deletion');
+    expect(confirmFooterHtml).toContain('Privacy Policy');
+    expect(confirmFooterHtml).toContain('Terms of Service');
+
+    // GeneralSettingsPanel also exposes soft Privacy Policy & Terms of Service links
+    const generalSettingsHtml = renderToStaticMarkup(
+      createElement(GeneralSettingsPanel, {
+        locale: 'zh-CN',
+        resetNonce: 0,
+        themePreference: 'dark',
+        localePreference: 'zh-CN',
+        sendShortcut: 'enter',
+        onChangeTheme: noop,
+        onChangeLocale: noop,
+        onChangeSendShortcut: noop,
+        onError: noop
+      })
+    );
+    expect(generalSettingsHtml).toContain('data-testid="legal-compliance-links"');
+    expect(generalSettingsHtml).toContain(`href="${FUGUE_PRIVACY_POLICY_URL}"`);
+    expect(generalSettingsHtml).toContain(`href="${FUGUE_TERMS_OF_SERVICE_URL}"`);
   });
 
   it('ColdEmptyStage and Labs prefs helpers enforce §2.2 & §3.2 rules cleanly', () => {
@@ -478,7 +561,7 @@ describe('Phase 3B Shell & Sidebar UI discipline', () => {
     expect(paletteHtml).toContain('data-testid="command-palette"');
     expect(paletteHtml).toContain('Refactor Desktop Shell');
 
-    const payload = 'fugue://pair?server=https%3A%2F%2Fcloud.fugue.dev&token=tok-123&deviceId=d1';
+    const payload = 'fugue://pair?server=https%3A%2F%2Ffugue-cloud.ravokitor.com&token=tok-123&deviceId=d1';
     const matrix = encodeQrMatrix(payload);
     expect(matrix).not.toBeNull();
     expect(buildQrSvgPath(matrix!).length).toBeGreaterThan(150);

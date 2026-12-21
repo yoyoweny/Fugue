@@ -26,6 +26,15 @@ export interface AccountSyncMessages {
   selfHostedServerHint: string;
   signOut: string;
   signingOut: string;
+  deleteAccount: string;
+  deletingAccount: string;
+  deleteAccountHint: string;
+  deleteAccountConfirmTitle: string;
+  deleteAccountConfirmDesc: string;
+  deleteAccountConfirmAction: string;
+  accountDeletedNotice: string;
+  privacyPolicy: string;
+  termsOfService: string;
   e2eeTitle: string;
   e2eeReady: string;
   e2eeLocked: string;

@@ -14,7 +14,7 @@ import {
   type SyncedSkillEntry, type WorkspaceRootState
 } from '../core/mobile-types';
 import { CloudApiClient, HostRelayClient, LanDirectClient, normalizeCloudServerUrl, type LanEndpointTarget, type MobileFetchLike } from '../core/relay';
-import { applyAuthSession, checkStoreAndroidAppUpdate, connectStoreRelayWithFreshToken, loginStoreWithEmail, loginStoreWithOAuth, logoutStore, pairStoreWithDesktopQr, refreshStoreAccountDevices, refreshStoreRelayTokenIfExpiring, revokeStoreAccountDevice } from './auth-slice';
+import { applyAuthSession, checkStoreAndroidAppUpdate, connectStoreRelayWithFreshToken, deleteStoreAccount, loginStoreWithEmail, loginStoreWithOAuth, logoutStore, pairStoreWithDesktopQr, refreshStoreAccountDevices, refreshStoreRelayTokenIfExpiring, revokeStoreAccountDevice } from './auth-slice';
 import { handleStoreEncryptedEventError, handleStoreHostE2eeState, maybeAutoRefreshSelectedCloudHost, resetInFlightRefreshesForDisconnect, runDedupedHostRefresh } from './host-refresh-guard';
 import { buildCombinedHostDevicesList, connectStoreLanHost, createStoreRemoteAgentOnHost, getStoreHostWorkspaceGitDiff, handleStorePresenceUpdate, listStoreHostAcpAgents, reconnectStoreLanHost, refreshStoreHostWorkspace, removeStoreLanHost, selectStoreNode, selectStoreRemoteAgent, stopStoreAllSwarmOnHost } from './hosts-slice';
 import { switchStoreThreadToHostEngine } from './host-thread-bridge';
@@ -375,6 +375,7 @@ export class MobileStore implements MobileStoreInternals {
     return checkStoreAndroidAppUpdate(this, currentVersion);
   }
   logout(): Promise<void> { return logoutStore(this); }
+  deleteAccount(): Promise<void> { return deleteStoreAccount(this); }
 
   getOrDeriveKeyMaterial(passphrase: string, kdfSaltBase64?: string): Promise<DerivedE2eeKeyMaterial> {
     return getOrDeriveStoreKeyMaterial(this, passphrase, kdfSaltBase64);

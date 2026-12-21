@@ -152,10 +152,12 @@ export function defaultAcpAgentDescriptors(): AcpAgentDescriptor[] {
   ];
 }
 
+export const DEFAULT_PRODUCTION_CLOUD_SERVER_URL = 'https://fugue-cloud.ravokitor.com';
+
 export function defaultCloudConnectionStatus(): CloudConnectionStatus {
   return {
     loggedIn: false,
-    serverUrl: 'https://cloud.fugue.dev',
+    serverUrl: DEFAULT_PRODUCTION_CLOUD_SERVER_URL,
     deviceId: 'local-device',
     deviceName: 'This Device',
     hostRelayEnabled: false,

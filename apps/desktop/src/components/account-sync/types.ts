@@ -4,6 +4,7 @@ import type {
   CloudCompleteOAuthRpcResult,
   CloudConnectionStatus,
   CloudCreatePairTokenRpcResult,
+  CloudDeleteAccountRpcResult,
   CloudLogoutRpcResult,
   CloudRequestEmailCodeRpcParams,
   CloudRequestEmailCodeRpcResult,
@@ -48,6 +49,7 @@ export interface AccountSyncDialogProps {
     params: CloudCompleteOAuthRpcParams
   ) => Promise<CloudCompleteOAuthRpcResult | CloudConnectionStatus | void>;
   onLogout?: () => Promise<CloudLogoutRpcResult | CloudConnectionStatus | void>;
+  onDeleteAccount?: () => Promise<CloudDeleteAccountRpcResult | CloudConnectionStatus | void>;
   onUnlockSync?: (
     params: CloudUnlockSyncRpcParams
   ) => Promise<CloudUnlockSyncRpcResult | CloudConnectionStatus | void>;

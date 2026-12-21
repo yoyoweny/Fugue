@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-lang="zh"
+  data-title-zh="隐私政策 — Fugue（赋格）"
+  data-title-en="Privacy Policy — Fugue">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    (() => {
+      try {
+        const p = new URLSearchParams(location.search);
+        const t = p.get('theme') || localStorage.getItem('fugue-color-scheme');
+        if (t === 'dark' || t === 'light') {
+          document.querySelector('meta[name="color-scheme"]').content = t;
+          document.documentElement.setAttribute('data-theme', t);
+        }
+        const l = p.get('lang') || localStorage.getItem('fugue-lang') || ((navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en');
+        document.documentElement.setAttribute('data-lang', l === 'en' ? 'en' : 'zh');
+        document.documentElement.setAttribute('lang', l === 'en' ? 'en' : 'zh-CN');
+      } catch {}
+    })();
+  </script>
+  <title>隐私政策 — Fugue（赋格）</title>
+  <meta name="description" content="Fugue Privacy Policy: local-first workspace residency, optional end-to-end encrypted cloud sync, minimal login metadata, zero ad tracking, and full user deletion rights.">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="canonical" href="https://fugue.ravokitor.com/privacy.html">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link visually-hidden" href="#main">
+    <span class="l-zh">跳至正文</span><span class="l-en">Skip to main content</span>
+  </a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand-link" href="./index.html" aria-label="Fugue">
+        <svg class="brand-mark" viewBox="0 0 240 240" fill="currentColor" aria-hidden="true">
+          <path d="M 60 78 A 40 40 0 0 1 100 38 L 170 38 A 12 12 0 0 1 182 50 L 182 68 A 12 12 0 0 1 170 80 L 114.72 80 A 6.72 6.72 0 0 0 108 86.72 L 108 91.51 A 6 6 0 0 1 106.24 95.76 L 70.24 131.76 A 6 6 0 0 1 60 127.51 Z"/>
+          <path d="M 116.24 105.76 A 6 6 0 0 1 120.49 104 L 156 104 A 12 12 0 0 1 168 116 L 168 132 A 12 12 0 0 1 156 144 L 118 144 A 10 10 0 0 0 108 154 L 108 190 A 12 12 0 0 1 96 202 L 72 202 A 12 12 0 0 1 60 190 L 60 164.49 A 6 6 0 0 1 61.76 160.24 Z"/>
+        </svg>
+        <span>Fugue</span>
+        <span class="brand-sub l-zh">赋格</span>
+      </a>
+
+      <div class="header-right">
+        <nav aria-label="Primary">
+          <ul class="site-nav">
+            <li><a href="./index.html"><span class="l-zh">首页</span><span class="l-en">Home</span></a></li>
+            <li><a href="./privacy.html" aria-current="page"><span class="l-zh">隐私</span><span class="l-en">Privacy</span></a></li>
+            <li><a href="./terms.html"><span class="l-zh">条款</span><span class="l-en">Terms</span></a></li>
+            <li><a href="./delete-account.html"><span class="l-zh">账号注销</span><span class="l-en">Deletion</span></a></li>
+          </ul>
+        </nav>
+
+        <div class="header-controls">
+          <button class="ctrl-btn" type="button" data-lang-toggle aria-label="Switch language to English">EN</button>
+          <button class="ctrl-btn ctrl-btn-icon" type="button" data-theme-toggle aria-label="切换主题">
+            <span class="icon-sun" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/>
+              </svg>
+            </span>
+            <span class="icon-moon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20.2 14.5A8.2 8.2 0 1 1 9.5 3.8a6.5 6.5 0 0 0 10.7 10.7Z"/>
+              </svg>
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="doc-page" tabindex="-1">
+    <article class="wrap-read">
+      <header class="doc-header">
+        <h1 class="doc-title">
+          <span class="l-zh">Fugue（赋格）隐私政策</span>
+          <span class="l-en">Fugue Privacy Policy</span>
+        </h1>
+        <div class="doc-meta">
+          <span><span class="l-zh">生效与更新日期：2026-04-01</span><span class="l-en">Effective &amp; Updated: April 1, 2026</span></span>
+          <span><span class="l-zh">联系邮箱：</span><span class="l-en">Contact: </span><a href="mailto:support@ravokitor.com">support@ravokitor.com</a></span>
+        </div>
+      </header>
+
+      <!-- Simplified Chinese Version -->
+      <div class="doc-body" data-lang-block="zh" lang="zh-CN">
+        <section class="doc-summary">
+          <h2>核心隐私承诺（一目了然）</h2>
+          <ul>
+            <li><strong>本地工作区代码绝不上传</strong>：你的项目源码、本地文件、Git 历史与终端输出始终保留在你的设备上，不经授权绝不发送至 Fugue 服务器。</li>
+            <li><strong>可选云端同步全程端到端加密（E2EE）</strong>：你可完全免登录离线使用 Fugue；如主动开启云端同步，密钥与敏感配置在设备本地加密后再上传，服务器无法解密明文。</li>
+            <li><strong>零广告追踪与零画像出售</strong>：不接入任何第三方广告 SDK，不进行跨应用追踪，不向任何第三方出售或出租你的数据。</li>
+            <li><strong>随时导出与一键彻底注销</strong>：可在客户端「设置 → 账号 → 注销账号」立即永久删除云端账号与同步密文。</li>
+          </ul>
+        </section>
+
+        <h2>1. 适用范围</h2>
+        <p>本隐私政策适用于由 Fugue 项目团队（以下简称“我们”）提供的桌面客户端 <strong>Fugue</strong>（macOS / Windows）、移动伴侣应用 <strong>Fugue Go</strong>（iOS / Android）、官方网站 <code>https://fugue.ravokitor.com</code> 以及可选的云端同步与中继服务 <code>https://fugue-cloud.ravokitor.com</code>。</p>
+
+        <h2>2. 本地优先与代码不上传原则</h2>
+        <p>Fugue 是一款本地优先（Local-First）的开源工作台。你无需注册或登录即可在本地完整使用所有核心能力。你的本地代码仓库、工作区文件、本机智能体（如 DSH、Claude Code、Codex、Gemini、OpenCode）运行日志、本地 SQLite 会话数据库与系统凭证均保存在你的本地设备中，<strong>不会上传至 Fugue 云端服务器</strong>。</p>
+
+        <h2>3. 可选云端同步与端到端加密（E2EE）</h2>
+        <p>仅当你主动登录账号并开启跨端同步或移动端远程接续功能时，客户端才会与 <code>https://fugue-cloud.ravokitor.com</code> 通信：</p>
+        <ul>
+          <li><strong>端到端加密载荷</strong>：同步的会话状态信封、API 密钥配置与敏感偏好在离开你的设备前，即由你本地持有的加密密钥完成端到端加密（E2EE）。Fugue 服务器仅托管不可读密文信封及同步所需的最小时间戳与删除墓碑标记，无法查阅或还原你的明文内容。</li>
+          <li><strong>直连第三方模型服务</strong>：当你配置自有 API 密钥直连第三方模型服务商（例如 OpenAI、Anthropic、Google、DeepSeek 等）或使用本机智能体时，模型请求直接从你的设备发往对应服务商，不经过 Fugue 代理中转，相关处理受该第三方服务商的隐私政策约束。</li>
+        </ul>
+
+        <h2>4. 我们收集的最小化信息</h2>
+        <p>我们严格遵循数据最小化原则，仅在提供你主动启用的云端同步功能时收集以下必要信息：</p>
+        <ul>
+          <li><strong>登录与身份标识</strong>：电子邮箱地址，或当你选择通过 <strong>Sign in with Apple</strong>、<strong>Google OAuth</strong> 登录时，由对应身份提供方返回的基础账号标识（稳定用户 ID 与电子邮箱）。对于通过 Google OAuth 获取的数据，我们严格遵守 <em>Google API Services User Data Policy</em>（包括其中的 <em>Limited Use</em> 要求），仅用于身份认证与账号关联，绝不用于广告、画像或与第三方共享。</li>
+          <li><strong>最小化设备与同步元数据</strong>：你命名的设备显示名称、操作系统平台（macOS / Windows / iOS / Android）、应用版本号、用于桌面端与 Fugue Go 配对的临时中继会话令牌及最近同步时间戳。</li>
+          <li><strong>安全与运行日志</strong>：云端接口为防御滥用与故障排查会短时记录基础请求元数据（如 HTTP 状态码、错误代码与限流计数），绝不记录请求明文、提示词、代码内容或 API 密钥。</li>
+        </ul>
+
+        <h2>5. 零广告、零跨应用追踪与第三方共享</h2>
+        <p>Fugue 客户端与官方网站均<strong>不包含</strong>任何第三方广告 SDK、行为分析埋点或跨应用追踪标识符（不收集 IDFA / GAID）。我们不会出售、出租或交易你的个人信息。仅在托管云端基础设施（加密存储与反向代理网络）或履行强制法律义务的必要限度内，最小化处理路由信息。</p>
+
+        <h2>6. 数据保留、导出与你的权利</h2>
+        <ul>
+          <li><strong>本地数据完全归你所有</strong>：你的本地会话与文件以开放格式存储在你的设备目录中，你可随时自行备份、导出或删除。</li>
+          <li><strong>云端保留期限</strong>：云端账号信息与加密同步信封仅在你的账号存续期间保留。一旦你发起注销，活跃账号、OAuth 绑定、设备令牌与所有加密同步信封将<strong>立即永久删除</strong>；底层加密容灾备份将在 30 天内自动轮转销毁。</li>
+          <li><strong>查阅、更正与删除权</strong>：依据适用隐私法律（包括 GDPR、CCPA 及个人信息保护法），你有权查阅、更正、导出你的账号信息，撤回同步授权或随时彻底注销账号。具体操作请见<a href="./delete-account.html">《账号与数据删除指引》</a>。</li>
+        </ul>
+
+        <h2>7. 未成年人保护与政策更新</h2>
+        <p>Fugue 面向开发者与成年专业用户，不面向 13 周岁以下（或所在司法辖区规定的最低数字同意年龄以下）的未成年人，也不会刻意收集其个人信息。如本政策发生实质性变更，我们将在本页面顶部更新生效日期，并通过应用内或官网显著位置告知。</p>
+
+        <h2>8. 联系我们</h2>
+        <p>如对本隐私政策、数据安全或你的隐私权利有任何疑问，请发送邮件至 <a href="mailto:support@ravokitor.com">support@ravokitor.com</a>，我们将在合理期限内（通常不超过 7 个工作日）予以回复。</p>
+      </div>
+
+      <!-- English Version -->
+      <div class="doc-body" data-lang-block="en" lang="en" hidden>
+        <section class="doc-summary">
+          <h2>Privacy Summary at a Glance</h2>
+          <ul>
+            <li><strong>Local workspace code never leaves your machine</strong>: Your source repositories, files, Git history, and terminal outputs stay on your device and are never uploaded to Fugue servers.</li>
+            <li><strong>Optional end-to-end encrypted (E2EE) sync</strong>: You can use Fugue completely offline without an account. If you enable Cloud Sync, credentials and synced conversation envelopes are encrypted on-device before upload—we cannot read plaintext.</li>
+            <li><strong>Zero ad tracking or data profiling</strong>: No third-party ad SDKs, no cross-app tracking (no IDFA/GAID), and no selling or renting of user data.</li>
+            <li><strong>Export and instant permanent deletion</strong>: Delete your account and all cloud sync records anytime in <em>Settings → Account → Delete Account</em>.</li>
+          </ul>
+        </section>
+
+        <h2>1. Scope</h2>
+        <p>This Privacy Policy explains how the Fugue project team ("we", "us") handles information across <strong>Fugue</strong> desktop apps (macOS and Windows), <strong>Fugue Go</strong> mobile apps (iOS and Android), our website at <code>https://fugue.ravokitor.com</code>, and our optional Cloud Sync &amp; Relay service at <code>https://fugue-cloud.ravokitor.com</code>.</p>
+
+        <h2>2. Local-First Principle &amp; Zero Workspace Upload</h2>
+        <p>Fugue is built local-first and works fully offline without creating an account. Your source code, local directories, local agent execution logs (DSH, Claude Code, Codex, Gemini, OpenCode), local SQLite session databases, and local OS keychain secrets remain strictly on your device and are <strong>never uploaded to Fugue servers</strong>.</p>
+
+        <h2>3. Optional Cloud Sync &amp; End-to-End Encryption (E2EE)</h2>
+        <p>Communication with <code>https://fugue-cloud.ravokitor.com</code> occurs only when you voluntarily sign in and enable cross-device sync or mobile host relay:</p>
+        <ul>
+          <li><strong>Zero-Knowledge Encrypted Envelopes</strong>: Synchronized conversation cards, sensitive preferences, and synced provider configurations are encrypted client-side before transmission using keys held only on your devices. Our servers store opaque ciphertext envelopes alongside minimal sync timestamps and deletion tombstones, and cannot decrypt your content.</li>
+          <li><strong>Direct Third-Party Model Calls</strong>: When you supply your own API keys or local agents to connect to third-party providers (such as OpenAI, Anthropic, Google, or DeepSeek), requests go directly from your device to those providers under their respective privacy policies, without proxying plaintext through Fugue servers.</li>
+        </ul>
+
+        <h2>4. Minimal Information We Collect</h2>
+        <p>When you opt in to optional Cloud Sync, we collect only the minimum data strictly required to authenticate you and pair your devices:</p>
+        <ul>
+          <li><strong>Account &amp; Authentication Identifiers</strong>: Your email address, or—if you sign in with <strong>Sign in with Apple</strong> or <strong>Google OAuth</strong>—your stable provider subject ID and email address. Use of information received from Google APIs adheres strictly to the <em>Google API Services User Data Policy</em>, including the <em>Limited Use</em> requirements; it is used solely for authentication and never for advertising, profiling, or unauthorized third-party transfer.</li>
+          <li><strong>Minimal Device &amp; Sync Metadata</strong>: User-chosen device display name, platform (macOS, Windows, iOS, Android), app version, ephemeral relay tokens required to pair Desktop with Fugue Go, and last-synced timestamps.</li>
+          <li><strong>Security &amp; Operational Telemetry</strong>: Short-lived server request logs (HTTP status codes, rate-limit counters, error codes) used strictly to prevent abuse and maintain service availability. Logs never record prompts, source code, or API keys.</li>
+        </ul>
+
+        <h2>5. No Advertising, No Cross-App Tracking, No Data Sale</h2>
+        <p>Neither Fugue apps nor our website embed third-party advertising SDKs, behavioral trackers, or cross-app advertising identifiers (IDFA/GAID). We never sell, rent, or broker personal information. Data is processed only by essential cloud hosting infrastructure under strict security controls or when required by applicable law.</p>
+
+        <h2>6. Retention, Export &amp; Your Privacy Rights</h2>
+        <ul>
+          <li><strong>Local Ownership</strong>: Local databases and project files live directly on your device in open formats and can be exported, backed up, or erased anytime.</li>
+          <li><strong>Cloud Retention &amp; Deletion</strong>: Account metadata and encrypted sync envelopes are retained only while your account remains active. Upon account deletion, active credentials, OAuth links, device tokens, and encrypted cloud envelopes are <strong>permanently erased immediately</strong>; rolling encrypted infrastructure backups expire automatically within 30 days.</li>
+          <li><strong>Your Rights</strong>: Depending on your jurisdiction (including GDPR, CCPA, and PIPL), you have the right to access, correct, export, restrict, or delete your personal data and withdraw consent at any time. See our <a href="./delete-account.html">Account &amp; Data Deletion Guide</a>.</li>
+        </ul>
+
+        <h2>7. Children's Privacy &amp; Policy Updates</h2>
+        <p>Fugue is designed for developers and adult users and is not directed to children under 13 (or the minimum age of digital consent in your region). We do not knowingly collect personal information from children. Material policy updates will be posted here with an updated effective date.</p>
+
+        <h2>8. Contact Us</h2>
+        <p>For privacy inquiries, data export requests, or security concerns, email <a href="mailto:support@ravokitor.com">support@ravokitor.com</a>. We respond promptly, typically within 7 business days.</p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div><strong>Fugue</strong> · Apache-2.0 · © 2026 Fugue Contributors</div>
+      <nav aria-label="Footer">
+        <ul class="footer-links">
+          <li><a href="./index.html"><span class="l-zh">官网首页</span><span class="l-en">Home</span></a></li>
+          <li><a href="https://github.com/yoyoweny/Fugue" rel="noopener noreferrer" target="_blank">GitHub</a></li>
+          <li><a href="./privacy.html"><span class="l-zh">隐私政策</span><span class="l-en">Privacy Policy</span></a></li>
+          <li><a href="./terms.html"><span class="l-zh">服务条款</span><span class="l-en">Terms of Service</span></a></li>
+          <li><a href="./delete-account.html"><span class="l-zh">账号注销</span><span class="l-en">Delete Account</span></a></li>
+        </ul>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="./site.js" defer></script>
+</body>
+</html>

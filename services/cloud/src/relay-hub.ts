@@ -243,6 +243,21 @@ export class CloudRelayHub {
     this.broadcastPresence(userId);
   }
 
+  disconnectUser(userId: string, reason = 'Account deleted'): number {
+    const pool = this.connectionsByUser.get(userId);
+    let disconnected = 0;
+    if (pool) {
+      this.connectionsByUser.delete(userId);
+      for (const session of [...pool]) {
+        disconnected += 1;
+        session.replaced = true;
+        session.ws.close(4003, reason);
+      }
+    }
+    this.sseManager.closeUser(userId);
+    return disconnected;
+  }
+
   broadcastPresence(userId: string): void {
     const frame: CloudWireFrame = {
       type: 'relay.presence',

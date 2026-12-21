@@ -120,6 +120,10 @@ export class SqliteCloudStore implements CloudStore, SqliteContext {
     return this.users.getUserById(userId);
   }
 
+  deleteUserAccount(userId: string, now: number): boolean {
+    return this.users.deleteUserAccount(userId, now);
+  }
+
   getUserByEmail(email: string): StoredUserRecord | null {
     return this.users.getUserByEmail(email);
   }

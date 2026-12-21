@@ -19,6 +19,7 @@ import { SwipeableOtherDeviceRow } from '../devices/SwipeableOtherDeviceRow';
 import {
   SettingsGroupSurface, SettingsSectionHeader, type SettingsSubScreenCommonProps
 } from '../SettingsShared';
+import { AccountExitActions } from './DeleteAccountConfirmSheet';
 import { SyncDomainList } from './SyncDomainList';
 
 export interface AccountSignedInViewProps extends SettingsSubScreenCommonProps {
@@ -315,25 +316,14 @@ export function AccountSignedInView({
         </SettingsGroupSurface>
       </View>
 
-      <SettingsGroupSurface palette={palette}>
-        <Pressable
-          onPress={() => {
-            triggerWarningHaptic(snapshot.hapticsEnabled);
-            void store.logout();
-          }}
-          style={({ pressed }) => [
-            styles.signOutBtn,
-            { backgroundColor: pressed ? palette.pressed : 'transparent' }
-          ]}
-        >
-          <Text
-            maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-            style={[styles.signOutText, { color: palette.rose }]}
-          >
-            {t.signOut}
-          </Text>
-        </Pressable>
-      </SettingsGroupSurface>
+      <AccountExitActions
+        store={store}
+        email={snapshot.authSession.user.email}
+        hapticsEnabled={snapshot.hapticsEnabled}
+        palette={palette}
+        t={t}
+        locale={locale}
+      />
 
       <DeviceRevokeSheet
         device={inspectingDevice}
@@ -390,7 +380,5 @@ const styles = StyleSheet.create({
     paddingHorizontal: STUDIO_SPACING.md, paddingVertical: 2, borderRadius: STUDIO_METRICS.radiusPill
   },
   microTagText: { fontSize: 11, fontWeight: '600' },
-  deviceSubText: { fontSize: 12.5, flexShrink: 1 },
-  signOutBtn: { minHeight: 50, alignItems: 'center', justifyContent: 'center' },
-  signOutText: { fontSize: 15.5, fontWeight: '600' }
+  deviceSubText: { fontSize: 12.5, flexShrink: 1 }
 });

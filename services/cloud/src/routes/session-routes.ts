@@ -212,3 +212,22 @@ export async function handleLogout(
 
   ctx.sendJson(req, res, 200, { ok: true });
 }
+
+export function handleDeleteAccount(
+  ctx: CloudRouteContext,
+  req: IncomingMessage,
+  res: ServerResponse
+): void {
+  const user = ctx.authenticateRequest(req);
+  const deletedAt = Date.now();
+  const deleted = ctx.store.deleteUserAccount(user.userId, deletedAt);
+  if (!deleted) {
+    throw new CloudHttpError(401, 'user_not_found', 'User account no longer exists');
+  }
+  ctx.relayHub.disconnectUser(user.userId, 'Account deleted');
+  ctx.sendJson(req, res, 200, {
+    ok: true,
+    deletedUserId: user.userId,
+    deletedAt
+  });
+}

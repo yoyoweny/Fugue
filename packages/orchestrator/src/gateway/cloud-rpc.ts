@@ -8,6 +8,7 @@ import type {
   CloudAuthProvider,
   CloudCompleteOAuthRpcResult,
   CloudCreatePairTokenRpcResult,
+  CloudDeleteAccountRpcResult,
   CloudGetStatusRpcResult,
   CloudLogoutRpcResult,
   CloudProxyRemoteRpcResult,
@@ -107,6 +108,11 @@ export function registerCloudRpcMethods(ctx: {
   );
 
   registerMethod('cloud.logout', async (): Promise<CloudLogoutRpcResult> => cloud.logout());
+
+  registerMethod(
+    'cloud.deleteAccount',
+    async (): Promise<CloudDeleteAccountRpcResult> => cloud.deleteAccount()
+  );
 
   registerMethod('cloud.unlockSync', async (params): Promise<CloudUnlockSyncRpcResult> => {
     const passphrase = readRpcRequiredString(params, 'passphrase');

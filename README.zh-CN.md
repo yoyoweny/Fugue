@@ -2,7 +2,9 @@
 
 # Fugue（赋格）
 
-**零黑盒框架、全链路可透视的 AI Agent Harness 核心运行时、跨端协同工作台（`桌面端 · 移动端 · 端到端加密云中继`）与多项目多智能体编排引擎（`v0.8.0`）。**
+**零黑盒框架、全链路可透视的 AI Agent Harness 核心运行时、跨端协同工作台（`桌面端 · 移动端 · 端到端加密云中继`）与多项目多智能体编排引擎（`v0.8.4`）。**
+
+[官网与下载](https://fugue.ravokitor.com) · [隐私政策](https://fugue.ravokitor.com/privacy.html) · [服务条款](https://fugue.ravokitor.com/terms.html) · [Apache-2.0 开源协议](./LICENSE)
 
 Fugue（赋格）从第一性原理正向构建（拒绝引入重度黑盒 Agent 框架），将国内外异构大模型接口（OpenAI、Anthropic、Google Gemini、DeepSeek、千问 Qwen、MiniMax、智谱 GLM 及自定义 OpenAI 兼容端点）与 5 款本地 ACP CLI 引擎（`Claude Code`、`Codex`、`Gemini CLI`、`DSH CLI`、`OpenCode`）统一收纳进桌面端、移动端（`Fugue Go`）与可选端到端加密云同步体系中。
 
@@ -33,3 +35,11 @@ Fugue（赋格）从第一性原理正向构建（拒绝引入重度黑盒 Agent
 | **工程待办清单** | [docs/BACKLOG.md](./docs/BACKLOG.md) | [docs/BACKLOG.zh-CN.md](./docs/BACKLOG.zh-CN.md) |
 | **研发协作与开源安全规范** | [AGENTS.md](./AGENTS.md) | [AGENTS.zh-CN.md](./AGENTS.zh-CN.md) |
 | **远程构建与发布细则** | [docs/CONTRIBUTING.md](./docs/CONTRIBUTING.md) | [docs/CONTRIBUTING.zh-CN.md](./docs/CONTRIBUTING.zh-CN.md) |
+
+---
+
+## 官网、下载与开源协议
+
+* **官网与安装包下载**：[https://fugue.ravokitor.com](https://fugue.ravokitor.com)
+* **隐私与条款**：[隐私政策](https://fugue.ravokitor.com/privacy.html) · [服务条款](https://fugue.ravokitor.com/terms.html)
+* **开源协议**：本项目基于 **Apache-2.0** 协议开源，详见 [LICENSE](./LICENSE)。

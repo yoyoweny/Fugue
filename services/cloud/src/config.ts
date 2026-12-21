@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { CloudAuthProvider } from '@fugue/protocol';
+import { extractDomainFromEmail } from './smtp-client.js';
 import type { CloudServerConfig } from './types.js';
 
 const PEM_HEADER_PREFIX = ['-----', 'BEGIN '].join('');
@@ -89,7 +90,8 @@ export function loadCloudConfigFromEnv(
     : undefined;
 
   const hasExternalEmailGateway = Boolean(
-    readOptionalTrimmed(env.RESEND_API_KEY) ||
+    readOptionalTrimmed(env.SMTP_HOST) ||
+      readOptionalTrimmed(env.RESEND_API_KEY) ||
       readOptionalTrimmed(env.EMAIL_WEBHOOK_URL)
   );
 
@@ -183,13 +185,27 @@ export function loadCloudConfigFromEnv(
         bundleId: readOptionalTrimmed(env.APPLE_BUNDLE_ID)
       }
     },
-    email: {
-      fromAddress:
-        readOptionalTrimmed(env.EMAIL_FROM) ?? 'Fugue Cloud <noreply@fugue.local>',
-      resendApiKey: readOptionalTrimmed(env.RESEND_API_KEY),
-      webhookUrl: readOptionalTrimmed(env.EMAIL_WEBHOOK_URL),
-      webhookBearerToken: readOptionalTrimmed(env.EMAIL_WEBHOOK_BEARER_TOKEN)
-    },
+    email: (() => {
+      const fromAddress =
+        readOptionalTrimmed(env.EMAIL_FROM) ?? 'Fugue Cloud <noreply@fugue.local>';
+      const smtpHost = readOptionalTrimmed(env.SMTP_HOST);
+      const smtpUser = readOptionalTrimmed(env.SMTP_USER);
+      const smtpPass = readOptionalTrimmed(env.SMTP_PASS);
+      const smtpEhloDomain =
+        readOptionalTrimmed(env.SMTP_EHLO_DOMAIN) ?? extractDomainFromEmail(fromAddress);
+      return {
+        fromAddress,
+        ...(smtpHost ? { smtpHost } : {}),
+        smtpPort: readPositiveInt(env.SMTP_PORT, 25),
+        smtpSecure: readBoolean(env.SMTP_SECURE, false),
+        ...(smtpUser ? { smtpUser } : {}),
+        ...(smtpPass ? { smtpPass } : {}),
+        smtpEhloDomain,
+        resendApiKey: readOptionalTrimmed(env.RESEND_API_KEY),
+        webhookUrl: readOptionalTrimmed(env.EMAIL_WEBHOOK_URL),
+        webhookBearerToken: readOptionalTrimmed(env.EMAIL_WEBHOOK_BEARER_TOKEN)
+      };
+    })(),
     push: {
       apns: {
         teamId: readOptionalTrimmed(env.APNS_TEAM_ID ?? env.APPLE_TEAM_ID),

@@ -175,6 +175,34 @@ export async function logoutCloud(ctx: WorkbenchStoreContext): Promise<CloudConn
   return status;
 }
 
+export async function deleteCloudAccount(
+  ctx: WorkbenchStoreContext
+): Promise<CloudConnectionStatus> {
+  const state = ctx.getState();
+  const client = ctx.getClient();
+  const isLive = state.connectionMode === 'live' && Boolean(client);
+  let status: CloudConnectionStatus;
+  if (isLive && client) {
+    const res = await client.deleteCloudAccount();
+    status = res.status;
+  } else {
+    status = {
+      ...defaultCloudConnectionStatus(),
+      serverUrl: state.cloudStatus.serverUrl,
+      deviceId: state.cloudStatus.deviceId,
+      deviceName: state.cloudStatus.deviceName
+    };
+  }
+  if (isStaleCloudCall(ctx, isLive, client)) return status;
+  ctx.remoteAgentIdByTargetKey.clear();
+  ctx.setState((prev) => ({
+    ...prev,
+    cloudStatus: status,
+    remoteTargetByKey: {}
+  }));
+  return status;
+}
+
 export async function unlockCloudSync(
   ctx: WorkbenchStoreContext,
   passphrase: string

@@ -112,7 +112,7 @@ export async function handleMcpMemoryJsonRpc(
       },
       serverInfo: {
         name: MCP_MEMORY_SERVER_NAME,
-        version: deps.serverVersion ?? '0.8.3'
+        version: deps.serverVersion ?? '0.8.4'
       }
     });
   }

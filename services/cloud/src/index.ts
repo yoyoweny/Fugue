@@ -44,6 +44,16 @@ export {
 } from './server.js';
 export { SqliteCloudStore } from './store.js';
 export {
+  buildRfc5322Message,
+  dotStuffSmtpBody,
+  encodeRfc2047Subject,
+  extractDomainFromEmail,
+  extractEmailAddress,
+  sendSmtpMail,
+  type SmtpEmailPayload,
+  type SmtpTransportConfig
+} from './smtp-client.js';
+export {
   CloudHttpError,
   type ApnsPushConfig,
   type AppleOAuthConfig,

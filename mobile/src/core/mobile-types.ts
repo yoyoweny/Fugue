@@ -14,7 +14,7 @@ export const MOBILE_CLOUD_SYNC_DOMAINS: readonly CloudSyncDomain[] = [
 ];
 
 export const POCKET_DIRECT_NODE_ID = 'pocket-direct';
-export const PLACEHOLDER_CLOUD_SERVER_URL = 'https://cloud.fugue.app';
+export const PLACEHOLDER_CLOUD_SERVER_URL = 'https://fugue-cloud.ravokitor.com';
 export const DEFAULT_CLOUD_SERVER_URL: string =
   (typeof process !== 'undefined'
     ? (process.env.EXPO_PUBLIC_FUGUE_CLOUD_SERVER_URL ?? '')
@@ -23,7 +23,7 @@ export const DEFAULT_CLOUD_SERVER_URL: string =
     .trim()
     .replace(/\/+$/, '') || PLACEHOLDER_CLOUD_SERVER_URL;
 export const GENERAL_WORKSPACE_PROJECT_ID = 'proj-general';
-export const MOBILE_APP_VERSION = '0.8.3';
+export const MOBILE_APP_VERSION = '0.8.4';
 export const MAX_DIAGNOSTIC_LOG_ENTRIES = 100;
 
 export type ThemeTint = 'graphite' | 'mist' | 'paper' | 'oled';

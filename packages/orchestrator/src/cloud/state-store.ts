@@ -89,10 +89,10 @@ export function loadCloudMetadataSync(
     if (typeof parsed.serverUrl === 'string' && parsed.serverUrl.trim().length > 0) {
       try {
         const normalizedPersisted = normalizeServerUrl(parsed.serverUrl, defaultServerUrl);
-        if (
-          normalizedPersisted === LEGACY_PLACEHOLDER_CLOUD_SERVER_URL &&
-          defaultServerUrl !== LEGACY_PLACEHOLDER_CLOUD_SERVER_URL
-        ) {
+        const isLegacyPlaceholder =
+          normalizedPersisted === LEGACY_PLACEHOLDER_CLOUD_SERVER_URL ||
+          normalizedPersisted === 'https://cloud.fugue.dev';
+        if (isLegacyPlaceholder && defaultServerUrl !== normalizedPersisted) {
           serverUrl = defaultServerUrl;
           upgradedLegacyServerUrl = true;
         } else {

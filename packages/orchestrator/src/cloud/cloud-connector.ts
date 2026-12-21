@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type {
   CloudAuthProvider, CloudCompleteOAuthRpcParams, CloudCompleteOAuthRpcResult, CloudConnectionStatus,
-  CloudCreatePairTokenRpcResult, CloudDeviceSummary, CloudGetStatusRpcResult, CloudLanPairingInfo,
+  CloudCreatePairTokenRpcResult, CloudDeleteAccountRpcResult, CloudDeviceSummary, CloudGetStatusRpcResult, CloudLanPairingInfo,
   CloudLogoutRpcResult, CloudProxyRemoteRpcParams, CloudProxyRemoteRpcResult, CloudRequestEmailCodeRpcParams,
   CloudRequestEmailCodeRpcResult, CloudRevokeDeviceRpcParams, CloudRevokeDeviceRpcResult,
   CloudSetHostRelayRpcParams, CloudSetHostRelayRpcResult, CloudStartOAuthRpcParams, CloudStartOAuthRpcResult,
@@ -64,7 +64,7 @@ export class CloudConnector {
         return new GlobalWs(url);
       });
 
-    this.appVersion = options.appVersion ?? '0.8.3';
+    this.appVersion = options.appVersion ?? '0.8.4';
     this.getDeviceEnginesFn = options.getDeviceEngines;
     this.getActiveRunCountFn = options.getActiveRunCount;
     this.getLanPairingInfoFn = options.getLanPairingInfo;
@@ -307,6 +307,10 @@ export class CloudConnector {
 
   async logout(): Promise<CloudLogoutRpcResult> {
     return this.authClient.logout();
+  }
+
+  async deleteAccount(): Promise<CloudDeleteAccountRpcResult> {
+    return this.authClient.deleteAccount();
   }
 
   async unlockSync(params: CloudUnlockSyncRpcParams): Promise<CloudUnlockSyncRpcResult> {

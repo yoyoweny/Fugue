@@ -184,6 +184,27 @@ export class RelaySseManager {
     }
   }
 
+  closeUser(userId: string): number {
+    const pool = this.subscribersByUser.get(userId);
+    if (!pool) {
+      return 0;
+    }
+    this.subscribersByUser.delete(userId);
+    let closedCount = 0;
+    for (const sub of pool) {
+      sub.closed = true;
+      closedCount += 1;
+      if (!sub.res.destroyed && !sub.res.writableEnded) {
+        try {
+          sub.res.end();
+        } catch {
+          // Ignore stream close errors during account deletion.
+        }
+      }
+    }
+    return closedCount;
+  }
+
   closeAll(): void {
     for (const pool of this.subscribersByUser.values()) {
       for (const sub of pool) {

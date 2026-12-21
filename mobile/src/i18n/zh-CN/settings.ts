@@ -154,5 +154,8 @@ export const ZH_CN_SETTINGS: MobileSettingsStrings = {
   settingsLocalAgentConfigured: '已就绪',
   settingsLocalAgentUnavailable: '需电脑在线',
   settingsShareCrossEngineMemory: '跨引擎共享对话记忆',
-  settingsShareCrossEngineMemorySub: '切换智能体或随身直连时自动延续关键进度与近期对话'
+  settingsShareCrossEngineMemorySub: '切换智能体或随身直连时自动延续关键进度与近期对话',
+  aboutLegalSection: '隐私与条款',
+  aboutPrivacyPolicy: '《隐私政策》',
+  aboutTermsOfService: '《服务条款》'
 };

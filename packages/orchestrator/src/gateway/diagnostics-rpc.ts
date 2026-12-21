@@ -82,7 +82,7 @@ export function registerDiagnosticsRpcMethods(ctx: DiagnosticsRpcRegistrationCon
     const anonymousDiagnosticsEnabled = prefs.anonymousDiagnosticsEnabled ?? true;
 
     const built = buildRedactedDiagnosticBundle({
-      appVersion: appVersion ?? '0.8.3',
+      appVersion: appVersion ?? '0.8.4',
       runtime,
       platform: process.platform,
       arch: process.arch,

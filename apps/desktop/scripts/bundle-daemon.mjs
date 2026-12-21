@@ -74,7 +74,7 @@ await esbuild.build({
   external: ['node:*'],
   define: {
     __FUGUE_BUILD_CLOUD_SERVER_URL__: JSON.stringify(
-      process.env.FUGUE_CLOUD_SERVER_URL?.trim() || ''
+      process.env.FUGUE_CLOUD_SERVER_URL?.trim() || 'https://fugue-cloud.ravokitor.com'
     ),
     __FUGUE_BUILD_OVERLAY_ENDPOINT__: JSON.stringify(
       resolvedOverlay.external ? process.env.FUGUE_TELEMETRY_ENDPOINT?.trim() || '' : ''

@@ -72,6 +72,16 @@ export class CloudApiClient {
       }
       throw new Error(`Cloud request ${path} failed (${detail})`);
     }
+    if (res.status === 204) {
+      return undefined as T;
+    }
+    if (typeof res.text === 'function') {
+      const rawText = await res.text();
+      if (!rawText.trim()) {
+        return undefined as T;
+      }
+      return JSON.parse(rawText) as T;
+    }
     return (await res.json()) as T;
   }
 
@@ -204,6 +214,13 @@ export class CloudApiClient {
         ...(deviceId ? { deviceId } : {}),
         ...(refreshToken ? { refreshToken } : {})
       }
+    });
+  }
+
+  async deleteAccount(accessToken: string): Promise<void> {
+    await this.requestJson<unknown>('/v1/account', {
+      method: 'DELETE',
+      accessToken
     });
   }
 

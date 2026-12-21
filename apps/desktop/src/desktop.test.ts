@@ -7362,6 +7362,7 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
     await client.startCloudOAuth({ provider: 'github' });
     await client.completeCloudOAuth({ provider: 'github', code: 'oauth-code', state: 'st-1' });
     await client.logoutCloud();
+    await client.deleteCloudAccount();
     await client.unlockCloudSync({ passphrase: 'demo-passphrase-value' });
     await client.syncCloudNow();
     await client.setCloudHostRelay({ enabled: true, deviceName: 'Studio Mac' });
@@ -7381,13 +7382,14 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
       'cloud.startOAuth',
       'cloud.completeOAuth',
       'cloud.logout',
+      'cloud.deleteAccount',
       'cloud.unlockSync',
       'cloud.syncNow',
       'cloud.setHostRelay',
       'cloud.proxyRemoteRpc'
     ]);
     expect(calls[1]?.params).toEqual({ id: 'claude-code', enabled: true, probeNow: true });
-    expect(calls[12]?.params).toEqual({
+    expect(calls[13]?.params).toEqual({
       targetDeviceId: 'dev-home-mac',
       method: 'session.send',
       params: { prompt: 'hello' }
@@ -7470,6 +7472,13 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
     const loggedOut = await store.logoutCloud();
     expect(loggedOut.loggedIn).toBe(false);
     expect(loggedOut.e2eeUnlocked).toBe(false);
+
+    // Re-login and permanently delete account -> auto signs out & clears session
+    await store.verifyCloudEmail({ email: 'alice@example.invalid', code: '654321' });
+    const deletedAccount = await store.deleteCloudAccount();
+    expect(deletedAccount.loggedIn).toBe(false);
+    expect(deletedAccount.e2eeUnlocked).toBe(false);
+    expect(store.getSnapshot().cloudStatus.loggedIn).toBe(false);
 
     // 4. Workspace snapshot preserves acp:* draft engine types across restarts
     const memMap = new Map<string, string>();
@@ -7616,7 +7625,7 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
     ];
     const cloudStatus: CloudConnectionStatus = {
       loggedIn: true,
-      serverUrl: 'https://cloud.fugue.dev',
+      serverUrl: 'https://fugue-cloud.ravokitor.com',
       deviceId: 'dev-laptop',
       deviceName: 'Travel Laptop',
       hostRelayEnabled: false,
@@ -7764,7 +7773,7 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
               ok: true,
               status: {
                 loggedIn: true,
-                serverUrl: 'https://cloud.fugue.dev',
+                serverUrl: 'https://fugue-cloud.ravokitor.com',
                 deviceId: 'dev-self',
                 deviceName: 'Studio Mac',
                 hostRelayEnabled: true,

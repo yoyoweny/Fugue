@@ -101,6 +101,11 @@ export interface CloudLogoutRpcResult {
   status: CloudConnectionStatus;
 }
 
+export interface CloudDeleteAccountRpcResult {
+  ok: boolean;
+  status: CloudConnectionStatus;
+}
+
 export interface CloudUnlockSyncRpcParams {
   passphrase: string;
 }

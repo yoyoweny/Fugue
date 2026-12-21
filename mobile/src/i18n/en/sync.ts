@@ -42,5 +42,15 @@ export const EN_US_SYNC: MobileSyncStrings = {
   voiceOpenSettingsCta: 'Open Settings',
   voiceNeedsProviderHint: 'System speech unavailable — add OpenAI or Gemini for cloud transcription',
   voiceAddModelCta: 'Add model',
-  voiceTranscribeFailed: 'Could not transcribe audio — try again'
+  voiceTranscribeFailed: 'Could not transcribe audio — try again',
+
+  // v0.8.4 App Store Compliance: Account Deletion
+  deleteAccountCta: 'Delete Account',
+  deleteAccountFootnote:
+    'Permanently deletes your cloud account and synced data, and wipes all local account caches.',
+  deleteAccountConfirmTitle: 'Delete account permanently?',
+  deleteAccountConfirmMessage: (email) =>
+    `Account ${email}, all cloud-synced threads, encrypted secrets, and paired devices will be permanently erased and local caches wiped. This cannot be undone.`,
+  deleteAccountConfirmAction: 'Delete Account Permanently',
+  deletingAccountStatus: 'Deleting account…'
 };

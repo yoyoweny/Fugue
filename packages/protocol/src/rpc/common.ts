@@ -16,6 +16,7 @@ export type {
   CloudCompleteOAuthRpcResult,
   CloudConnectionStatus,
   CloudCreatePairTokenRpcResult,
+  CloudDeleteAccountRpcResult,
   CloudGetStatusRpcResult,
   CloudLanPairingInfo,
   CloudLogoutRpcResult,

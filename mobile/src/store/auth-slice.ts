@@ -367,3 +367,32 @@ export async function logoutStore(store: MobileStoreInternals): Promise<void> {
   store.updateSnapshot(resetPatch, false);
   await store.persistToStorage();
 }
+
+export async function deleteStoreAccount(store: MobileStoreInternals): Promise<void> {
+  const existing = store.snapshot.authSession;
+  if (!existing) {
+    store.raiseUiError('ERR_AUTH_FAILED');
+    throw new Error('Sign in to your Fugue account first.');
+  }
+  try {
+    await runWithFreshCloudToken(store, (token) => store.cloudApi.deleteAccount(token));
+  } catch (err) {
+    const code = store.classifyErrorCode(err, 'ERR_NETWORK');
+    store.recordLog(
+      'auth',
+      'error',
+      'Account deletion failed',
+      err instanceof Error ? err.message : String(err)
+    );
+    store.raiseUiError(code);
+    throw err;
+  }
+  store.authEpoch += 1;
+  store.e2eePassphrase = undefined;
+  store.relayClient.disconnect();
+  store.lastAccountUserId = undefined;
+  const resetPatch = wipeStoreAccountStateInMemory(store, { mode: 'logout' });
+  await enqueueAtomicAccountDiskWipe(store);
+  store.updateSnapshot(resetPatch, false);
+  await store.persistToStorage();
+}
