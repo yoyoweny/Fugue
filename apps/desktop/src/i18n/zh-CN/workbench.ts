@@ -135,6 +135,14 @@ export const ZH_CN_WORKBENCH: WorkbenchDomainMessages = {
     closePanel: '关闭右侧面板',
     refresh: '刷新',
     clear: '清空',
+    tabMenu: {
+      newTerminalTab: '新建终端标签',
+      newBrowserTab: '新建浏览器标签',
+      refresh: '刷新',
+      closeCurrentTab: '关闭当前标签',
+      closeOtherTabs: '关闭其他标签',
+      closeWorkbench: '关闭右侧工作台'
+    },
     diff: {
       notGitRepo: '当前目录不是 Git 仓库',
       cleanTree: '工作区干净，暂无未提交改动',

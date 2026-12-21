@@ -1,8 +1,10 @@
+import type { MouseEvent as ReactMouseEvent } from 'react';
 import { Globe, Plus, Sparkle, Terminal, X } from '@phosphor-icons/react';
 import { getMessages, type EffectiveLocale } from '../../i18n';
 import type { WorkbenchPaneTab, WorkbenchPaneTabKind } from '../../state/demo-data';
 import { extractBrowserTabTitle } from '../BrowserPane';
 import { renderFileGlyph } from './FileGlyph';
+import type { WorkbenchTabMenuTarget } from './workbench-tab-menu';
 import { pathBasename } from './workbench-utils';
 
 export interface WorkbenchSubTabStripProps {
@@ -13,6 +15,10 @@ export interface WorkbenchSubTabStripProps {
   instances: readonly WorkbenchPaneTab[];
   onSelectTabId: (tabId: string) => void;
   onCloseTabInstance: (tab: WorkbenchPaneTab) => void;
+  onTabContextMenu?: (
+    event: ReactMouseEvent<HTMLElement>,
+    target: WorkbenchTabMenuTarget
+  ) => void;
   onCreateNewTabForContext: () => void;
 }
 
@@ -24,6 +30,7 @@ export function WorkbenchSubTabStrip({
   instances,
   onSelectTabId,
   onCloseTabInstance,
+  onTabContextMenu,
   onCreateNewTabForContext
 }: WorkbenchSubTabStripProps) {
   const m = getMessages(locale);
@@ -72,6 +79,24 @@ export function WorkbenchSubTabStrip({
         return (
           <div
             key={tab.id}
+            data-testid={`workbench-subtab-${tab.id}`}
+            onMouseDown={(e) => {
+              if (e.button === 1) {
+                e.preventDefault();
+              }
+            }}
+            onAuxClick={(e) => {
+              if (e.button === 1) {
+                e.preventDefault();
+                e.stopPropagation();
+                onCloseTabInstance(tab);
+              }
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onTabContextMenu?.(e, { kind: tab.kind, tab });
+            }}
             className={`group inline-flex h-[22px] max-w-[168px] shrink-0 items-center gap-1 rounded-md pl-2 pr-1 text-[11.5px] transition-colors ${
               isCurrent
                 ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
@@ -89,12 +114,18 @@ export function WorkbenchSubTabStrip({
             </button>
             <button
               type="button"
+              data-testid={`workbench-subtab-close-${tab.id}`}
               aria-label={m.rightPanel.launcher.closeTab}
+              title={m.rightPanel.launcher.closeTab}
               onClick={(e) => {
                 e.stopPropagation();
                 onCloseTabInstance(tab);
               }}
-              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] opacity-65 hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] hover:opacity-100 cursor-pointer"
+              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-opacity duration-150 cursor-pointer ${
+                isCurrent
+                  ? 'opacity-65 hover:opacity-100'
+                  : 'opacity-0 group-hover:opacity-80 group-focus-within:opacity-80 hover:!opacity-100 focus-visible:opacity-100'
+              }`}
             >
               <X size={9} weight="bold" aria-hidden="true" />
             </button>

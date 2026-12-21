@@ -10,6 +10,7 @@ import { FileExplorerPane } from './workbench/FileExplorerPane';
 import { WorkbenchHeaderBar } from './workbench/WorkbenchHeaderBar';
 import { WorkbenchLauncherPane } from './workbench/WorkbenchLauncherPane';
 import { WorkbenchSubChatPane } from './workbench/WorkbenchSubChatPane';
+import { WorkbenchTabContextMenu } from './workbench/WorkbenchTabContextMenu';
 import { useWorkbenchDrawerController } from './workbench/useWorkbenchDrawerController';
 import { useWorkbenchResize } from './workbench/useWorkbenchResize';
 import type {
@@ -144,6 +145,7 @@ export function RightWorkbenchDrawer(props: RightWorkbenchDrawerProps) {
           onSelectDynamicKind={ctrl.handleSelectDynamicKind}
           onSelectTabId={onSelectTabId}
           onCloseTabInstance={ctrl.handleCloseTabInstance}
+          onTabContextMenu={ctrl.handleTabContextMenu}
           onCreateNewTabForContext={ctrl.handleCreateNewTabForContext}
           onClearSideChat={onClearSideChat}
           onCloseDrawer={onClose}
@@ -226,8 +228,11 @@ export function RightWorkbenchDrawer(props: RightWorkbenchDrawerProps) {
                 tabId={tab.id}
                 url={tab.url}
                 active={isCurrent}
-                occluded={Boolean(occluded || ctrl.moreMenuOpen || drawerAnimating)}
+                occluded={Boolean(
+                  occluded || ctrl.moreMenuOpen || ctrl.fallbackContextMenu || drawerAnimating
+                )}
                 resizing={dragging}
+                reloadSignal={ctrl.browserReloadNonceById[tab.id]}
                 onUrlChange={(nextUrl, nextTitle) => {
                   onUpdateTab(tab.id, {
                     url: nextUrl,
@@ -320,6 +325,13 @@ export function RightWorkbenchDrawer(props: RightWorkbenchDrawerProps) {
             activeModel={activeModel}
             onSelectTurn={onSelectTurn}
             onClose={onClose}
+          />
+        )}
+        {ctrl.fallbackContextMenu && (
+          <WorkbenchTabContextMenu
+            menu={ctrl.fallbackContextMenu}
+            onSelect={ctrl.handleSelectFallbackContextMenu}
+            onClose={ctrl.closeFallbackContextMenu}
           />
         )}
       </aside>

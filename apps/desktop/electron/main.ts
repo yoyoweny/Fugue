@@ -19,6 +19,10 @@ import {
   type ElectronBrowserOpenParams
 } from './browser-views';
 import { ElectronDaemonHost } from './daemon-host';
+import {
+  popupNativeContextMenu,
+  type NativeContextMenuPopupParams
+} from './context-menu';
 import { configureMacMockKeychainIfUnsigned } from './mac-codesign';
 import { ElectronAppMenuController } from './menu';
 import {
@@ -523,11 +527,15 @@ function registerIpcHandlers(): void {
     }
   );
 
-  // Native menu bar locale
+  // Native menu bar locale & OS context menus
   ipcMain.handle('menu:set-locale', (_event, locale: string) => {
     if (typeof locale === 'string') {
       menuController.setLocale(locale);
     }
+  });
+  ipcMain.handle('menu:popupContextMenu', (event, params: NativeContextMenuPopupParams) => {
+    const senderWin = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+    return popupNativeContextMenu(senderWin, params);
   });
 
   // Auto-updater

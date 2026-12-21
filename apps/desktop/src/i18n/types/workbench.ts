@@ -133,6 +133,14 @@ export interface RightPanelMessages {
   closePanel: string;
   refresh: string;
   clear: string;
+  tabMenu: {
+    newTerminalTab: string;
+    newBrowserTab: string;
+    refresh: string;
+    closeCurrentTab: string;
+    closeOtherTabs: string;
+    closeWorkbench: string;
+  };
   diff: {
     notGitRepo: string;
     cleanTree: string;

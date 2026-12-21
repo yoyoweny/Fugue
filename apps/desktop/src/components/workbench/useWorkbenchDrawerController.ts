@@ -1,6 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { getMessages } from '../../i18n';
-import { browserTabClose, ptyKill } from '../../services/native-workbench-client';
+import {
+  isNativeContextMenuSupported,
+  popupNativeContextMenu
+} from '../../services/desktop-bridge';
+import {
+  browserTabAction,
+  browserTabClose,
+  isNativeBrowserSupported,
+  ptyKill
+} from '../../services/native-workbench-client';
 import { ownRecordGet, withOwnRecordValue } from '../../state/helpers/preferences-storage';
 import type {
   OpenWorkbenchTabSpec,
@@ -14,10 +23,28 @@ import type {
   RightWorkbenchDrawerProps
 } from './types';
 import {
+  buildWorkbenchTabContextMenuItems,
+  executeWorkbenchTabContextAction,
+  type FallbackTabContextMenuState,
+  type WorkbenchTabMenuTarget
+} from './workbench-tab-menu';
+import {
   PROJECT_ONLY_PRIMARY_KINDS,
   makePtySessionId,
   pathBasename
 } from './workbench-utils';
+
+export function resolveTerminalPtySessionId(tab: WorkbenchPaneTab): string {
+  return tab.ptySessionId?.trim() || `pty-${tab.id}`;
+}
+
+export function disposeWorkbenchTabNativeResource(tab: WorkbenchPaneTab): void {
+  if (tab.kind === 'browser') {
+    void browserTabClose(tab.id).catch(() => undefined);
+  } else if (tab.kind === 'terminal') {
+    void ptyKill(resolveTerminalPtySessionId(tab)).catch(() => undefined);
+  }
+}
 
 export function useWorkbenchDrawerController(props: RightWorkbenchDrawerProps) {
   const {
@@ -31,6 +58,7 @@ export function useWorkbenchDrawerController(props: RightWorkbenchDrawerProps) {
     onOpenTab,
     onCloseTab,
     onUpdateTab,
+    onClose,
     gitDiff,
     onRefreshDiff,
     fileTree,
@@ -42,6 +70,9 @@ export function useWorkbenchDrawerController(props: RightWorkbenchDrawerProps) {
 
   const [omniboxQuery, setOmniboxQuery] = useState('');
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [fallbackContextMenu, setFallbackContextMenu] =
+    useState<FallbackTabContextMenuState | null>(null);
+  const [browserReloadNonceById, setBrowserReloadNonceById] = useState<Record<string, number>>({});
   const [treeLoading, setTreeLoading] = useState(false);
   const [diffLoading, setDiffLoading] = useState(false);
   const [fileCache, setFileCache] = useState<Record<string, CachedFileEntry>>({});
@@ -61,6 +92,7 @@ export function useWorkbenchDrawerController(props: RightWorkbenchDrawerProps) {
   useEffect(() => {
     setOmniboxQuery('');
     setMoreMenuOpen(false);
+    setFallbackContextMenu(null);
     diffAutoLoadedAgentRef.current = null;
     treeAutoLoadedAgentRef.current = null;
   }, [agentId]);
@@ -165,12 +197,45 @@ export function useWorkbenchDrawerController(props: RightWorkbenchDrawerProps) {
   }, [tabs, agentId, projectName, m.rightPanel.tabs.terminal, onUpdateTab]);
 
   const handleCloseTabInstance = (tab: WorkbenchPaneTab) => {
-    if (tab.kind === 'browser') {
-      void browserTabClose(tab.id).catch(() => undefined);
-    } else if (tab.kind === 'terminal' && tab.ptySessionId) {
-      void ptyKill(tab.ptySessionId).catch(() => undefined);
-    }
+    disposeWorkbenchTabNativeResource(tab);
     onCloseTab(tab.id);
+  };
+
+  const handleCloseOtherTabInstances = (keepTab: WorkbenchPaneTab) => {
+    const others = tabs.filter((tab) => tab.id !== keepTab.id);
+    if (others.length === 0) {
+      return;
+    }
+    onSelectTabId(keepTab.id);
+    for (const other of others) {
+      handleCloseTabInstance(other);
+    }
+  };
+
+  const handleRefreshBrowserTab = (tab: WorkbenchPaneTab) => {
+    if (isNativeBrowserSupported()) {
+      void browserTabAction({ tabId: tab.id, action: 'reload' }).catch(() => undefined);
+      return;
+    }
+    setBrowserReloadNonceById((prev) =>
+      withOwnRecordValue(prev, tab.id, (ownRecordGet(prev, tab.id) ?? 0) + 1)
+    );
+  };
+
+  const handleCreateTerminalTab = () => {
+    if (!isProjectAgent) {
+      return;
+    }
+    onOpenTab({
+      kind: 'terminal',
+      title: projectName || m.rightPanel.tabs.terminal,
+      ptySessionId: makePtySessionId(agentId),
+      reuseSingleton: false
+    });
+  };
+
+  const handleCreateBrowserTab = () => {
+    onOpenTab({ kind: 'browser', title: m.rightPanel.tabs.browser, reuseSingleton: false });
   };
 
   const morphOrOpenTab = (spec: OpenWorkbenchTabSpec) => {
@@ -236,16 +301,73 @@ export function useWorkbenchDrawerController(props: RightWorkbenchDrawerProps) {
 
   const handleCreateNewTabForContext = () => {
     if (activeKind === 'terminal' && isProjectAgent) {
-      onOpenTab({
-        kind: 'terminal',
-        title: projectName || m.rightPanel.tabs.terminal,
-        ptySessionId: makePtySessionId(agentId),
-        reuseSingleton: false
-      });
+      handleCreateTerminalTab();
     } else if (activeKind === 'browser') {
-      onOpenTab({ kind: 'browser', title: m.rightPanel.tabs.browser, reuseSingleton: false });
+      handleCreateBrowserTab();
     } else {
       onOpenTab({ kind: 'new-tab', title: m.rightPanel.tabs.newTab });
+    }
+  };
+
+  const runTabContextAction = (
+    actionId: string | null | undefined,
+    target: WorkbenchTabMenuTarget
+  ) => {
+    executeWorkbenchTabContextAction(actionId, target, {
+      onNewTerminalTab: handleCreateTerminalTab,
+      onNewBrowserTab: handleCreateBrowserTab,
+      onRefreshDiff: () => {
+        void handleRefreshDiff();
+      },
+      onRefreshFiles: (tab) => {
+        void handleRefreshTree();
+        if (tab?.filePath) {
+          void loadFileIntoCache(tab.filePath, true);
+        }
+      },
+      onRefreshBrowser: handleRefreshBrowserTab,
+      onCloseTabInstance: handleCloseTabInstance,
+      onCloseOtherTabInstances: handleCloseOtherTabInstances,
+      onCloseWorkbench: onClose
+    });
+  };
+
+  const handleTabContextMenu = (
+    event: ReactMouseEvent<HTMLElement>,
+    target: WorkbenchTabMenuTarget
+  ) => {
+    const items = buildWorkbenchTabContextMenuItems({
+      locale,
+      isProjectAgent,
+      tabs,
+      target
+    });
+    if (isNativeContextMenuSupported()) {
+      setFallbackContextMenu(null);
+      void popupNativeContextMenu({ items }).then((selectedId) => {
+        if (selectedId) {
+          runTabContextAction(selectedId, target);
+        }
+      });
+      return;
+    }
+    setFallbackContextMenu({
+      x: event.clientX,
+      y: event.clientY,
+      target,
+      items
+    });
+  };
+
+  const closeFallbackContextMenu = useCallback(() => {
+    setFallbackContextMenu(null);
+  }, []);
+
+  const handleSelectFallbackContextMenu = (actionId: string) => {
+    const current = fallbackContextMenu;
+    setFallbackContextMenu(null);
+    if (current) {
+      runTabContextAction(actionId, current.target);
     }
   };
 
@@ -264,6 +386,11 @@ export function useWorkbenchDrawerController(props: RightWorkbenchDrawerProps) {
     setOmniboxQuery,
     moreMenuOpen,
     setMoreMenuOpen,
+    fallbackContextMenu,
+    closeFallbackContextMenu,
+    handleSelectFallbackContextMenu,
+    handleTabContextMenu,
+    browserReloadNonceById,
     treeLoading,
     diffLoading,
     copiedKey,
@@ -274,8 +401,10 @@ export function useWorkbenchDrawerController(props: RightWorkbenchDrawerProps) {
     copyWithFeedback,
     handleRefreshDiff,
     handleRefreshTree,
+    handleRefreshBrowserTab,
     loadFileIntoCache,
     handleCloseTabInstance,
+    handleCloseOtherTabInstances,
     morphOrOpenTab,
     handleSelectPrimaryKind,
     handleSelectDynamicKind,

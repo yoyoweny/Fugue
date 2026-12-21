@@ -23,6 +23,7 @@ export interface BrowserPaneProps {
   active: boolean;
   occluded: boolean;
   resizing?: boolean;
+  reloadSignal?: number;
   onUrlChange: (nextUrl: string, nextTitle?: string) => void;
   onAttachAnnotation?: (payload: BrowserAnnotationPayload) => void;
 }
@@ -40,6 +41,7 @@ export function BrowserPane({
   active,
   occluded,
   resizing = false,
+  reloadSignal = 0,
   onUrlChange,
   onAttachAnnotation
 }: BrowserPaneProps) {
@@ -112,6 +114,14 @@ export function BrowserPane({
       setAnnotating(false);
     }
   }, [active, currentUrl, tabId]);
+
+  // Honor external reload triggers (e.g. workbench tab context menu "Refresh") in web preview fallback.
+  useEffect(() => {
+    if (reloadSignal > 0 && currentUrl && !nativeSupported) {
+      setReloadNonce((prev) => prev + 1);
+      setNavigationVersion((v) => v + 1);
+    }
+  }, [reloadSignal, currentUrl, nativeSupported]);
 
   const handleNavigate = (raw: string) => {
     const normalized = normalizeBrowserUrl(raw);

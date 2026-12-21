@@ -137,6 +137,14 @@ export const EN_WORKBENCH: WorkbenchDomainMessages = {
     closePanel: 'Close right panel',
     refresh: 'Refresh',
     clear: 'Clear',
+    tabMenu: {
+      newTerminalTab: 'New Terminal Tab',
+      newBrowserTab: 'New Browser Tab',
+      refresh: 'Refresh',
+      closeCurrentTab: 'Close Current Tab',
+      closeOtherTabs: 'Close Other Tabs',
+      closeWorkbench: 'Close Workbench'
+    },
     diff: {
       notGitRepo: 'Not a Git repository',
       cleanTree: 'Working tree clean',

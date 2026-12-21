@@ -1,5 +1,8 @@
 import { getDesktopBridge } from './bridge-core';
-import type { DesktopBridgeTestOptions } from './types';
+import type {
+  DesktopBridgeTestOptions,
+  DesktopContextMenuPopupParams
+} from './types';
 
 export async function windowMinimize(
   options: Pick<DesktopBridgeTestOptions, 'desktopBridge'> = {}
@@ -79,5 +82,44 @@ export async function openExternalUrl(
 
   if (typeof window !== 'undefined' && typeof window.open === 'function') {
     window.open(trimmed, '_blank', 'noopener,noreferrer');
+  }
+}
+
+export function isNativeContextMenuSupported(
+  options: Pick<DesktopBridgeTestOptions, 'desktopBridge'> = {}
+): boolean {
+  const bridge = getDesktopBridge(options);
+  return Boolean(bridge && typeof bridge.popupContextMenu === 'function');
+}
+
+/**
+ * Displays a native OS context menu via Electron `menu:popupContextMenu` IPC so menus float
+ * cleanly above native `WebContentsView` surfaces with zero DOM occlusion.
+ */
+export async function popupNativeContextMenu(
+  params: DesktopContextMenuPopupParams,
+  options: Pick<DesktopBridgeTestOptions, 'desktopBridge'> = {}
+): Promise<string | null> {
+  const bridge = getDesktopBridge(options);
+  if (!bridge || typeof bridge.popupContextMenu !== 'function') {
+    return null;
+  }
+  try {
+    const selected = await bridge.popupContextMenu({
+      items: params.items,
+      ...(typeof params.x === 'number' && Number.isFinite(params.x)
+        ? { x: Math.max(0, Math.round(params.x)) }
+        : {}),
+      ...(typeof params.y === 'number' && Number.isFinite(params.y)
+        ? { y: Math.max(0, Math.round(params.y)) }
+        : {})
+    });
+    if (typeof selected === 'string') {
+      const trimmed = selected.trim();
+      return trimmed.length > 0 ? trimmed : null;
+    }
+    return null;
+  } catch {
+    return null;
   }
 }

@@ -52,8 +52,18 @@ const fugueDesktop = {
       listener
     ),
 
-  // Native menu bar
+  // Native menu bar & OS context menus
   setMenuLocale: (locale: string) => ipcRenderer.invoke('menu:set-locale', locale),
+  popupContextMenu: (params: {
+    items: Array<{
+      id?: string;
+      label?: string;
+      type?: 'normal' | 'separator';
+      enabled?: boolean;
+    }>;
+    x?: number;
+    y?: number;
+  }) => ipcRenderer.invoke('menu:popupContextMenu', params),
   onMenuAction: (listener: (actionId: string) => void) =>
     subscribeChannel<string>('menu:action', listener),
 

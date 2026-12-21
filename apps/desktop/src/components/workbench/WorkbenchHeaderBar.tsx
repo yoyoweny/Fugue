@@ -1,3 +1,4 @@
+import type { MouseEvent as ReactMouseEvent } from 'react';
 import {
   ChatCircleDots,
   FileText,
@@ -17,6 +18,10 @@ import { isWindowsDesktopShell } from '../../services/desktop-bridge';
 import type { WorkbenchPaneTab, WorkbenchPaneTabKind } from '../../state/demo-data';
 import { WorkbenchSubTabStrip } from './WorkbenchSubTabStrip';
 import type { DynamicWorkbenchTabKind, PrimaryWorkbenchTabKind } from './types';
+import {
+  resolveTargetTabForKind,
+  type WorkbenchTabMenuTarget
+} from './workbench-tab-menu';
 import {
   PRIMARY_WORKBENCH_TAB_KINDS,
   PROJECT_ONLY_PRIMARY_KINDS,
@@ -39,6 +44,10 @@ export interface WorkbenchHeaderBarProps {
   onSelectDynamicKind: (kind: DynamicWorkbenchTabKind) => void;
   onSelectTabId: (tabId: string) => void;
   onCloseTabInstance: (tab: WorkbenchPaneTab) => void;
+  onTabContextMenu?: (
+    event: ReactMouseEvent<HTMLElement>,
+    target: WorkbenchTabMenuTarget
+  ) => void;
   onCreateNewTabForContext: () => void;
   onClearSideChat: () => void;
   onCloseDrawer: () => void;
@@ -60,6 +69,7 @@ export function WorkbenchHeaderBar({
   onSelectDynamicKind,
   onSelectTabId,
   onCloseTabInstance,
+  onTabContextMenu,
   onCreateNewTabForContext,
   onClearSideChat,
   onCloseDrawer
@@ -161,46 +171,87 @@ export function WorkbenchHeaderBar({
               const isSelected = activeKind === kind;
               const disabled = !isProjectAgent && PROJECT_ONLY_PRIMARY_KINDS.has(kind);
               const label = primaryLabel(kind);
+              const targetTab = disabled ? undefined : resolveTargetTabForKind(tabs, kind, activeTab);
+              const canClose = Boolean(targetTab);
               return (
-                <button
+                <div
                   key={kind}
-                  type="button"
-                  role="tab"
-                  data-tab-kind={kind}
-                  aria-selected={isSelected}
-                  disabled={disabled}
-                  title={
+                  role="presentation"
+                  onMouseDown={(e) => {
+                    if (e.button === 1 && targetTab) {
+                      e.preventDefault();
+                    }
+                  }}
+                  onAuxClick={(e) => {
+                    if (e.button === 1 && targetTab) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onCloseTabInstance(targetTab);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onTabContextMenu?.(e, { kind, tab: targetTab, disabled });
+                  }}
+                  className={`group inline-flex h-[28px] shrink-0 items-center rounded-lg text-[12.5px] transition-colors ${
                     disabled
-                      ? zh
-                        ? `${label}（仅项目工作区可用）`
-                        : `${label} (project workspace only)`
-                      : label
-                  }
-                  onClick={() => onSelectPrimaryKind(kind)}
-                  className={`inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] transition-colors ${
-                    disabled
-                      ? 'cursor-not-allowed text-[var(--ink-muted)] opacity-40'
+                      ? 'text-[var(--ink-muted)] opacity-40'
                       : isSelected
-                        ? 'cursor-pointer bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
-                        : 'cursor-pointer text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
-                  }`}
+                        ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                        : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                  } ${canClose ? 'gap-0.5 pl-2.5 pr-1' : ''}`}
                 >
-                  {renderPrimaryIcon(kind)}
-                  <span>{label}</span>
-                  {kind === 'diff' && isProjectAgent && hasDiffStats && (
-                    <span
-                      data-testid="workbench-diff-badge"
-                      className="inline-flex items-center gap-1 font-mono text-[10.5px] tabular-nums"
+                  <button
+                    type="button"
+                    role="tab"
+                    data-tab-kind={kind}
+                    aria-selected={isSelected}
+                    disabled={disabled}
+                    title={
+                      disabled
+                        ? zh
+                          ? `${label}（仅项目工作区可用）`
+                          : `${label} (project workspace only)`
+                        : label
+                    }
+                    onClick={() => onSelectPrimaryKind(kind)}
+                    className={`inline-flex h-full shrink-0 items-center gap-1.5 ${
+                      disabled ? 'cursor-not-allowed' : 'cursor-pointer'
+                    } ${canClose ? 'pr-0.5' : 'px-2.5'}`}
+                  >
+                    {renderPrimaryIcon(kind)}
+                    <span>{label}</span>
+                    {kind === 'diff' && isProjectAgent && hasDiffStats && (
+                      <span
+                        data-testid="workbench-diff-badge"
+                        className="inline-flex items-center gap-1 font-mono text-[10.5px] tabular-nums"
+                      >
+                        {diffTotals.additions > 0 && (
+                          <span className="text-[var(--tone-emerald)]">+{diffTotals.additions}</span>
+                        )}
+                        {diffTotals.deletions > 0 && (
+                          <span className="text-[var(--tone-rose)]">-{diffTotals.deletions}</span>
+                        )}
+                      </span>
+                    )}
+                  </button>
+                  {targetTab && (
+                    <button
+                      type="button"
+                      data-testid={`workbench-primary-close-${kind}`}
+                      aria-label={m.rightPanel.launcher.closeTab}
+                      title={m.rightPanel.launcher.closeTab}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onCloseTabInstance(targetTab);
+                      }}
+                      className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] opacity-0 transition-opacity duration-150 group-hover:opacity-80 group-focus-within:opacity-80 hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] hover:!opacity-100 focus-visible:opacity-100 cursor-pointer"
                     >
-                      {diffTotals.additions > 0 && (
-                        <span className="text-[var(--tone-emerald)]">+{diffTotals.additions}</span>
-                      )}
-                      {diffTotals.deletions > 0 && (
-                        <span className="text-[var(--tone-rose)]">-{diffTotals.deletions}</span>
-                      )}
-                    </span>
+                      <X size={10} weight="bold" aria-hidden="true" />
+                    </button>
                   )}
-                </button>
+                </div>
               );
             })}
           </div>
@@ -215,11 +266,29 @@ export function WorkbenchHeaderBar({
               >
                 {visibleDynamicKinds.map((kind) => {
                   const isSelected = activeKind === kind;
-                  const matchingTab = tabs.find((t) => t.kind === kind);
+                  const matchingTab = resolveTargetTabForKind(tabs, kind, activeTab);
                   const label = dynamicLabel(kind);
                   return (
                     <div
                       key={kind}
+                      role="presentation"
+                      onMouseDown={(e) => {
+                        if (e.button === 1 && matchingTab) {
+                          e.preventDefault();
+                        }
+                      }}
+                      onAuxClick={(e) => {
+                        if (e.button === 1 && matchingTab) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onCloseTabInstance(matchingTab);
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onTabContextMenu?.(e, { kind, tab: matchingTab });
+                      }}
                       className={`group inline-flex h-[28px] shrink-0 items-center gap-1 rounded-lg pl-2.5 pr-1 text-[12.5px] transition-colors ${
                         isSelected
                           ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
@@ -240,6 +309,7 @@ export function WorkbenchHeaderBar({
                       {matchingTab && (
                         <button
                           type="button"
+                          data-testid={`workbench-dynamic-close-${kind}`}
                           aria-label={m.rightPanel.launcher.closeTab}
                           title={m.rightPanel.launcher.closeTab}
                           onClick={(e) => {
@@ -312,6 +382,7 @@ export function WorkbenchHeaderBar({
         instances={activeKindInstances}
         onSelectTabId={onSelectTabId}
         onCloseTabInstance={onCloseTabInstance}
+        onTabContextMenu={onTabContextMenu}
         onCreateNewTabForContext={onCreateNewTabForContext}
       />
     </>

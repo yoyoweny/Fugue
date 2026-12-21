@@ -94,6 +94,21 @@ export interface DesktopFoundInPageEvent {
   finalUpdate: boolean;
 }
 
+export type DesktopContextMenuItem =
+  | { type: 'separator' }
+  | {
+      type?: 'normal';
+      id: string;
+      label: string;
+      enabled?: boolean;
+    };
+
+export interface DesktopContextMenuPopupParams {
+  items: readonly DesktopContextMenuItem[];
+  x?: number;
+  y?: number;
+}
+
 export interface DesktopPtyOutputEvent {
   sessionId: string;
   data: string;
@@ -159,8 +174,9 @@ export interface FugueDesktopApi {
   stopFindInPage?(action?: 'clearSelection' | 'keepSelection' | 'activateSelection'): Promise<void>;
   onFoundInPage?(listener: (result: DesktopFoundInPageEvent) => void): () => void;
 
-  // Native menu bar
+  // Native menu bar & OS context menus
   setMenuLocale(locale: string): Promise<void>;
+  popupContextMenu?(params: DesktopContextMenuPopupParams): Promise<string | null>;
   onMenuAction(listener: (actionId: string) => void): () => void;
 
   // Native auto-updater (`electron-updater`)
