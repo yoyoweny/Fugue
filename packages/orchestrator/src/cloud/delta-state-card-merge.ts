@@ -1,6 +1,7 @@
 import type { AnchoredStateCard } from '@fugue/protocol';
-import { isValidSectionValue, type StateCardSectionName } from './delta-state-plan-validation.js';
-import { itemCompositeKey, type PendingOutboxItemEntry } from './types.js';
+import { ALL_STATE_CARD_SECTIONS, isValidSectionValue, type StateCardSectionName } from './delta-state-plan-validation.js';
+import { compareLwwTimestamps } from './e2ee-helpers.js';
+import { itemCompositeKey, type LwwVersionStamp, type PendingOutboxItemEntry } from './types.js';
 
 /** Non-SHA-256 sentinel written to `itemDigests[wholeComposite]` when a previously ACKed StateCard has unpushed offline edits. */
 export const DIRTY_STATE_CARD_DIGEST_SENTINEL = '__dirty__';
@@ -79,14 +80,54 @@ export function readSectionFromPartialCard(
 }
 
 export function isLocallyDeletedConversation(
-  meta: { syncedConversationIds: readonly string[] },
+  meta: {
+    syncedConversationIds: readonly string[];
+    itemVersions?: Record<string, LwwVersionStamp>;
+    itemDigests?: Record<string, string>;
+  },
   pendingItemOutbox: ReadonlyMap<string, PendingOutboxItemEntry> | undefined,
   conversationId: string,
   wholeComposite: string
 ): boolean {
   if (meta.syncedConversationIds.includes(conversationId)) return true;
-  if (pendingItemOutbox?.get(itemCompositeKey('conversation_meta', conversationId))?.deleted === true) return true;
-  return pendingItemOutbox?.get(wholeComposite)?.deleted === true;
+  const metaComposite = itemCompositeKey('conversation_meta', conversationId);
+  const planComposite = itemCompositeKey('conversation_plan', `plan:${conversationId}`);
+  if (
+    pendingItemOutbox?.get(metaComposite)?.deleted === true ||
+    pendingItemOutbox?.get(wholeComposite)?.deleted === true ||
+    pendingItemOutbox?.get(planComposite)?.deleted === true
+  ) {
+    return true;
+  }
+  const hasAckedTombstone = (composite: string): boolean =>
+    Boolean(
+      meta.itemVersions &&
+        Object.hasOwn(meta.itemVersions, composite) &&
+        (!meta.itemDigests || !Object.hasOwn(meta.itemDigests, composite))
+    );
+  return (
+    hasAckedTombstone(metaComposite) ||
+    hasAckedTombstone(wholeComposite) ||
+    hasAckedTombstone(planComposite)
+  );
+}
+
+export function applyWholeCardTombstoneSectionCleanup(
+  liveMeta: {
+    itemVersions: Record<string, LwwVersionStamp>;
+    itemDigests: Record<string, string>;
+  },
+  conversationId: string,
+  stamp: LwwVersionStamp
+): void {
+  for (const sec of ALL_STATE_CARD_SECTIONS) {
+    const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${sec}`);
+    const prevSec = Object.hasOwn(liveMeta.itemVersions, secKey) ? liveMeta.itemVersions[secKey] : undefined;
+    if (!prevSec || compareLwwTimestamps(stamp, prevSec) >= 0) {
+      liveMeta.itemVersions[secKey] = stamp;
+      delete liveMeta.itemDigests[secKey];
+    }
+  }
 }
 
 export function markWholeCardDigestDirtyOrDelete(

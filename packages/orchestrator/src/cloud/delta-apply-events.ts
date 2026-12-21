@@ -259,6 +259,18 @@ export async function applyIncomingConversationEvent(
   if (ctx.stateStore.hasAppliedEventId(record.eventId)) return;
   if (record.deviceId === ctx.stateStore.getDeviceId()) {
     ctx.stateStore.markEventAppliedInMemory(record.eventId);
+    const echoConvId = record.conversationId.trim();
+    if (isSafeCloudPathSegment(echoConvId)) {
+      const liveMeta = ctx.stateStore.current;
+      if (record.eventType === 'conversation.deleted') {
+        liveMeta.syncedConversationIds = liveMeta.syncedConversationIds.filter((id) => id !== echoConvId);
+      } else if (
+        (record.eventType === 'message.user' || record.eventType === 'message.assistant_result') &&
+        !liveMeta.syncedConversationIds.includes(echoConvId)
+      ) {
+        liveMeta.syncedConversationIds.push(echoConvId);
+      }
+    }
     return;
   }
   const generalProject = ctx.orchestrator.store.getProject(GENERAL_WORKSPACE_PROJECT_ID);

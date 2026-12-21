@@ -193,8 +193,22 @@ export async function applyRemoteConversationStateItem(
       }
 
       const loadedExisting = await ctx.anchors?.loadStateCard?.(GENERAL_WORKSPACE_PROJECT_ID, conversationId).catch(() => undefined);
-      const existing = loadedExisting ?? emptyAnchoredStateCard();
       ctx.assertActive?.();
+      if (deleted && section && !loadedExisting) {
+        if (!shouldAcceptConversationStateTimestamp(ctx.stateStore, itemKey, stamp, ctx.pendingItemOutbox)) return;
+        const postMeta = ctx.stateStore.current;
+        const prevWholeAck = Object.hasOwn(postMeta.itemDigests, wholeComposite) ? postMeta.itemDigests[wholeComposite] : undefined;
+        const secKey = itemCompositeKey('conversation_state', `card:${conversationId}:${section}`);
+        const prevSec = postMeta.itemVersions[secKey];
+        if (!prevSec || compareLwwTimestamps(stamp, prevSec) > 0) {
+          postMeta.itemVersions[secKey] = stamp;
+          delete postMeta.itemDigests[secKey];
+          markWholeCardDigestDirtyOrDelete(postMeta.itemDigests, wholeComposite, prevWholeAck);
+        }
+        applied = true;
+        return;
+      }
+      const existing = loadedExisting ?? emptyAnchoredStateCard();
 
       const mergeMeta = ctx.stateStore.current;
       const prevWholeAckDigest = Object.hasOwn(mergeMeta.itemDigests, wholeComposite) ? mergeMeta.itemDigests[wholeComposite] : undefined;
@@ -247,9 +261,10 @@ export async function applyRemoteConversationStateItem(
         ? sanitizeStateCardForCloudSync(loadedExisting, generalProj.workspaceRoot, clearance)
         : undefined;
       const existingMatchedAck =
-        prevWholeAckDigest !== undefined &&
-        preMergeSanitized !== undefined &&
-        computePayloadDigest({ conversationId, card: preMergeSanitized }) === prevWholeAckDigest;
+        (prevWholeAckDigest === undefined && loadedExisting === undefined) ||
+        (prevWholeAckDigest !== undefined &&
+          preMergeSanitized !== undefined &&
+          computePayloadDigest({ conversationId, card: preMergeSanitized }) === prevWholeAckDigest);
       const normalized = sanitizeStateCardForCloudSync(mergedRaw, generalProj.workspaceRoot, clearance);
       await ctx.anchors!.saveStateCard!(GENERAL_WORKSPACE_PROJECT_ID, conversationId, normalized);
       ctx.assertActive?.();

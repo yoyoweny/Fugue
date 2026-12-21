@@ -17,6 +17,7 @@ import {
   resolveAndValidateRemoteItemTarget,
   type ResolvedModelDeletionScope
 } from './delta-apply-items-validation.js';
+import { applyWholeCardTombstoneSectionCleanup } from './delta-state-card-merge.js';
 import {
   applyRemoteConversationPlanItem,
   applyRemoteConversationStateItem,
@@ -144,10 +145,12 @@ export async function applyIncomingLwwItem(
   if (record.itemKind === 'conversation_state') {
     if (record.deviceId === meta.deviceId) {
       commitRemoteLwwMetadata(ctx, composite, incomingStamp, deleted, computePayloadDigest(payload), pendingLocal);
-      if (!deleted) {
-        const parsed = parseConversationStateItemKey(normalizedItemKey);
-        const liveMeta = ctx.stateStore.current;
-        if (parsed && !liveMeta.syncedConversationIds.includes(parsed.conversationId)) {
+      const parsed = parseConversationStateItemKey(normalizedItemKey);
+      const liveMeta = ctx.stateStore.current;
+      if (parsed) {
+        if (deleted && !parsed.section) {
+          applyWholeCardTombstoneSectionCleanup(liveMeta, parsed.conversationId, incomingStamp);
+        } else if (!deleted && !liveMeta.syncedConversationIds.includes(parsed.conversationId)) {
           liveMeta.syncedConversationIds.push(parsed.conversationId);
         }
       }
