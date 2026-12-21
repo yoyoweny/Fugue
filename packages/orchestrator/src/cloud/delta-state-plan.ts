@@ -191,6 +191,7 @@ export async function applyRemoteConversationStateItem(
         const existing = await ctx.anchors?.loadStateCard?.(GENERAL_WORKSPACE_PROJECT_ID, conversationId).catch(() => undefined);
         ctx.assertActive?.();
         const curMeta = ctx.stateStore.current;
+        const prevWholeAckDigest = Object.hasOwn(curMeta.itemDigests, wholeComposite) ? curMeta.itemDigests[wholeComposite] : undefined;
         let merged = existing ?? emptyAnchoredStateCard();
         let keptNewerSection = false;
         const clearedSections: StateCardSectionName[] = [];
@@ -204,9 +205,14 @@ export async function applyRemoteConversationStateItem(
           clearedSections.push(sec);
         }
         let persistedNormalized: AnchoredStateCard | undefined;
+        let existingMatchedAck = false;
         if (keptNewerSection && existing) {
           const clearance = await loadCloudClearanceMaps(ctx.knowledge, GENERAL_WORKSPACE_PROJECT_ID);
           ctx.assertActive?.();
+          const preMergeSanitized = sanitizeStateCardForCloudSync(existing, generalProj.workspaceRoot, clearance);
+          existingMatchedAck =
+            prevWholeAckDigest !== undefined &&
+            computePayloadDigest({ conversationId, card: preMergeSanitized }) === prevWholeAckDigest;
           persistedNormalized = sanitizeStateCardForCloudSync(merged, generalProj.workspaceRoot, clearance);
           await ctx.anchors!.saveStateCard!(GENERAL_WORKSPACE_PROJECT_ID, conversationId, persistedNormalized);
           ctx.assertActive?.();
@@ -223,8 +229,11 @@ export async function applyRemoteConversationStateItem(
         const prevWhole = postMeta.itemVersions[wholeComposite];
         if (!prevWhole || compareLwwTimestamps(stamp, prevWhole) > 0) {
           postMeta.itemVersions[wholeComposite] = stamp;
-          if (persistedNormalized) postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: persistedNormalized });
-          else delete postMeta.itemDigests[wholeComposite];
+          if (persistedNormalized && existingMatchedAck && !ctx.pendingItemOutbox?.has(wholeComposite)) {
+            postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: persistedNormalized });
+          } else {
+            delete postMeta.itemDigests[wholeComposite];
+          }
         }
         applied = true;
         return;
@@ -298,9 +307,12 @@ export async function applyRemoteConversationStateItem(
         const prevSec = postMeta.itemVersions[secKey];
         if (!prevSec || compareLwwTimestamps(stamp, prevSec) > 0) {
           postMeta.itemVersions[secKey] = stamp;
-          postMeta.itemDigests[secKey] = computePayloadDigest({ conversationId, value: getCardSectionValue(normalized, section) });
+          if (deleted) delete postMeta.itemDigests[secKey];
+          else postMeta.itemDigests[secKey] = computePayloadDigest({ conversationId, value: getCardSectionValue(normalized, section) });
           if (existingMatchedAck && !ctx.pendingItemOutbox?.has(wholeComposite)) {
             postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
+          } else {
+            delete postMeta.itemDigests[wholeComposite];
           }
         }
       } else {
@@ -315,6 +327,8 @@ export async function applyRemoteConversationStateItem(
           const overwroteAllSections = updatedWholeSections.length === ALL_STATE_CARD_SECTIONS.length;
           if (overwroteAllSections || (existingMatchedAck && !ctx.pendingItemOutbox?.has(wholeComposite))) {
             postMeta.itemDigests[wholeComposite] = computePayloadDigest({ conversationId, card: normalized });
+          } else {
+            delete postMeta.itemDigests[wholeComposite];
           }
         }
       }

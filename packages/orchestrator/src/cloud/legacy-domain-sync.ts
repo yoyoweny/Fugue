@@ -62,6 +62,7 @@ export async function runLegacyDomainSync(
     { envelope: E2eeEncryptedEnvelope; payload: unknown }
   >();
 
+  let decryptedAny = false;
   for (const domain of ALL_CLOUD_SYNC_DOMAINS) {
     const remoteEnv = remoteItems[domain];
     if (!remoteEnv) {
@@ -87,11 +88,15 @@ export async function runLegacyDomainSync(
       kdfSaltBase64: decrypted.kdfSaltBase64,
       keyFingerprint: decrypted.keyFingerprint
     };
-    ctx.setUnlockedE2ee(unlocked);
+    decryptedAny = true;
     decryptedByDomain.set(domain, {
       envelope: remoteEnv,
       payload: decrypted.payload
     });
+  }
+  if (decryptedAny) {
+    assertActive();
+    ctx.setUnlockedE2ee(unlocked);
   }
 
   const activeSnapshotCtx = { ...ctx.snapshotCtx, assertActive };

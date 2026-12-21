@@ -263,5 +263,6 @@ export const SYNC_MUTATION_RPC_METHODS = new Set<string>([
   'memory.update',
   'chat.createStandalone',
   'agent.updateConfig',
-  'agent.delete'
+  'agent.delete',
+  'session.rewindToMessage'
 ]);

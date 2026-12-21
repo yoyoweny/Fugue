@@ -1,7 +1,21 @@
+import type { CloudSyncItemKind } from '@fugue/protocol';
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
-import type { DeltaOutboxBuffers } from './delta-local-diff.js';
-import { parseConversationStateItemKey } from './delta-state-plan-validation.js';
+import { ALL_STATE_CARD_SECTIONS, parseConversationStateItemKey } from './delta-state-plan-validation.js';
+import { compareLwwTimestamps } from './e2ee-helpers.js';
 import type { CloudStateStore } from './state-store.js';
+import {
+  computePayloadDigest,
+  itemCompositeKey,
+  type LwwVersionStamp,
+  type PendingOutboxEventEntry,
+  type PendingOutboxItemEntry
+} from './types.js';
+
+export interface DeltaOutboxBuffers {
+  pendingItemOutbox: Map<string, PendingOutboxItemEntry>;
+  pendingEventOutbox: PendingOutboxEventEntry[];
+  pendingOutboxEventIds: Set<string>;
+}
 
 export interface ScrubDeletedOutboxParams {
   orchestrator: LocalWorkspaceOrchestrator;
@@ -9,6 +23,83 @@ export interface ScrubDeletedOutboxParams {
   outbox: DeltaOutboxBuffers;
   isAgentRunActive?: (agentId: string) => boolean;
   activeStandaloneRunText?: ReadonlyMap<string, { agentId: string; text: string }>;
+}
+
+export function stageItemIfChanged(
+  stateStore: CloudStateStore,
+  outbox: DeltaOutboxBuffers,
+  itemKind: CloudSyncItemKind,
+  itemKey: string,
+  payload: unknown,
+  options?: { deleted?: boolean; explicitTsMs?: number }
+): void {
+  const meta = stateStore.current;
+  const composite = itemCompositeKey(itemKind, itemKey);
+  const deleted = options?.deleted === true;
+  const digest = deleted ? '__deleted__' : computePayloadDigest(payload);
+  const pending = outbox.pendingItemOutbox.get(composite);
+  const ackedDigest = Object.hasOwn(meta.itemDigests, composite) ? meta.itemDigests[composite] : undefined;
+  const ackedStamp = Object.hasOwn(meta.itemVersions, composite) ? meta.itemVersions[composite] : undefined;
+  const parsedStateKey = itemKind === 'conversation_state' ? parseConversationStateItemKey(itemKey) : undefined;
+  let hasAckedStateSection = false;
+  if (parsedStateKey && !parsedStateKey.section) {
+    for (const sec of ALL_STATE_CARD_SECTIONS) {
+      const secComposite = itemCompositeKey('conversation_state', `card:${parsedStateKey.conversationId}:${sec}`);
+      if (Object.hasOwn(meta.itemDigests, secComposite) || Object.hasOwn(meta.itemVersions, secComposite)) {
+        hasAckedStateSection = true;
+        break;
+      }
+    }
+  }
+
+  if (pending) {
+    if ((pending.deleted === true) === deleted && pending.digest === digest) return;
+  } else {
+    if (!deleted && ackedDigest === digest) return;
+    if (deleted && ackedDigest === undefined && ackedStamp === undefined && !hasAckedStateSection) return;
+  }
+
+  const calibratedTsMs = options?.explicitTsMs ?? stateStore.nextCalibratedTimestampMs();
+  const stamp: LwwVersionStamp = { calibratedTsMs, deviceId: meta.deviceId };
+  let floorStamp = ackedStamp;
+  const raiseFloor = (candidate: LwwVersionStamp | undefined): void => {
+    if (candidate && (!floorStamp || compareLwwTimestamps(candidate, floorStamp) > 0)) floorStamp = candidate;
+  };
+  if (pending) raiseFloor({ calibratedTsMs: pending.calibratedTsMs, deviceId: pending.deviceId });
+  if (parsedStateKey && !parsedStateKey.section) {
+    for (const sec of ALL_STATE_CARD_SECTIONS) {
+      const secComposite = itemCompositeKey('conversation_state', `card:${parsedStateKey.conversationId}:${sec}`);
+      raiseFloor(Object.hasOwn(meta.itemVersions, secComposite) ? meta.itemVersions[secComposite] : undefined);
+      const pendingSec = outbox.pendingItemOutbox.get(secComposite);
+      if (pendingSec) raiseFloor({ calibratedTsMs: pendingSec.calibratedTsMs, deviceId: pendingSec.deviceId });
+    }
+  }
+  if (floorStamp && compareLwwTimestamps(stamp, floorStamp) <= 0) {
+    stamp.calibratedTsMs = floorStamp.calibratedTsMs + 1;
+    stateStore.bumpLastIssuedCalibratedTsMs(stamp.calibratedTsMs);
+  }
+
+  // Never mutate `meta.itemVersions` or `meta.itemDigests` during local staging;
+  // only server ACK (or applied remote delta) commits them so failed pushes never lose edits/deletes.
+  outbox.pendingItemOutbox.set(composite, {
+    itemKind, itemKey, calibratedTsMs: stamp.calibratedTsMs, deviceId: meta.deviceId,
+    ...(deleted ? { deleted: true } : {}), payload, digest
+  });
+}
+
+export function stageConversationEvent(
+  stateStore: CloudStateStore,
+  outbox: DeltaOutboxBuffers,
+  entry: PendingOutboxEventEntry
+): void {
+  if (
+    stateStore.hasAppliedEventId(entry.eventId) ||
+    outbox.pendingOutboxEventIds.has(entry.eventId)
+  ) {
+    return;
+  }
+  outbox.pendingOutboxEventIds.add(entry.eventId);
+  outbox.pendingEventOutbox.push(entry);
 }
 
 export function scrubRewoundAgentEvents(
@@ -26,6 +117,14 @@ export function scrubRewoundAgentEvents(
     ) {
       outbox.pendingEventOutbox.splice(i, 1);
       outbox.pendingOutboxEventIds.delete(ev.eventId);
+    }
+  }
+  // `rewind-service` deletes the agent's disk StateCard; purge any pre-rewind live whole/section items.
+  for (const [composite, entry] of [...outbox.pendingItemOutbox.entries()]) {
+    if (entry.itemKind !== 'conversation_state' || entry.deleted === true) continue;
+    const parsed = parseConversationStateItemKey(entry.itemKey);
+    if (parsed?.conversationId === agentId) {
+      outbox.pendingItemOutbox.delete(composite);
     }
   }
 }
@@ -104,16 +203,64 @@ export function scrubDeletedOutboxEntries(params: ScrubDeletedOutboxParams): {
       syncedConvSet.has(convId) ||
       Object.hasOwn(liveMeta.itemDigests, composite) ||
       Object.hasOwn(liveMeta.itemVersions, composite);
-    if (isStateSection) {
-      // Whole-card tombstone supersedes every section key for deleted conversations.
+    if (entry.deleted !== true || isStateSection || !wasAcked) {
+      // Never upload live items, residual section keys, or never-ACKed tombstones for deleted conversations.
+      stateStore.bumpLastIssuedCalibratedTsMs(entry.calibratedTsMs);
       outbox.pendingItemOutbox.delete(composite);
-      if (wasAcked) ackedDeletedConvIds.add(convId);
-    } else if (!wasAcked) {
-      outbox.pendingItemOutbox.delete(composite);
-    } else {
+    }
+    if (wasAcked) {
       ackedDeletedConvIds.add(convId);
     }
   }
 
   return { activeConvIds, ackedDeletedConvIds };
+}
+
+export function stageDeletedConversationTombstones(
+  stateStore: CloudStateStore,
+  outbox: DeltaOutboxBuffers,
+  ackedDeletedConvIds: ReadonlySet<string>
+): void {
+  if (ackedDeletedConvIds.size === 0) return;
+  const deviceId = stateStore.getDeviceId();
+  for (const prevConvId of ackedDeletedConvIds) {
+    const delTs = stateStore.nextCalibratedTimestampMs();
+    stageItemIfChanged(
+      stateStore,
+      outbox,
+      'conversation_meta',
+      prevConvId,
+      { conversationId: prevConvId, deleted: true },
+      { deleted: true, explicitTsMs: delTs }
+    );
+    stageItemIfChanged(
+      stateStore,
+      outbox,
+      'conversation_state',
+      `card:${prevConvId}`,
+      { conversationId: prevConvId, deleted: true },
+      { deleted: true, explicitTsMs: delTs }
+    );
+    stageItemIfChanged(
+      stateStore,
+      outbox,
+      'conversation_plan',
+      `plan:${prevConvId}`,
+      { conversationId: prevConvId, deleted: true },
+      { deleted: true, explicitTsMs: delTs }
+    );
+    const alreadyQueuedDelete = outbox.pendingEventOutbox.some(
+      (ev) => ev.conversationId === prevConvId && ev.eventType === 'conversation.deleted'
+    );
+    if (!alreadyQueuedDelete) {
+      stageConversationEvent(stateStore, outbox, {
+        eventId: `conv_del_${prevConvId}_${delTs}`,
+        conversationId: prevConvId,
+        eventType: 'conversation.deleted',
+        calibratedTsMs: delTs,
+        deviceId,
+        payload: { conversationId: prevConvId, calibratedTsMs: delTs }
+      });
+    }
+  }
 }

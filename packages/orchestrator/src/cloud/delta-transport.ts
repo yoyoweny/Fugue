@@ -13,6 +13,7 @@ import {
 } from './delta-apply-events.js';
 import { applyIncomingLwwItem, type DeltaApplyItemsContext } from './delta-apply-items.js';
 import type { DeltaOutboxBuffers } from './delta-local-diff.js';
+import { ALL_STATE_CARD_SECTIONS, parseConversationStateItemKey } from './delta-state-plan-validation.js';
 import {
   compareLwwTimestamps,
   decryptE2eeEnvelope,
@@ -286,6 +287,19 @@ export async function flushDeltaOutboxBatch(
         liveMeta.itemVersions[composite] = ackStamp;
         if (pushed.deleted) {
           delete liveMeta.itemDigests[composite];
+          if (pushed.itemKind === 'conversation_state') {
+            const parsed = parseConversationStateItemKey(pushed.itemKey);
+            if (parsed && !parsed.section) {
+              for (const sec of ALL_STATE_CARD_SECTIONS) {
+                const secKey = itemCompositeKey('conversation_state', `card:${parsed.conversationId}:${sec}`);
+                const prevSec = Object.hasOwn(liveMeta.itemVersions, secKey) ? liveMeta.itemVersions[secKey] : undefined;
+                if (!prevSec || compareLwwTimestamps(ackStamp, prevSec) >= 0) {
+                  liveMeta.itemVersions[secKey] = ackStamp;
+                  delete liveMeta.itemDigests[secKey];
+                }
+              }
+            }
+          }
         } else {
           liveMeta.itemDigests[composite] = pushed.digest;
         }

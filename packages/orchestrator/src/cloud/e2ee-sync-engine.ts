@@ -9,7 +9,7 @@ import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
 import { observeLocalStandaloneConversationEvent, type ActiveStandaloneRunEntry } from './delta-event-observer.js';
 import { enqueueLocalStateDiffs, type DeltaOutboxBuffers } from './delta-local-diff.js';
-import { scrubDeletedOutboxEntries } from './delta-outbox-scrub.js';
+import { scrubDeletedOutboxEntries, stageDeletedConversationTombstones } from './delta-outbox-scrub.js';
 import { decryptAndApplyDeltaBatch, flushDeltaOutboxBatch } from './delta-transport.js';
 import { deriveE2eeKey } from './e2ee-helpers.js';
 import type { CloudHttpClient } from './http-client.js';
@@ -295,10 +295,11 @@ export class CloudE2eeSyncEngine {
 
   private async flushOutboxInternal(): Promise<void> {
     this.assertActiveSync();
-    scrubDeletedOutboxEntries({
+    const { ackedDeletedConvIds } = scrubDeletedOutboxEntries({
       orchestrator: this.deps.orchestrator, stateStore: this.deps.stateStore, outbox: this.outbox,
       isAgentRunActive: this.deps.isAgentRunActive, activeStandaloneRunText: this.activeStandaloneRunText
     });
+    stageDeletedConversationTombstones(this.deps.stateStore, this.outbox, ackedDeletedConvIds);
     const { sawLwwRejection } = await flushDeltaOutboxBatch({
       isClosed: this.deps.isClosed, stateStore: this.deps.stateStore, httpClient: this.deps.httpClient,
       outbox: this.outbox, getUnlockedE2ee: () => this.getActiveE2ee(),

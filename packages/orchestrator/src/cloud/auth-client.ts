@@ -48,10 +48,14 @@ export class CloudAuthClient {
     this.deps = deps;
   }
 
-  private assertAttemptActive(myAttempt: number, expectedEpoch?: number): void {
+  private assertOpen(): void {
     if (this.deps.isClosed?.()) {
       throw new OrchestratorValidationError('CLOUD_CLOSED: Cloud auth client is closed.');
     }
+  }
+
+  private assertAttemptActive(myAttempt: number, expectedEpoch?: number): void {
+    this.assertOpen();
     if (this.loginAttemptSeq !== myAttempt) {
       throw new OrchestratorValidationError(
         'CLOUD_AUTH_ABORTED: Authentication superseded by newer login or logout.'
@@ -67,6 +71,7 @@ export class CloudAuthClient {
   async requestEmailCode(
     params: CloudRequestEmailCodeRpcParams
   ): Promise<CloudRequestEmailCodeRpcResult> {
+    this.assertOpen();
     const email = params.email.trim().toLowerCase();
     if (!email || !email.includes('@')) {
       throw new OrchestratorValidationError('A valid email address is required.');
@@ -76,12 +81,14 @@ export class CloudAuthClient {
       (draft) => { draft.serverUrl = serverUrl; },
       { shouldProceed: () => !this.deps.isClosed?.() }
     );
+    this.assertOpen();
     const res = await this.deps.httpClient.requestJson<Record<string, unknown>>({
       serverUrl,
       path: '/v1/auth/email/request-code',
       method: 'POST',
       body: { email }
     });
+    this.assertOpen();
     this.deps.setLastError(undefined);
     return {
       ok: res.ok !== false,
@@ -191,6 +198,7 @@ export class CloudAuthClient {
   }
 
   async startOAuth(params: CloudStartOAuthRpcParams): Promise<CloudStartOAuthRpcResult> {
+    this.assertOpen();
     if (
       params.provider !== 'github' &&
       params.provider !== 'google' &&
@@ -205,6 +213,7 @@ export class CloudAuthClient {
       (draft) => { draft.serverUrl = serverUrl; },
       { shouldProceed: () => !this.deps.isClosed?.() }
     );
+    this.assertOpen();
     const res = await this.deps.httpClient.requestJson<Record<string, unknown>>({
       serverUrl,
       path: '/v1/auth/oauth/start',
@@ -214,6 +223,7 @@ export class CloudAuthClient {
         deviceId: this.deps.stateStore.getDeviceId()
       }
     });
+    this.assertOpen();
     const authorizeUrl = typeof res.authorizeUrl === 'string' ? res.authorizeUrl.trim() : '';
     const state = typeof res.state === 'string' ? res.state.trim() : randomUUID();
     if (!authorizeUrl) {
