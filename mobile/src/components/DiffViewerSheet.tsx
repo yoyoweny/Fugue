@@ -33,6 +33,7 @@ export interface DiffViewerSheetProps {
   typography?: StudioTypographyScale;
   t: MobileStrings;
   hapticsEnabled: boolean;
+  readOnlyOffline?: boolean;
   onClose: () => void;
   /** Optional host file contents keyed by `diff.id` or `diff.filePath` for live hunk mutation. */
   fileContents?: Record<string, string>;
@@ -52,6 +53,7 @@ export function DiffViewerSheet({
   typography,
   t,
   hapticsEnabled,
+  readOnlyOffline = false,
   onClose,
   fileContents,
   onHunkDecision,
@@ -296,6 +298,7 @@ export function DiffViewerSheet({
             totalDeletions={totalDeletions}
             hasActiveDiff={Boolean(activeDiff)}
             copiedPatch={copiedPatch}
+            readOnlyOffline={readOnlyOffline}
             palette={palette}
             t={t}
             onCopyPatch={handleCopyPatch}
@@ -346,6 +349,7 @@ export function DiffViewerSheet({
                     codeFontSize={codeFontSize}
                     codeLineHeight={codeLineHeight}
                     hapticsEnabled={hapticsEnabled}
+                    readOnlyOffline={readOnlyOffline}
                     onKeepHunk={handleKeepHunk}
                     onRevertHunk={handleRevertHunk}
                     onAnnotateLine={onAnnotateLine}

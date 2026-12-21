@@ -12,6 +12,7 @@ export interface DiffHeaderBarProps {
   totalDeletions: number;
   hasActiveDiff: boolean;
   copiedPatch: boolean;
+  readOnlyOffline?: boolean;
   palette: StudioPalette;
   t: MobileStrings;
   onCopyPatch: () => void;
@@ -24,6 +25,7 @@ export function DiffHeaderBar({
   totalDeletions,
   hasActiveDiff,
   copiedPatch,
+  readOnlyOffline = false,
   palette,
   t,
   onCopyPatch,
@@ -59,6 +61,13 @@ export function DiffHeaderBar({
       </View>
 
       <View style={styles.headerActions}>
+        {readOnlyOffline ? (
+          <View style={[styles.copyPatchBtn, { backgroundColor: palette.field, borderColor: palette.hairline }]}>
+            <Text maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier} style={[styles.copyPatchText, { color: palette.inkMuted }]}>
+              {t.diffOfflineReadonlyTag}
+            </Text>
+          </View>
+        ) : null}
         {hasActiveDiff ? (
           <Pressable
             onPress={onCopyPatch}

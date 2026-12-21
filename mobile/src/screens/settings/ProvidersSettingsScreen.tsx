@@ -1,14 +1,16 @@
 import React, { useMemo } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { FileDocIcon, LockShieldIcon } from '../../components/MobileIcons';
 import type { DirectVendorSlotId } from '../../core';
 import { STUDIO_METRICS, STUDIO_SPACING } from '../../theme/monochrome-studio';
 import { triggerSelectionHaptic } from '../../utils/native-bridge';
+import { LocalAgentsSettingsGroup } from './LocalAgentsSettingsGroup';
 import {
   DIRECT_VENDOR_CATALOG,
   SettingsGroupSurface,
   SettingsHairline,
   SettingsNavRow,
+  SettingsSectionHeader,
   type SettingsSubScreenCommonProps
 } from './SettingsShared';
 
@@ -27,6 +29,7 @@ export interface ProvidersSettingsScreenProps
 }
 
 export function ProvidersSettingsScreen({
+  store,
   snapshot,
   palette,
   t,
@@ -63,8 +66,60 @@ export function ProvidersSettingsScreen({
         </View>
       ) : null}
 
-      <SettingsGroupSurface palette={palette}>
-        {DIRECT_VENDOR_CATALOG.map((vendor, index) => {
+      <LocalAgentsSettingsGroup
+        store={store}
+        snapshot={snapshot}
+        palette={palette}
+        t={t}
+        locale={locale}
+      />
+
+      <View>
+        <SettingsSectionHeader title={t.settingsNavSkillsMemory} palette={palette} />
+        <SettingsGroupSurface palette={palette}>
+          <View style={styles.switchRow}>
+            <View style={styles.switchTextCol}>
+              <Text
+                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                style={[styles.switchTitle, { color: palette.inkPrimary }]}
+              >
+                {t.settingsShareCrossEngineMemory}
+              </Text>
+              <Text style={[styles.switchSub, { color: palette.inkMuted }]}>
+                {t.settingsShareCrossEngineMemorySub}
+              </Text>
+            </View>
+            <Switch
+              value={snapshot.shareCrossEngineMemory}
+              onValueChange={(next) => {
+                triggerSelectionHaptic(snapshot.hapticsEnabled);
+                store.setPreferences({ shareCrossEngineMemory: next });
+              }}
+              trackColor={{ false: palette.field, true: palette.accentTint }}
+            />
+          </View>
+          {onOpenSkillsMemory ? (
+            <>
+              <SettingsHairline palette={palette} insetLeft={52} />
+              <SettingsNavRow
+                icon={<FileDocIcon size={18} color={palette.inkSecondary} />}
+                title={t.settingsNavSkillsMemory}
+                summary={t.settingsNavSkillsSummary(enabledSkillsCount)}
+                palette={palette}
+                onPress={() => {
+                  triggerSelectionHaptic(snapshot.hapticsEnabled);
+                  onOpenSkillsMemory();
+                }}
+              />
+            </>
+          ) : null}
+        </SettingsGroupSurface>
+      </View>
+
+      <View>
+        <SettingsSectionHeader title={t.settingsDirectApiModelsSection} palette={palette} />
+        <SettingsGroupSurface palette={palette}>
+          {DIRECT_VENDOR_CATALOG.map((vendor, index) => {
             const cred = snapshot.directCredentials[vendor.slotId];
             const configured = Boolean(cred?.apiKey?.trim());
             const slotModels = snapshot.directModels.filter(
@@ -140,25 +195,8 @@ export function ProvidersSettingsScreen({
               </React.Fragment>
             );
           })}
-      </SettingsGroupSurface>
-
-      {/* Secondary Entry Consolidated Inside Models: Skills & Memory */}
-      {onOpenSkillsMemory ? (
-        <View>
-          <SettingsGroupSurface palette={palette}>
-            <SettingsNavRow
-              icon={<FileDocIcon size={18} color={palette.inkSecondary} />}
-              title={t.settingsNavSkillsMemory}
-              summary={t.settingsNavSkillsSummary(enabledSkillsCount)}
-              palette={palette}
-              onPress={() => {
-                triggerSelectionHaptic(snapshot.hapticsEnabled);
-                onOpenSkillsMemory();
-              }}
-            />
-          </SettingsGroupSurface>
-        </View>
-      ) : null}
+        </SettingsGroupSurface>
+      </View>
     </ScrollView>
   );
 }
@@ -202,5 +240,17 @@ const styles = StyleSheet.create({
   vendorBadgeApiText: {
     fontSize: 10.5,
     letterSpacing: 0.2
-  }
+  },
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    minHeight: 54,
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    gap: 12
+  },
+  switchTextCol: { flex: 1, minWidth: 0, gap: 2 },
+  switchTitle: { fontSize: 15, fontWeight: '500' },
+  switchSub: { fontSize: 12.5, lineHeight: 17 }
 });

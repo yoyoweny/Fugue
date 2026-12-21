@@ -155,6 +155,20 @@ export function applyStorePreferences(
   if (patch.voiceTriggerMode !== undefined) enqueuePref('voiceTriggerMode', patch.voiceTriggerMode);
   if (nextPush) enqueuePref('pushNotifications', nextPush);
 
+  let nextSyncedGeneral = store.snapshot.syncedGeneralPreferences;
+  if (typeof patch.shareCrossEngineMemory === 'boolean') {
+    nextSyncedGeneral = {
+      ...nextSyncedGeneral,
+      shareCrossEngineMemory: patch.shareCrossEngineMemory
+    };
+    store.recordLocalLwwAndEnqueue({
+      itemKind: 'preference',
+      itemKey: 'general',
+      payload: { generalPreferences: nextSyncedGeneral },
+      calibratedTsMs: ts
+    });
+  }
+
   if (typeof patch.anonymousDiagnosticsEnabled === 'boolean') {
     syncMobileDiagnosticsEnabled(patch.anonymousDiagnosticsEnabled);
   }
@@ -175,6 +189,12 @@ export function applyStorePreferences(
     ...(nextPush ? { pushNotifications: nextPush } : {}),
     ...(typeof patch.anonymousDiagnosticsEnabled === 'boolean'
       ? { anonymousDiagnosticsEnabled: patch.anonymousDiagnosticsEnabled }
+      : {}),
+    ...(typeof patch.shareCrossEngineMemory === 'boolean'
+      ? {
+          shareCrossEngineMemory: patch.shareCrossEngineMemory,
+          syncedGeneralPreferences: nextSyncedGeneral
+        }
       : {})
   });
 }

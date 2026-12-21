@@ -5,7 +5,6 @@ import { MobileArtifactModal } from '../components/MobileArtifactModal';
 import { MobileSwarmSheet } from '../components/MobileSwarmSheet';
 import { ToolDetailSheet } from '../components/ToolDetailSheet';
 import {
-  POCKET_DIRECT_NODE_ID,
   type DirectVendorSlotId,
   type MobileStore,
   type MobileStoreSnapshot
@@ -111,50 +110,6 @@ export function MobileChatScreen({
 
   return (
     <View style={styles.screen}>
-      {ctrl.isHostOfflineOrReconnecting ? (
-        <View
-          style={[
-            styles.offlineBarOuter,
-            { backgroundColor: palette.amberSoft, borderBottomColor: palette.hairline }
-          ]}
-        >
-          <View style={styles.offlineBarInner}>
-            <View style={styles.offlineLeftGroup}>
-              <View style={[styles.offlineDot, { backgroundColor: palette.amber }]} />
-              <Text
-                numberOfLines={1}
-                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                style={[styles.offlineText, { color: palette.amber }]}
-              >
-                {t.offlineHostBanner(ctrl.hostDisplayName)}
-              </Text>
-            </View>
-            <Pressable
-              onPress={() => {
-                triggerSelectionHaptic(snapshot.hapticsEnabled);
-                void store.selectNode(POCKET_DIRECT_NODE_ID);
-              }}
-              hitSlop={8}
-              accessibilityRole="button"
-              style={({ pressed }) => [
-                styles.offlineSwitchBtn,
-                {
-                  backgroundColor: pressed ? palette.field : palette.elevated,
-                  borderColor: palette.hairline
-                }
-              ]}
-            >
-              <Text
-                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                style={[styles.offlineSwitchText, { color: palette.inkPrimary }]}
-              >
-                {t.switchToGeneralChat}
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-      ) : null}
-
       {!ctrl.isHostOfflineOrReconnecting && hostE2eeLockReason ? (
         <Pressable
           onPress={() => {
@@ -245,6 +200,7 @@ export function MobileChatScreen({
         <MessageList
           listRef={ctrl.listRef}
           messages={ctrl.messages}
+          defaultEngineType={ctrl.defaultEngineType}
           artifactsByMessage={ctrl.artifactsByMessage}
           activeSwarm={ctrl.activeSwarm}
           swarmOwnerMessageId={ctrl.swarmOwnerMessageId}
@@ -264,6 +220,8 @@ export function MobileChatScreen({
           resolveTurnModelShortLabel={ctrl.resolveTurnModelShortLabel}
           hasPrecedingUserPrompt={(idx) => ctrl.findPrecedingUserPrompt(idx) !== null}
           onScroll={ctrl.handleFlatListScroll}
+          onScrollBeginDrag={ctrl.handleScrollBeginDrag}
+          onScrollEnd={ctrl.handleScrollEnd}
           onPreviewImage={ctrl.setFullscreenImage}
           onSelectToolStep={ctrl.setSelectedToolStep}
           onOpenDiffs={(diffs, initialDiffId) =>
@@ -301,6 +259,7 @@ export function MobileChatScreen({
         typography={typography}
         t={t}
         hapticsEnabled={snapshot.hapticsEnabled}
+        readOnlyOffline={ctrl.isOfflinePocketFallback || ctrl.isHostOfflineOrReconnecting}
         onClose={() => ctrl.setDiffSheetState((prev) => ({ ...prev, open: false }))}
       />
 

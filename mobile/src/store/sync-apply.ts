@@ -5,35 +5,28 @@ import type {
   SyncedConversationMessagePayload,
   SyncedConversationMetaPayload
 } from '@fugue/protocol';
-import { DEFAULT_VENDOR_BASE_URLS } from '../core/direct';
 import {
   GENERAL_WORKSPACE_PROJECT_ID,
-  type DirectVendorSlotId,
   type MobileChatMessage,
-  type MobileDirectModelSpec,
-  type SyncedMemoryItemPayload,
-  type SyncedPreferenceItemPayload,
-  type SyncedProviderItemPayload,
-  type SyncedSkillEntry
+  type StandaloneMobileSession
 } from '../core/mobile-types';
+import { createInitialStandaloneSession, rebuildSessionArtifacts, sortMessagesDeterministically } from './selectors';
+import { applyProviderModelSkillMemoryPrefLwwItem } from './sync-apply-settings';
 import {
-  createInitialStandaloneSession,
-  rebuildSessionArtifacts,
-  sortMessagesDeterministically
-} from './selectors';
-import type {
-  LwwItemTimestampEntry,
-  MobileNotificationPreferences,
-  MobileStoreInternals,
-  MobileStoreSnapshot
-} from './types';
+  isSafeSyncSegment,
+  markConversationDeletedPermanently,
+  parsePlanItemKey,
+  parseWholeCardItemKey,
+  validateRemotePlanPayload,
+  validateRemoteStateCardPayload
+} from './sync-state-plan';
+import type { LwwItemTimestampEntry, MobileStoreInternals } from './types';
 
 function shouldAcceptIncomingLww(
   store: MobileStoreInternals,
   record: { itemKind: CloudSyncItemKind; itemKey: string; calibratedTsMs: number; deviceId: string }
 ): boolean {
-  const compositeKey = `${record.itemKind}:${record.itemKey}`;
-  const local = store.snapshot.itemTimestamps[compositeKey];
+  const local = store.snapshot.itemTimestamps[`${record.itemKind}:${record.itemKey}`];
   if (!local) return true;
   return (
     record.calibratedTsMs > local.ts ||
@@ -41,189 +34,155 @@ function shouldAcceptIncomingLww(
   );
 }
 
+function mirrorUpdatedSessionToBoundHost(store: MobileStoreInternals, session: StandaloneMobileSession): void {
+  const hostId = session.boundHostId;
+  const agentId = session.boundAgentId ?? session.sessionId;
+  if (!hostId) return;
+  const cache = store.snapshot.hostWorkspaces[hostId];
+  if (!cache) return;
+  store.updateSnapshot(
+    {
+      hostWorkspaces: {
+        ...store.snapshot.hostWorkspaces,
+        [hostId]: {
+          ...cache,
+          messagesByAgent: { ...cache.messagesByAgent, [agentId]: [...session.messages] },
+          activePlanByAgent: { ...cache.activePlanByAgent, [agentId]: session.activePlan },
+          artifactsByAgent: { ...cache.artifactsByAgent, [agentId]: [...session.artifacts] }
+        }
+      }
+    },
+    false
+  );
+}
+
 export function applyDecryptedLwwItemToStore(
   store: MobileStoreInternals,
-  record: {
-    itemKind: CloudSyncItemKind;
-    itemKey: string;
-    calibratedTsMs: number;
-    deviceId: string;
-    deleted?: boolean;
-  },
+  record: { itemKind: CloudSyncItemKind; itemKey: string; calibratedTsMs: number; deviceId: string; deleted?: boolean },
   rawPayload: unknown
 ): void {
-  if (!shouldAcceptIncomingLww(store, record)) {
-    store.recordLog(
-      'sync',
-      'info',
-      `Ignored stale LWW packet ${record.itemKind}:${record.itemKey} (ts=${record.calibratedTsMs})`
-    );
+  let resolvedConvId: string | null = null;
+  if (record.itemKind === 'conversation_meta') {
+    resolvedConvId = isSafeSyncSegment(record.itemKey) ? record.itemKey.trim() : null;
+  } else if (record.itemKind === 'conversation_state') {
+    resolvedConvId = parseWholeCardItemKey(record.itemKey);
+  } else if (record.itemKind === 'conversation_plan') {
+    resolvedConvId = parsePlanItemKey(record.itemKey);
+  }
+
+  if (
+    (record.itemKind === 'conversation_meta' ||
+      record.itemKind === 'conversation_state' ||
+      record.itemKind === 'conversation_plan') &&
+    (!resolvedConvId || store.deletedConversationIds.has(resolvedConvId))
+  ) {
+    store.recordLog('sync', 'info', `Skipped ${record.itemKind}:${record.itemKey} (non-canonical or deleted)`);
     return;
   }
 
-  const compositeKey = `${record.itemKind}:${record.itemKey}`;
+  if (!shouldAcceptIncomingLww(store, record)) {
+    store.recordLog('sync', 'info', `Ignored stale LWW packet ${record.itemKind}:${record.itemKey} (ts=${record.calibratedTsMs})`);
+    return;
+  }
+
   const nextTimestamps: Record<string, LwwItemTimestampEntry> = {
     ...store.snapshot.itemTimestamps,
-    [compositeKey]: { ts: record.calibratedTsMs, deviceId: record.deviceId }
+    [`${record.itemKind}:${record.itemKey}`]: { ts: record.calibratedTsMs, deviceId: record.deviceId }
   };
 
-  if (record.itemKind === 'provider') {
-    const nextCreds = { ...store.snapshot.directCredentials };
-    const slotId = record.itemKey as DirectVendorSlotId;
-    const payload = rawPayload as Partial<SyncedProviderItemPayload> | undefined;
-    if (record.deleted || payload?.deleted || !payload?.apiKey) {
-      delete nextCreds[slotId];
-    } else {
-      nextCreds[slotId] = {
-        slotId,
-        provider: payload.provider ?? 'openai-compat',
-        dialect: payload.dialect ?? 'openai-standard',
-        apiKey: payload.apiKey,
-        baseUrl: payload.baseUrl || DEFAULT_VENDOR_BASE_URLS[slotId],
-        updatedAt: record.calibratedTsMs
-      };
-    }
-    store.updateSnapshot(
-      {
-        onboardingDismissed:
-          store.snapshot.onboardingDismissed || Object.keys(nextCreds).length > 0,
-        itemTimestamps: nextTimestamps,
-        directCredentials: nextCreds
-      },
-      false
+  if (
+    record.itemKind === 'provider' ||
+    record.itemKind === 'model' ||
+    record.itemKind === 'skill' ||
+    record.itemKind === 'memory' ||
+    record.itemKind === 'preference'
+  ) {
+    applyProviderModelSkillMemoryPrefLwwItem(
+      store,
+      { ...record, itemKind: record.itemKind },
+      rawPayload,
+      nextTimestamps
     );
     return;
   }
 
-  if (record.itemKind === 'model') {
-    const payload = rawPayload as MobileDirectModelSpec | undefined;
-    let nextModels = [...store.snapshot.directModels];
-    if (record.deleted) {
-      nextModels = nextModels.filter((m) => m.modelId !== record.itemKey);
-    } else if (payload?.modelId) {
-      const idx = nextModels.findIndex((m) => m.modelId === payload.modelId);
-      if (idx >= 0) nextModels[idx] = payload;
-      else nextModels.unshift(payload);
+  if (record.itemKind === 'conversation_state' && resolvedConvId) {
+    const validated = validateRemoteStateCardPayload(resolvedConvId, rawPayload, Boolean(record.deleted));
+    if (!validated) return;
+    const existingIdx = store.snapshot.standaloneSessions.findIndex((s) => s.sessionId === resolvedConvId);
+    const nextSessions = [...store.snapshot.standaloneSessions];
+    if (existingIdx >= 0) {
+      const prev = nextSessions[existingIdx]!;
+      nextSessions[existingIdx] = validated.deleted
+        ? { ...prev, stateCard: undefined }
+        : { ...prev, stateCard: validated.card };
+    } else if (!validated.deleted) {
+      nextSessions.push({
+        sessionId: resolvedConvId,
+        title: validated.card.topicCue || 'Synced Conversation',
+        modelId: 'deepseek-reasoner',
+        reasoningEffort: 'medium',
+        messages: [],
+        artifacts: [],
+        stateCard: validated.card,
+        transcriptLoaded: true,
+        messageCount: 0,
+        createdAt: record.calibratedTsMs,
+        updatedAt: record.calibratedTsMs
+      });
     }
-    store.updateSnapshot({ itemTimestamps: nextTimestamps, directModels: nextModels }, false);
+    store.markConversationDirty(resolvedConvId);
+    store.updateSnapshot({ itemTimestamps: nextTimestamps, standaloneSessions: nextSessions }, false);
     return;
   }
 
-  if (record.itemKind === 'skill') {
-    const payload = rawPayload as SyncedSkillEntry | undefined;
-    let nextSkills = [...store.snapshot.globalSkills];
-    if (record.deleted) {
-      nextSkills = nextSkills.filter(
-        (sk) => sk.slug !== record.itemKey && sk.id !== record.itemKey
-      );
-    } else if (payload?.name && typeof payload.content === 'string') {
-      const slug = payload.slug || record.itemKey;
-      const entry: SyncedSkillEntry = {
-        id: payload.id ?? `global:${slug}`,
-        slug,
-        name: payload.name,
-        description: payload.description ?? '',
-        enabled: payload.enabled ?? true,
-        content: payload.content,
+  if (record.itemKind === 'conversation_plan' && resolvedConvId) {
+    const validated = validateRemotePlanPayload(resolvedConvId, rawPayload, Boolean(record.deleted));
+    if (!validated) return;
+    const existingIdx = store.snapshot.standaloneSessions.findIndex((s) => s.sessionId === resolvedConvId);
+    const nextSessions = [...store.snapshot.standaloneSessions];
+    let updatedSession: StandaloneMobileSession | undefined;
+    if (existingIdx >= 0) {
+      const prev = nextSessions[existingIdx]!;
+      updatedSession = validated.deleted ? { ...prev, activePlan: undefined } : { ...prev, activePlan: validated.plan };
+      nextSessions[existingIdx] = updatedSession;
+    } else if (!validated.deleted) {
+      updatedSession = {
+        sessionId: resolvedConvId,
+        title: validated.plan.title || 'Synced Conversation',
+        modelId: 'deepseek-reasoner',
+        reasoningEffort: 'medium',
+        messages: [],
+        artifacts: [],
+        activePlan: validated.plan,
+        transcriptLoaded: true,
+        messageCount: 0,
+        createdAt: record.calibratedTsMs,
         updatedAt: record.calibratedTsMs
       };
-      const idx = nextSkills.findIndex((sk) => sk.slug === slug || sk.id === entry.id);
-      if (idx >= 0) nextSkills[idx] = entry;
-      else nextSkills.unshift(entry);
+      nextSessions.push(updatedSession);
     }
-    store.updateSnapshot({ itemTimestamps: nextTimestamps, globalSkills: nextSkills }, false);
+    store.markConversationDirty(resolvedConvId);
+    store.updateSnapshot({ itemTimestamps: nextTimestamps, standaloneSessions: nextSessions }, false);
+    if (updatedSession) mirrorUpdatedSessionToBoundHost(store, updatedSession);
     return;
   }
 
-  if (record.itemKind === 'memory') {
-    const payload = rawPayload as Partial<SyncedMemoryItemPayload> | undefined;
-    const content = record.deleted ? '' : (payload?.content ?? '');
-    store.updateSnapshot(
-      {
-        itemTimestamps: nextTimestamps,
-        globalMemory: content,
-        globalMemoryUpdatedAt: record.calibratedTsMs
-      },
-      false
-    );
-    return;
-  }
-
-  if (record.itemKind === 'preference') {
-    const payload = rawPayload as Partial<SyncedPreferenceItemPayload> | undefined;
-    const key = payload?.key ?? record.itemKey;
-    const val = payload?.value;
-    const prefPatch: Partial<MobileStoreSnapshot> = { itemTimestamps: nextTimestamps };
-    if (
-      (key === 'themePreference' || key === 'theme') &&
-      (val === 'system' || val === 'dark' || val === 'light')
-    ) {
-      prefPatch.themePreference = val;
-    } else if (
-      key === 'themeTint' &&
-      (val === 'graphite' || val === 'mist' || val === 'paper' || val === 'oled')
-    ) {
-      prefPatch.themeTint = val;
-    } else if (key === 'fontScalePreset' && (val === 'normal' || val === 'large')) {
-      prefPatch.fontScalePreset = val;
-    } else if (key === 'compactMode' && typeof val === 'boolean') {
-      prefPatch.compactMode = val;
-    } else if (
-      (key === 'localePreference' || key === 'locale') &&
-      (val === 'system' || val === 'zh-CN' || val === 'en')
-    ) {
-      prefPatch.localePreference = val;
-    } else if (key === 'hapticsEnabled' && typeof val === 'boolean') {
-      prefPatch.hapticsEnabled = val;
-      if (!val) prefPatch.hapticsIntensity = 'off';
-      else if (store.snapshot.hapticsIntensity === 'off') prefPatch.hapticsIntensity = 'medium';
-    } else if (
-      key === 'hapticsIntensity' &&
-      (val === 'off' || val === 'light' || val === 'medium' || val === 'strong')
-    ) {
-      prefPatch.hapticsIntensity = val;
-      prefPatch.hapticsEnabled = val !== 'off';
-    } else if (key === 'voiceEngine' && (val === 'auto' || val === 'system' || val === 'cloud')) {
-      prefPatch.voiceEngine = val;
-    } else if (
-      key === 'voiceLanguage' &&
-      (val === 'system' || val === 'zh-CN' || val === 'en' || val === 'auto')
-    ) {
-      prefPatch.voiceLanguage = val;
-    } else if (key === 'voiceTriggerMode' && (val === 'hold' || val === 'tap')) {
-      prefPatch.voiceTriggerMode = val;
-    } else if (key === 'pushNotifications' && val && typeof val === 'object') {
-      prefPatch.pushNotifications = {
-        ...store.snapshot.pushNotifications,
-        ...(val as Partial<MobileNotificationPreferences>)
-      };
-    }
-    store.updateSnapshot(prefPatch, false);
-    return;
-  }
-
-  if (record.itemKind === 'conversation_meta') {
+  if (record.itemKind === 'conversation_meta' && resolvedConvId) {
     const meta = rawPayload as Partial<SyncedConversationMetaPayload> | undefined;
-    const convId = meta?.conversationId ?? record.itemKey;
+    const convId = meta?.conversationId?.trim() || resolvedConvId;
     const nextRemoteGen = { ...store.snapshot.remoteGeneratingBySessionId };
 
     if (record.deleted || meta?.archived) {
       delete nextRemoteGen[convId];
+      const nextDeleted = markConversationDeletedPermanently(store, convId);
       const remaining = store.snapshot.standaloneSessions.filter((s) => s.sessionId !== convId);
-      const sessions =
-        remaining.length > 0 ? remaining : [createInitialStandaloneSession(store.nowFn())];
-      const nextActive = sessions.some(
-        (s) => s.sessionId === store.snapshot.activeStandaloneSessionId
-      )
+      const sessions = remaining.length > 0 ? remaining : [{ ...createInitialStandaloneSession(store.nowFn()), transcriptLoaded: true, messageCount: 0 }];
+      const nextActive = sessions.some((s) => s.sessionId === store.snapshot.activeStandaloneSessionId)
         ? store.snapshot.activeStandaloneSessionId
         : sessions[0]!.sessionId;
       store.updateSnapshot(
-        {
-          itemTimestamps: nextTimestamps,
-          standaloneSessions: sessions,
-          activeStandaloneSessionId: nextActive,
-          remoteGeneratingBySessionId: nextRemoteGen
-        },
+        { itemTimestamps: nextTimestamps, deletedConversationIds: nextDeleted, standaloneSessions: sessions, activeStandaloneSessionId: nextActive, remoteGeneratingBySessionId: nextRemoteGen },
         false
       );
       return;
@@ -236,40 +195,41 @@ export function applyDecryptedLwwItemToStore(
       nextSessions[existingIdx] = {
         ...prev,
         title: meta?.title || prev.title,
+        ...(meta?.engineType ? { engineType: meta.engineType } : {}),
         modelId: meta?.modelId || prev.modelId,
-        reasoningEffort:
-          (meta?.reasoningEffort as ReasoningEffortLevel | undefined) ?? prev.reasoningEffort,
+        reasoningEffort: (meta?.reasoningEffort as ReasoningEffortLevel | undefined) ?? prev.reasoningEffort,
+        ...(meta?.boundHostId ? { boundHostId: meta.boundHostId } : {}),
+        ...(meta?.boundProjectId ? { boundProjectId: meta.boundProjectId } : {}),
+        ...(meta?.boundAgentId ? { boundAgentId: meta.boundAgentId } : {}),
         updatedAt: Math.max(prev.updatedAt, meta?.updatedAtMs ?? record.calibratedTsMs)
       };
     } else {
       nextSessions.push({
         sessionId: convId,
         title: meta?.title || 'Synced Conversation',
+        ...(meta?.engineType ? { engineType: meta.engineType } : {}),
         modelId: meta?.modelId || 'deepseek-reasoner',
         reasoningEffort: (meta?.reasoningEffort as ReasoningEffortLevel | undefined) ?? 'medium',
+        ...(meta?.boundHostId ? { boundHostId: meta.boundHostId } : {}),
+        ...(meta?.boundProjectId ? { boundProjectId: meta.boundProjectId } : {}),
+        ...(meta?.boundAgentId ? { boundAgentId: meta.boundAgentId } : {}),
         messages: [],
         artifacts: [],
+        transcriptLoaded: true,
+        messageCount: 0,
         createdAt: meta?.createdAtMs ?? record.calibratedTsMs,
         updatedAt: meta?.updatedAtMs ?? record.calibratedTsMs
       });
     }
     nextSessions.sort((a, b) => b.updatedAt - a.updatedAt);
-    store.updateSnapshot(
-      { itemTimestamps: nextTimestamps, standaloneSessions: nextSessions },
-      false
-    );
+    store.markConversationDirty(convId);
+    store.updateSnapshot({ itemTimestamps: nextTimestamps, standaloneSessions: nextSessions }, false);
   }
 }
 
 export function applyDecryptedConversationEventToStore(
   store: MobileStoreInternals,
-  record: {
-    eventId: string;
-    conversationId: string;
-    eventType: CloudSyncConversationEventType;
-    calibratedTsMs: number;
-    deviceId: string;
-  },
+  record: { eventId: string; conversationId: string; eventType: CloudSyncConversationEventType; calibratedTsMs: number; deviceId: string },
   rawPayload: unknown
 ): void {
   if (store.seenSyncEventIds.has(record.eventId)) return;
@@ -280,24 +240,20 @@ export function applyDecryptedConversationEventToStore(
 
   if (record.eventType === 'conversation.deleted') {
     delete nextRemoteGen[convId];
+    const nextDeleted = markConversationDeletedPermanently(store, convId);
     const remaining = store.snapshot.standaloneSessions.filter((s) => s.sessionId !== convId);
-    const sessions =
-      remaining.length > 0 ? remaining : [createInitialStandaloneSession(store.nowFn())];
-    const nextActive = sessions.some(
-      (s) => s.sessionId === store.snapshot.activeStandaloneSessionId
-    )
+    const sessions = remaining.length > 0 ? remaining : [{ ...createInitialStandaloneSession(store.nowFn()), transcriptLoaded: true, messageCount: 0 }];
+    const nextActive = sessions.some((s) => s.sessionId === store.snapshot.activeStandaloneSessionId)
       ? store.snapshot.activeStandaloneSessionId
       : sessions[0]!.sessionId;
     store.updateSnapshot(
-      {
-        standaloneSessions: sessions,
-        activeStandaloneSessionId: nextActive,
-        remoteGeneratingBySessionId: nextRemoteGen
-      },
+      { deletedConversationIds: nextDeleted, standaloneSessions: sessions, activeStandaloneSessionId: nextActive, remoteGeneratingBySessionId: nextRemoteGen },
       false
     );
     return;
   }
+
+  if (store.deletedConversationIds.has(convId)) return;
 
   const payload = rawPayload as Partial<SyncedConversationMessagePayload> | undefined;
   if (!payload || typeof payload.text !== 'string') return;
@@ -316,17 +272,17 @@ export function applyDecryptedConversationEventToStore(
   const nextSessions = [...store.snapshot.standaloneSessions];
   let sessionIdx = nextSessions.findIndex((s) => s.sessionId === convId);
   if (sessionIdx < 0) {
-    const autoTitle =
-      role === 'user' && payload.text.trim()
-        ? payload.text.trim().slice(0, 40)
-        : 'Synced Conversation';
+    const autoTitle = role === 'user' && payload.text.trim() ? payload.text.trim().slice(0, 40) : 'Synced Conversation';
     nextSessions.push({
       sessionId: convId,
       title: autoTitle,
-      modelId: payload.modelId || 'deepseek-reasoner',
+      ...(payload.originEngineType && payload.originEngineType !== 'direct' ? { engineType: payload.originEngineType } : {}),
+      modelId: payload.originModelId || payload.modelId || 'deepseek-reasoner',
       reasoningEffort: 'medium',
       messages: [],
       artifacts: [],
+      transcriptLoaded: true,
+      messageCount: 0,
       createdAt: ts,
       updatedAt: ts
     });
@@ -337,42 +293,45 @@ export function applyDecryptedConversationEventToStore(
   if (!targetSession.messages.some((m) => m.id === msgId)) {
     const syncedMsg: MobileChatMessage = {
       id: msgId,
-      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      projectId: targetSession.boundProjectId ?? GENERAL_WORKSPACE_PROJECT_ID,
       agentId: convId,
       runId: `sync_${record.eventId}`,
       role,
       turn: targetSession.messages.length + 1,
       text: payload.text,
-      ...(payload.modelId ? { modelId: payload.modelId } : {}),
+      ...(payload.modelId || payload.originModelId ? { modelId: payload.originModelId || payload.modelId } : {}),
+      ...(payload.originEngineType ? { originEngineType: payload.originEngineType } : {}),
+      ...(payload.originModelId ? { originModelId: payload.originModelId } : {}),
+      ...(payload.handoffSummary ? { handoffSummary: payload.handoffSummary } : {}),
       createdAt: ts,
       calibratedTsMs: ts,
       sourceDeviceId: srcDevice
     };
     const sortedMessages = sortMessagesDeterministically([...targetSession.messages, syncedMsg]);
     const nextTitle =
-      (targetSession.title === 'New Conversation' ||
-        targetSession.title === 'Synced Conversation') &&
+      (targetSession.title === 'New Conversation' || targetSession.title === 'Synced Conversation') &&
       role === 'user' &&
       payload.text.trim()
         ? payload.text.trim().slice(0, 40)
         : targetSession.title;
 
-    nextSessions[sessionIdx] = {
+    const updatedSession: StandaloneMobileSession = {
       ...targetSession,
       title: nextTitle,
       messages: sortedMessages,
       artifacts: rebuildSessionArtifacts(sortedMessages),
+      transcriptLoaded: true,
+      messageCount: sortedMessages.length,
       updatedAt: Math.max(targetSession.updatedAt, ts)
     };
+    nextSessions[sessionIdx] = updatedSession;
+    nextSessions.sort((a, b) => b.updatedAt - a.updatedAt);
+    store.markConversationDirty(convId);
+    store.updateSnapshot({ onboardingDismissed: true, standaloneSessions: nextSessions, remoteGeneratingBySessionId: nextRemoteGen }, false);
+    mirrorUpdatedSessionToBoundHost(store, updatedSession);
+    return;
   }
 
   nextSessions.sort((a, b) => b.updatedAt - a.updatedAt);
-  store.updateSnapshot(
-    {
-      onboardingDismissed: true,
-      standaloneSessions: nextSessions,
-      remoteGeneratingBySessionId: nextRemoteGen
-    },
-    false
-  );
+  store.updateSnapshot({ onboardingDismissed: true, standaloneSessions: nextSessions, remoteGeneratingBySessionId: nextRemoteGen }, false);
 }

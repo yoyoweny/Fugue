@@ -73,6 +73,8 @@ import {
   resolveMobileStrings
 } from './src/i18n/mobile-i18n';
 import { MobileChatScreen } from './src/screens/MobileChatScreen';
+import { computeMobileHandoffDisplay } from './src/screens/chat/handoff-display';
+import { resolveUnifiedChatStageState } from './src/screens/chat/unified-thread-selector';
 import {
   SettingsNavigator,
   type SettingsRouteId
@@ -84,6 +86,7 @@ import {
   useStudioTheme
 } from './src/theme/monochrome-studio';
 import {
+  createFileSystemDocumentStore,
   createSecureMobileStorageAdapter,
   registerDevicePushTokenAsync,
   triggerSelectionHaptic,
@@ -111,7 +114,9 @@ function createProductionMobileStore(): MobileStore {
   return new MobileStore({
     platform,
     deviceName: resolveDefaultMobileDeviceName(platform),
-    storage: createSecureMobileStorageAdapter()
+    encryptRelayRpc: true,
+    storage: createSecureMobileStorageAdapter(),
+    documentStore: createFileSystemDocumentStore()
   });
 }
 
@@ -166,6 +171,7 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
     seq: number;
     tab: 'swarm' | 'diff';
   } | null>(null);
+  const [dismissedSummaryNoticeId, setDismissedSummaryNoticeId] = useState<string | null>(null);
 
   // Initialize overlay/error hooks immediately, then sync persisted opt-in before app.boot
   useEffect(() => {
@@ -496,46 +502,39 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
   });
 
   // Active workspace context for TopBar, MobileActionSheet & MobileComposer
-  const isPocket = snapshot.selectedNodeId === POCKET_DIRECT_NODE_ID;
-  const activeStandalone = isPocket ? store.getActiveStandaloneSession() : undefined;
-  const hostDevice = !isPocket
-    ? snapshot.hostDevices.find((d) => d.deviceId === snapshot.selectedNodeId)
-    : undefined;
-  const lanHost = !isPocket
-    ? snapshot.lanHosts.find((h) => h.deviceId === snapshot.selectedNodeId)
-    : undefined;
-  const hostCache = !isPocket
-    ? snapshot.hostWorkspaces[snapshot.selectedNodeId]
-    : undefined;
-  const activeProjectId = hostCache?.selectedProjectId;
-  const activeAgentId = hostCache?.selectedAgentId;
-  const activeRemoteAgent =
-    activeProjectId && activeAgentId
-      ? (hostCache?.agentsByProject[activeProjectId] ?? []).find(
-          (a) => a.agentId === activeAgentId
-        )
-      : undefined;
+  const stage = resolveUnifiedChatStageState(store, snapshot);
+  const {
+    isPocket,
+    activeStandalone,
+    hostCache,
+    activeHostDevice: hostDevice,
+    activeLanHost: lanHost,
+    activeProjectId,
+    activeAgentId,
+    activeHostAgent: activeRemoteAgent,
+    messages: activeMessages,
+    activeSwarm,
+    isOfflinePocketFallback,
+    defaultEngineType
+  } = stage;
 
-  const activeMessages = isPocket
-    ? (activeStandalone?.messages ?? [])
-    : activeAgentId
-      ? (hostCache?.messagesByAgent[activeAgentId] ?? [])
-      : [];
+  const latestSummaryNotice = useMemo(() => {
+    const notice = computeMobileHandoffDisplay(activeMessages, locale, defaultEngineType).latestSummaryNotice;
+    return notice && notice.id !== dismissedSummaryNoticeId ? notice : null;
+  }, [activeMessages, defaultEngineType, dismissedSummaryNoticeId, locale]);
 
   const pendingApprovals =
-    !isPocket && activeAgentId
+    !isPocket && activeAgentId && !isOfflinePocketFallback
       ? (hostCache?.pendingApprovalsByAgent[activeAgentId] ?? [])
       : [];
   const pendingChoices =
-    !isPocket && activeAgentId
+    !isPocket && activeAgentId && !isOfflinePocketFallback
       ? (hostCache?.pendingChoicesByAgent[activeAgentId] ?? [])
       : [];
-  const activeSwarm =
-    !isPocket && activeAgentId
-      ? hostCache?.activeSwarmByAgent[activeAgentId]
-      : undefined;
 
-  const isRunning = store.isTargetRunning();
+  const isRunning = isOfflinePocketFallback
+    ? snapshot.activeDirectStreaming
+    : store.isTargetRunning();
   const activeDraft = store.getActiveDraft();
   const queuedPrompts = store.getActiveQueuedPrompts();
 
@@ -545,14 +544,14 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
   const hasAnyPairedHost =
     snapshot.hostDevices.length > 0 || snapshot.lanHosts.length > 0;
   const isUnconfigured = isPocket && !hasAnyDirectKey && !hasAnyPairedHost;
-  const activeDirectModel = isPocket
+  const activeDirectModel = isPocket || isOfflinePocketFallback
     ? snapshot.directModels.find((m) => m.modelId === activeStandalone?.modelId) ??
       snapshot.directModels.find((m) => m.enabled) ??
       snapshot.directModels[0]
     : undefined;
   const showComposerContextPill = !isUnconfigured || activeMessages.length > 0;
   const composerContextLabel = showComposerContextPill
-    ? isPocket
+    ? isPocket || isOfflinePocketFallback
       ? activeDirectModel
         ? formatCompactModelShortName(
             activeDirectModel.displayName || activeDirectModel.modelId
@@ -560,7 +559,7 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
         : t.generalChat
       : hostDevice?.name ?? lanHost?.name ?? snapshot.selectedNodeId
     : undefined;
-  const composerContextOnlineDot = !isPocket
+  const composerContextOnlineDot = !isPocket && !isOfflinePocketFallback
     ? Boolean(hostDevice?.online ?? lanHost?.online)
     : undefined;
 
@@ -591,7 +590,7 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
   }, [snapshot.directCredentials]);
 
   const handleNewChat = useCallback(() => {
-    if (isPocket) {
+    if (isPocket || isOfflinePocketFallback) {
       store.createStandaloneSession();
       setChatScrolled(false);
       return;
@@ -699,6 +698,9 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
             contextPillOnlineDot={composerContextOnlineDot}
             sttCredentials={sttCredentials}
             bottomInset={insets.bottom}
+            offlinePocketBannerText={isOfflinePocketFallback ? t.pocketDirectFallbackBanner : undefined}
+            summaryHandoffNotice={latestSummaryNotice}
+            onDismissSummaryHandoff={(id) => setDismissedSummaryNoticeId(id)}
             onOpenModelSheet={() => setModelSheetOpen(true)}
             onOpenAddModel={() => setQuickProviderOpen(true)}
             dockedTray={

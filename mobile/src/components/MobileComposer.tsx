@@ -32,6 +32,7 @@ import {
   ComposerRightControls,
   ComposerVoiceWaveformRow
 } from './composer/ComposerCapsuleParts';
+import { ComposerNoticeStrips } from './composer/ComposerNoticeStrips';
 import { composerStyles as styles } from './composer/composer-styles';
 import { useComposerState } from './composer/useComposerState';
 import { useComposerVoice } from './composer/useComposerVoice';
@@ -61,6 +62,9 @@ export interface MobileComposerProps {
   sttCredentials?: VoiceSttCredentials;
   bottomInset: number;
   dockedTray?: React.ReactNode;
+  offlinePocketBannerText?: string;
+  summaryHandoffNotice?: { id: string; text: string } | null;
+  onDismissSummaryHandoff?: (id: string) => void;
   onChangeDraft: (text: string) => void;
   onOpenModelSheet?: () => void;
   onOpenAddModel?: () => void;
@@ -104,6 +108,9 @@ export function MobileComposer({
   sttCredentials,
   bottomInset,
   dockedTray,
+  offlinePocketBannerText,
+  summaryHandoffNotice,
+  onDismissSummaryHandoff,
   onChangeDraft,
   onOpenModelSheet,
   onOpenAddModel,
@@ -196,6 +203,14 @@ export function MobileComposer({
         onRetractQueued={onRetractQueued}
       />
       {dockedTray}
+      <ComposerNoticeStrips
+        offlinePocketBannerText={offlinePocketBannerText}
+        summaryHandoffNotice={summaryHandoffNotice}
+        palette={palette}
+        t={t}
+        hapticsEnabled={effectiveHaptics}
+        onDismissSummaryHandoff={onDismissSummaryHandoff}
+      />
       {isRunning ? (
         <LiveActivityStrip
           kind={ui.liveKind}

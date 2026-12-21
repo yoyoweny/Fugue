@@ -99,11 +99,15 @@ export function buildStoreConversationMetaPayload(
     conversationId: session.sessionId,
     title: session.title,
     ...(modelSpec ? { providerId: modelSpec.slotId } : {}),
+    ...(session.engineType ? { engineType: session.engineType } : {}),
     modelId: session.modelId,
     reasoningEffort: session.reasoningEffort,
     createdAtMs: session.createdAt,
     updatedAtMs,
-    ...(session.archivedAt !== undefined ? { archived: true } : {})
+    ...(session.archivedAt !== undefined ? { archived: true } : {}),
+    ...(session.boundHostId ? { boundHostId: session.boundHostId } : {}),
+    ...(session.boundProjectId ? { boundProjectId: session.boundProjectId } : {}),
+    ...(session.boundAgentId ? { boundAgentId: session.boundAgentId } : {})
   };
 }
 
@@ -141,7 +145,7 @@ export async function getOrDeriveStoreKeyMaterial(
   return derived;
 }
 
-export function enqueuePreLoginStateIntoOutbox(store: MobileStoreInternals): void {
+export async function enqueuePreLoginStateIntoOutbox(store: MobileStoreInternals): Promise<void> {
   const ts = store.calibratedNowMs();
 
   for (const [slotId, cred] of Object.entries(store.snapshot.directCredentials)) {
@@ -185,7 +189,15 @@ export function enqueuePreLoginStateIntoOutbox(store: MobileStoreInternals): voi
     });
   }
 
+  for (const sessMeta of store.snapshot.standaloneSessions) {
+    if (store.deletedConversationIds.has(sessMeta.sessionId)) continue;
+    if (sessMeta.transcriptLoaded === false && (sessMeta.messageCount ?? 0) > 0) {
+      await store.ensureConversationLoaded(sessMeta.sessionId);
+    }
+  }
+
   for (const session of store.snapshot.standaloneSessions) {
+    if (store.deletedConversationIds.has(session.sessionId)) continue;
     if (session.messages.length === 0) continue;
     const metaKey = `conversation_meta:${session.sessionId}`;
     if (!store.snapshot.itemTimestamps[metaKey] && !store.outboxItems.has(metaKey)) {
@@ -196,11 +208,25 @@ export function enqueuePreLoginStateIntoOutbox(store: MobileStoreInternals): voi
         calibratedTsMs: session.updatedAt || ts
       });
     }
+    if (session.stateCard) {
+      const cardItemKey = `card:${session.sessionId}`;
+      const cardComposite = `conversation_state:${cardItemKey}`;
+      if (!store.snapshot.itemTimestamps[cardComposite] && !store.outboxItems.has(cardComposite)) {
+        recordStoreLocalLwwAndEnqueue(store, {
+          itemKind: 'conversation_state',
+          itemKey: cardItemKey,
+          payload: { conversationId: session.sessionId, card: session.stateCard },
+          calibratedTsMs: session.updatedAt || ts
+        });
+      }
+    }
     for (const msg of session.messages) {
       if (msg.role !== 'user' && msg.role !== 'assistant') continue;
       if (msg.streaming || store.syncedLocalMessageIds.has(msg.id)) continue;
       store.syncedLocalMessageIds.add(msg.id);
       const msgTs = msg.calibratedTsMs ?? msg.createdAt;
+      const originEngineType = msg.originEngineType ?? (session.engineType ? undefined : 'direct');
+      const originModelId = msg.originModelId ?? msg.modelId;
       enqueueStoreConversationEvent(store, {
         eventId: msg.id,
         conversationId: session.sessionId,
@@ -212,6 +238,9 @@ export function enqueuePreLoginStateIntoOutbox(store: MobileStoreInternals): voi
           role: msg.role,
           text: msg.text,
           ...(msg.modelId ? { modelId: msg.modelId } : {}),
+          ...(originEngineType ? { originEngineType } : {}),
+          ...(originModelId ? { originModelId } : {}),
+          ...(msg.handoffSummary ? { handoffSummary: msg.handoffSummary } : {}),
           calibratedTsMs: msgTs,
           sourceDeviceId: msg.sourceDeviceId ?? store.snapshot.deviceId
         } satisfies SyncedConversationMessagePayload

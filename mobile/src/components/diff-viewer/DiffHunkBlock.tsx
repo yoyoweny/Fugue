@@ -28,6 +28,7 @@ export interface DiffHunkBlockProps {
   codeFontSize: number;
   codeLineHeight: number;
   hapticsEnabled: boolean;
+  readOnlyOffline?: boolean;
   onKeepHunk: (hunkId: string) => void;
   onRevertHunk: (hunkId: string, hunkIndexOneBased: number) => void;
   onAnnotateLine?: (target: DiffLineAnnotationTarget) => void;
@@ -53,6 +54,7 @@ export function DiffHunkBlock({
   codeFontSize,
   codeLineHeight,
   hapticsEnabled,
+  readOnlyOffline = false,
   onKeepHunk,
   onRevertHunk,
   onAnnotateLine,
@@ -116,20 +118,23 @@ export function DiffHunkBlock({
 
         <View style={styles.hunkActionsRow}>
           <Pressable
+            disabled={readOnlyOffline}
             onPress={() => {
+              if (readOnlyOffline) return;
               triggerSelectionHaptic(hapticsEnabled);
               onKeepHunk(hunk.id);
             }}
             hitSlop={4}
             accessibilityRole="button"
-            accessibilityState={{ selected: isKept }}
+            accessibilityState={{ selected: isKept, disabled: readOnlyOffline }}
             accessibilityLabel={isKept ? labels.keptHunk : labels.keepHunk}
             style={({ pressed }) => [
               styles.hunkDecisionPill,
               {
+                opacity: readOnlyOffline ? 0.42 : 1,
                 backgroundColor: isKept
                   ? palette.emeraldSoft
-                  : pressed
+                  : pressed && !readOnlyOffline
                     ? palette.pressed
                     : palette.field,
                 borderColor: isKept ? palette.emerald : palette.hairline
@@ -152,20 +157,23 @@ export function DiffHunkBlock({
           </Pressable>
 
           <Pressable
+            disabled={readOnlyOffline}
             onPress={() => {
+              if (readOnlyOffline) return;
               triggerSelectionHaptic(hapticsEnabled);
               onRevertHunk(hunk.id, hunk.index + 1);
             }}
             hitSlop={4}
             accessibilityRole="button"
-            accessibilityState={{ selected: isReverted }}
+            accessibilityState={{ selected: isReverted, disabled: readOnlyOffline }}
             accessibilityLabel={isReverted ? labels.revertedHunk : labels.revertHunk}
             style={({ pressed }) => [
               styles.hunkDecisionPill,
               {
+                opacity: readOnlyOffline ? 0.42 : 1,
                 backgroundColor: isReverted
                   ? palette.roseSoft
-                  : pressed
+                  : pressed && !readOnlyOffline
                     ? palette.pressed
                     : palette.field,
                 borderColor: isReverted ? palette.rose : palette.hairline
@@ -224,8 +232,10 @@ export function DiffHunkBlock({
             return (
               <Pressable
                 key={lineIdx}
-                disabled={!onAnnotateLine}
-                onLongPress={() => handleLineLongPress(line)}
+                disabled={readOnlyOffline || !onAnnotateLine}
+                onLongPress={() => {
+                  if (!readOnlyOffline) handleLineLongPress(line);
+                }}
                 delayLongPress={320}
                 style={[
                   styles.gutterRow,

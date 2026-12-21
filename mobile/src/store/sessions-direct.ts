@@ -9,12 +9,16 @@ import {
   type MobileChatMessage,
   type StandaloneMobileSession
 } from '../core/mobile-types';
+import { mirrorPocketTurnToBoundHostWorkspace } from './host-thread-bridge';
+import { preparePocketDirectHandoff } from './pocket-handoff';
 import { generateShortId } from './selectors';
+import { buildDeterministicMobileStateCard } from './sync-state-plan';
 import type { MobileStoreInternals, SendPromptOptions } from './types';
 
 function buildPocketSystemInstruction(
   store: MobileStoreInternals,
-  extraDirective?: string
+  extraDirective?: string,
+  handoffContextMarkdown?: string
 ): string {
   const parts: string[] = [
     'You are Fugue Go, a concise, high-precision mobile engineering & creative assistant.'
@@ -27,9 +31,10 @@ function buildPocketSystemInstruction(
     const skillBlock = enabledSkills.map((s) => `### ${s.name}\n${s.content.trim()}`).join('\n\n');
     parts.push(`<enabled_skills>\n${skillBlock}\n</enabled_skills>`);
   }
-  if (extraDirective) {
-    parts.push(extraDirective);
+  if (handoffContextMarkdown?.trim()) {
+    parts.push(`<conversation_handoff_context>\n${handoffContextMarkdown.trim()}\n</conversation_handoff_context>`);
   }
+  if (extraDirective) parts.push(extraDirective);
   return parts.join('\n\n');
 }
 
@@ -37,12 +42,15 @@ export async function sendStorePocketDirectPrompt(
   store: MobileStoreInternals,
   prompt: string,
   options: SendPromptOptions | undefined,
-  savedTargetKey: string
+  savedTargetKey: string,
+  explicitSessionId?: string
 ): Promise<void> {
-  const session = store.getActiveStandaloneSession();
-  if (!session) {
-    throw new Error('No active standalone session');
-  }
+  const resolvedId = explicitSessionId ?? store.snapshot.activeStandaloneSessionId;
+  await store.ensureConversationLoaded(resolvedId);
+  const session =
+    store.snapshot.standaloneSessions.find((s) => s.sessionId === resolvedId) ??
+    store.getActiveStandaloneSession();
+  if (!session) throw new Error('No active standalone session');
 
   if (prompt.startsWith('/compact')) {
     const now = store.calibratedNowMs();
@@ -53,7 +61,7 @@ export async function sendStorePocketDirectPrompt(
       : `Context compacted (kept recent ${kept.length} turns).`;
     const summaryNote: MobileChatMessage = {
       id: generateShortId('sys'),
-      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      projectId: session.boundProjectId ?? GENERAL_WORKSPACE_PROJECT_ID,
       agentId: session.sessionId,
       runId: generateShortId('compact'),
       role: 'system',
@@ -62,9 +70,14 @@ export async function sendStorePocketDirectPrompt(
       createdAt: now,
       calibratedTsMs: now
     };
+    const nextCard = buildDeterministicMobileStateCard(
+      { ...session, messages: [...kept, summaryNote] },
+      now
+    );
     store.updateStandaloneSession(session.sessionId, (s) => ({
       ...s,
       messages: [...kept, summaryNote],
+      stateCard: nextCard,
       updatedAt: now
     }));
     return;
@@ -90,18 +103,22 @@ export async function sendStorePocketDirectPrompt(
     store.activeDirectAbortController = null;
   }
 
+  const handoffResult = preparePocketDirectHandoff({
+    session,
+    shareCrossEngineMemory: store.snapshot.shareCrossEngineMemory
+  });
+
   const userTs = store.calibratedNowMs();
   const wallStart = store.nowFn();
   const runId = generateShortId('drun');
   const nextTurn = session.messages.length + 1;
   const isPlanSlash = /^\/plan(?:\s+|$)/i.test(prompt);
-  const cleanedUserPrompt = isPlanSlash
-    ? prompt.replace(/^\/plan\s*/i, '').trim() || prompt
-    : prompt;
+  const cleanedUserPrompt = isPlanSlash ? prompt.replace(/^\/plan\s*/i, '').trim() || prompt : prompt;
+  const projectScopeId = session.boundProjectId ?? GENERAL_WORKSPACE_PROJECT_ID;
 
   const userMsg: MobileChatMessage = {
     id: generateShortId('umsg'),
-    projectId: GENERAL_WORKSPACE_PROJECT_ID,
+    projectId: projectScopeId,
     agentId: session.sessionId,
     runId,
     role: 'user',
@@ -110,6 +127,8 @@ export async function sendStorePocketDirectPrompt(
     ...(options?.attachments ? { attachments: [...options.attachments] } : {}),
     ...(options?.fileAttachments ? { fileAttachments: [...options.fileAttachments] } : {}),
     modelId: modelSpec.modelId,
+    originEngineType: 'direct',
+    originModelId: modelSpec.modelId,
     createdAt: userTs,
     calibratedTsMs: userTs,
     sourceDeviceId: store.snapshot.deviceId
@@ -118,7 +137,7 @@ export async function sendStorePocketDirectPrompt(
   const assistantMsgId = generateShortId('amsg');
   const assistantPlaceholder: MobileChatMessage = {
     id: assistantMsgId,
-    projectId: GENERAL_WORKSPACE_PROJECT_ID,
+    projectId: projectScopeId,
     agentId: session.sessionId,
     runId,
     role: 'assistant',
@@ -128,25 +147,28 @@ export async function sendStorePocketDirectPrompt(
     streaming: true,
     startedAt: wallStart,
     modelId: modelSpec.modelId,
+    originEngineType: 'direct',
+    originModelId: modelSpec.modelId,
+    ...(handoffResult.handoffSummary ? { handoffSummary: handoffResult.handoffSummary } : {}),
     createdAt: userTs + 1,
     calibratedTsMs: userTs + 1,
     sourceDeviceId: store.snapshot.deviceId
   };
 
   const nextTitle =
-    session.messages.length === 0 && cleanedUserPrompt
-      ? cleanedUserPrompt.slice(0, 40)
-      : session.title;
+    session.messages.length === 0 && cleanedUserPrompt ? cleanedUserPrompt.slice(0, 40) : session.title;
 
   const updatedSessionAfterUser: StandaloneMobileSession = {
     ...session,
     title: nextTitle,
+    executionMode: 'pocket-direct',
     messages: [...session.messages, userMsg, assistantPlaceholder],
     updatedAt: userTs
   };
 
   store.updateStandaloneSession(session.sessionId, () => updatedSessionAfterUser);
   store.updateSnapshot({ activeDirectStreaming: true }, false);
+  mirrorPocketTurnToBoundHostWorkspace(store, updatedSessionAfterUser);
 
   store.syncedLocalMessageIds.add(userMsg.id);
   store.recordLocalLwwAndEnqueue({
@@ -178,6 +200,8 @@ export async function sendStorePocketDirectPrompt(
       role: 'user',
       text: prompt,
       modelId: modelSpec.modelId,
+      originEngineType: 'direct',
+      originModelId: modelSpec.modelId,
       calibratedTsMs: userTs,
       sourceDeviceId: store.snapshot.deviceId,
       ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {})
@@ -212,7 +236,11 @@ export async function sendStorePocketDirectPrompt(
       model: modelSpec,
       credential,
       messages: historyForLlm,
-      systemInstruction: buildPocketSystemInstruction(store, planDirective),
+      systemInstruction: buildPocketSystemInstruction(
+        store,
+        planDirective,
+        handoffResult.injectedContextMarkdown
+      ),
       reasoningEffort: options?.reasoningEffort ?? session.reasoningEffort,
       signal: abortController.signal
     })) {
@@ -257,37 +285,53 @@ export async function sendStorePocketDirectPrompt(
           : undefined;
       const finalArtifacts = extractArtifactsFromMarkdown(accText, assistantMsgId, wallEnd);
 
+      let nextStateCard = session.stateCard;
       store.updateStandaloneSession(session.sessionId, (s) => {
         const otherArtifacts = s.artifacts.filter((a) => a.messageId !== assistantMsgId);
-        return {
+        const finalizedMsgs = s.messages.map((m) =>
+          m.id === assistantMsgId
+            ? {
+                ...m,
+                streaming: false,
+                completedAt: wallEnd,
+                durationMs,
+                ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+                ...(latestUsage ? { usage: latestUsage } : {}),
+                calibratedTsMs: doneCalibratedTs
+              }
+            : m
+        );
+        const draftUpdated: StandaloneMobileSession = {
           ...s,
-          messages: s.messages.map((m) =>
-            m.id === assistantMsgId
-              ? {
-                  ...m,
-                  streaming: false,
-                  completedAt: wallEnd,
-                  durationMs,
-                  ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
-                  ...(latestUsage ? { usage: latestUsage } : {}),
-                  calibratedTsMs: doneCalibratedTs
-                }
-              : m
-          ),
+          executionMode: 'pocket-direct',
+          messages: finalizedMsgs,
           artifacts: [...otherArtifacts, ...finalArtifacts],
           updatedAt: doneCalibratedTs
         };
+        nextStateCard = buildDeterministicMobileStateCard(draftUpdated, doneCalibratedTs);
+        return { ...draftUpdated, stateCard: nextStateCard };
       });
 
       store.syncedLocalMessageIds.add(assistantMsgId);
-      const latestSession = store.getActiveStandaloneSession();
+      const latestSession = store.snapshot.standaloneSessions.find(
+        (s) => s.sessionId === session.sessionId
+      );
       if (latestSession) {
+        mirrorPocketTurnToBoundHostWorkspace(store, latestSession);
         store.recordLocalLwwAndEnqueue({
           itemKind: 'conversation_meta',
           itemKey: session.sessionId,
           payload: store.buildConversationMetaPayload(latestSession, doneCalibratedTs),
           calibratedTsMs: doneCalibratedTs
         });
+        if (nextStateCard) {
+          store.recordLocalLwwAndEnqueue({
+            itemKind: 'conversation_state',
+            itemKey: `card:${session.sessionId}`,
+            payload: { conversationId: session.sessionId, card: nextStateCard },
+            calibratedTsMs: doneCalibratedTs
+          });
+        }
       }
       store.enqueueConversationEvent({
         eventId: assistantMsgId,
@@ -300,6 +344,9 @@ export async function sendStorePocketDirectPrompt(
           role: 'assistant',
           text: accText,
           modelId: modelSpec.modelId,
+          originEngineType: 'direct',
+          originModelId: modelSpec.modelId,
+          ...(handoffResult.handoffSummary ? { handoffSummary: handoffResult.handoffSummary } : {}),
           calibratedTsMs: doneCalibratedTs,
           sourceDeviceId: store.snapshot.deviceId
         } satisfies SyncedConversationMessagePayload
@@ -314,28 +361,20 @@ export async function sendStorePocketDirectPrompt(
     store.updateStandaloneSession(session.sessionId, (s) => ({
       ...s,
       messages: s.messages.map((m) =>
-        m.id === assistantMsgId
-          ? { ...m, streaming: false, kind: 'error', errorDetail: errDetail, text: m.text }
-          : m
+        m.id === assistantMsgId ? { ...m, streaming: false, kind: 'error', errorDetail: errDetail } : m
       ),
       updatedAt: store.nowFn()
     }));
     store.raiseUiError(
       code,
-      {
-        provider: modelSpec.slotId,
-        modelName: modelSpec.displayName,
-        redactedDetail: errDetail
-      },
+      { provider: modelSpec.slotId, modelName: modelSpec.displayName, redactedDetail: errDetail },
       savedTargetKey
     );
   } finally {
     if (store.activeDirectAbortController === abortController) {
       store.activeDirectAbortController = null;
       store.updateSnapshot({ activeDirectStreaming: false }, false);
-      if (completedNaturally) {
-        store.tryAutoDequeueForTarget(savedTargetKey);
-      }
+      if (completedNaturally) store.tryAutoDequeueForTarget(savedTargetKey);
     }
   }
 }

@@ -1,6 +1,7 @@
 import { decryptE2eeEnvelope, encryptE2eeEnvelope } from '@fugue/client-core';
 import type { CloudSyncDomain, E2eeEncryptedEnvelope } from '@fugue/protocol';
 import { MOBILE_CLOUD_SYNC_DOMAINS } from '../core/mobile-types';
+import { runWithFreshCloudToken } from './auth-slice';
 import { buildOutboundDomainPayload, mergeIncomingDomainPayload } from './sync-legacy-payloads';
 import type { MobileStoreInternals } from './types';
 
@@ -18,7 +19,9 @@ export async function syncStoreAllDomains(
   store.updateSnapshot({ syncInFlight: true }, false);
 
   try {
-    const pulled = await store.cloudApi.pullSyncEnvelopes(auth.accessToken);
+    const pulled = await runWithFreshCloudToken(store, (accessToken) =>
+      store.cloudApi.pullSyncEnvelopes(accessToken)
+    );
     const remoteItems = pulled?.items ?? {};
 
     let activeSaltBase64 = initialSaltBase64 ?? store.snapshot.kdfSaltBase64;
@@ -67,38 +70,43 @@ export async function syncStoreAllDomains(
         now: store.calibratedNowMs()
       });
 
-      const pushRes = await store.cloudApi.pushSyncEnvelope(auth.accessToken, {
-        domain,
-        ...(baseRevision > 0 ? { expectedRevision: baseRevision } : {}),
-        envelope
-      });
+      const pushRes = await runWithFreshCloudToken(store, (accessToken) =>
+        store.cloudApi.pushSyncEnvelope(accessToken, {
+          domain,
+          ...(baseRevision > 0 ? { expectedRevision: baseRevision } : {}),
+          envelope
+        })
+      );
 
       if (!pushRes.ok && pushRes.conflictEnvelope) {
+        const conflict = pushRes.conflictEnvelope;
         const conflictKeyMat = await store.getOrDeriveKeyMaterial(
           passphrase,
-          pushRes.conflictEnvelope.kdfSaltBase64
+          conflict.kdfSaltBase64
         );
         const conflictPayload = await decryptE2eeEnvelope<unknown>(
-          pushRes.conflictEnvelope,
+          conflict,
           passphrase,
           { cachedKey: conflictKeyMat }
         );
         mergeIncomingDomainPayload(store, domain, conflictPayload);
         const mergedRetryPayload = buildOutboundDomainPayload(store, domain);
-        const retryRev = pushRes.conflictEnvelope.revision + 1;
+        const retryRev = conflict.revision + 1;
         const retryEnv = await encryptE2eeEnvelope(mergedRetryPayload, {
           passphrase,
           deviceId: store.snapshot.deviceId,
-          kdfSaltBase64: pushRes.conflictEnvelope.kdfSaltBase64,
+          kdfSaltBase64: conflict.kdfSaltBase64,
           cachedKey: conflictKeyMat,
           revision: retryRev,
           now: store.calibratedNowMs()
         });
-        const retryRes = await store.cloudApi.pushSyncEnvelope(auth.accessToken, {
-          domain,
-          expectedRevision: pushRes.conflictEnvelope.revision,
-          envelope: retryEnv
-        });
+        const retryRes = await runWithFreshCloudToken(store, (accessToken) =>
+          store.cloudApi.pushSyncEnvelope(accessToken, {
+            domain,
+            expectedRevision: conflict.revision,
+            envelope: retryEnv
+          })
+        );
         nextRevisions[domain] = retryRes.revision ?? retryRev;
       } else {
         nextRevisions[domain] = pushRes.revision ?? baseRevision + 1;
@@ -145,11 +153,13 @@ export async function syncStoreSingleDomain(
     revision: baseRevision + 1,
     now: store.calibratedNowMs()
   });
-  const res = await store.cloudApi.pushSyncEnvelope(auth.accessToken, {
-    domain,
-    ...(baseRevision > 0 ? { expectedRevision: baseRevision } : {}),
-    envelope
-  });
+  const res = await runWithFreshCloudToken(store, (accessToken) =>
+    store.cloudApi.pushSyncEnvelope(accessToken, {
+      domain,
+      ...(baseRevision > 0 ? { expectedRevision: baseRevision } : {}),
+      envelope
+    })
+  );
   store.updateSnapshot({
     domainRevisions: {
       ...store.snapshot.domainRevisions,

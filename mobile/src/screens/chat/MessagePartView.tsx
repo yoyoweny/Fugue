@@ -37,6 +37,8 @@ import { partViewStyles as styles } from './part-view-styles';
 export interface MessagePartViewProps {
   item: MobileChatMessage;
   modelShortLabel: string;
+  showOriginAttribution?: boolean;
+  originAttributionLabel?: string;
   liveNowMs: number;
   frozenThinkingMs?: number;
   turnDiffs: readonly MobileDiffEntry[];
@@ -70,6 +72,8 @@ export interface MessagePartViewProps {
 export function MessagePartView({
   item,
   modelShortLabel,
+  showOriginAttribution = false,
+  originAttributionLabel,
   liveNowMs,
   frozenThinkingMs,
   turnDiffs,
@@ -142,6 +146,16 @@ export function MessagePartView({
 
   return (
     <View style={styles.assistantTurnBlock}>
+      {showOriginAttribution && originAttributionLabel ? (
+        <Text
+          numberOfLines={1}
+          maxFontSizeMultiplier={maxMult}
+          style={{ color: palette.inkMuted, fontSize: 12, fontWeight: '500', marginBottom: -4 }}
+        >
+          {originAttributionLabel}
+        </Text>
+      ) : null}
+
       {/* 1. Smart Auto-Collapsing Thinking with Elapsed Duration */}
       {item.thinking ? (
         isLiveThinkingOnly ? (

@@ -145,5 +145,13 @@ export const ZH_CN_SETTINGS: MobileSettingsStrings = {
   diagnosticsSubmitReceiptCopied: (code) => `已复制参考码 ${code}`,
   diagnosticsSubmitFailed: '提交失败，请稍后重试或改用复制/分享',
   diagnosticsCopyJsonCta: '复制 JSON',
-  diagnosticsShareFileCta: '分享文件'
+  diagnosticsShareFileCta: '分享文件',
+
+  // Phase U5 ACP-First Settings & Cross-Engine Memory
+  settingsLocalAgentsSection: '电脑本机智能体（免 API 密钥）',
+  settingsDirectApiModelsSection: '直连 API 模型',
+  settingsLocalAgentConfigured: '已就绪',
+  settingsLocalAgentUnavailable: '需电脑在线',
+  settingsShareCrossEngineMemory: '跨引擎共享对话记忆',
+  settingsShareCrossEngineMemorySub: '切换智能体或随身直连时自动延续关键进度与近期对话'
 };

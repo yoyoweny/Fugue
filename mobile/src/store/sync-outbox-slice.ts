@@ -9,6 +9,7 @@ import type {
 } from '@fugue/protocol';
 import { trackSyncUnlocked } from '../core/mobile-diagnostics';
 import { MOBILE_CLOUD_SYNC_DOMAINS, POCKET_DIRECT_NODE_ID } from '../core/mobile-types';
+import { runWithFreshCloudToken } from './auth-slice';
 import {
   applyDecryptedConversationEventToStore,
   applyDecryptedLwwItemToStore
@@ -21,7 +22,34 @@ import {
   getOrDeriveStoreKeyMaterial,
   recordStoreLocalLwwAndEnqueue
 } from './sync-outbox-helpers';
+import { parsePlanItemKey, parseWholeCardItemKey } from './sync-state-plan';
 import type { MobileStoreInternals } from './types';
+
+const DECRYPT_YIELD_BATCH_SIZE = 8;
+
+function yieldToUiLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function collectReferencedConvIds(
+  items: readonly CloudSyncItemRecord[],
+  events: readonly CloudSyncEventRecord[],
+  deletedIds: ReadonlySet<string>
+): string[] {
+  const ids = new Set<string>();
+  for (const item of items) {
+    let convId: string | null = null;
+    if (item.itemKind === 'conversation_state') convId = parseWholeCardItemKey(item.itemKey);
+    else if (item.itemKind === 'conversation_plan') convId = parsePlanItemKey(item.itemKey);
+    if (convId && !deletedIds.has(convId)) ids.add(convId);
+  }
+  for (const ev of events) {
+    if (ev.eventType !== 'conversation.deleted' && !deletedIds.has(ev.conversationId)) {
+      ids.add(ev.conversationId);
+    }
+  }
+  return Array.from(ids);
+}
 
 export {
   buildStoreConversationMetaPayload,
@@ -92,12 +120,14 @@ export async function pushStoreOutboxDeltas(store: MobileStoreInternals): Promis
           });
         }
 
-        const res = await store.cloudApi.pushDelta(currentAuth.accessToken, {
-          deviceId: store.snapshot.deviceId,
-          clientSentAtMs: store.calibratedNowMs(),
-          ...(encryptedItems.length > 0 ? { items: encryptedItems } : {}),
-          ...(encryptedEvents.length > 0 ? { events: encryptedEvents } : {})
-        });
+        const res = await runWithFreshCloudToken(store, (accessToken) =>
+          store.cloudApi.pushDelta(accessToken, {
+            deviceId: store.snapshot.deviceId,
+            clientSentAtMs: store.calibratedNowMs(),
+            ...(encryptedItems.length > 0 ? { items: encryptedItems } : {}),
+            ...(encryptedEvents.length > 0 ? { events: encryptedEvents } : {})
+          })
+        );
 
         store.applyServerTimeSample(res.serverTimeMs);
 
@@ -112,11 +142,9 @@ export async function pushStoreOutboxDeltas(store: MobileStoreInternals): Promis
           if (ev && pushedEventIds.has(ev.eventId)) store.outboxEvents.splice(i, 1);
         }
 
-        const nextSeq = Math.max(store.snapshot.syncCursorSeq, res.latestSeq);
         store.updateSnapshot({
           kdfSaltBase64: keyMaterial.kdfSaltBase64,
           keyFingerprint: keyMaterial.keyFingerprint,
-          syncCursorSeq: nextSeq,
           pendingOutboxCount: store.computeOutboxCount(),
           lastSyncedAt: store.calibratedNowMs()
         });
@@ -149,11 +177,17 @@ export async function pullStoreRemoteDeltas(store: MobileStoreInternals): Promis
   let canonicalFingerprint = store.snapshot.keyFingerprint;
 
   while (true) {
-    const page = await store.cloudApi.pullDelta(auth.accessToken, cursor, 200);
+    const page = await runWithFreshCloudToken(store, (accessToken) =>
+      store.cloudApi.pullDelta(accessToken, cursor, 200)
+    );
     store.applyServerTimeSample(page.serverTimeMs);
 
+    const pageItems = page.items ?? [];
+    const pageEvents = page.events ?? [];
+    let processedCount = 0;
+
     const decryptedItems: Array<{ record: CloudSyncItemRecord; payload: unknown }> = [];
-    for (const item of page.items ?? []) {
+    for (const item of pageItems) {
       const keyMat = await getOrDeriveStoreKeyMaterial(store, passphrase, item.envelope.kdfSaltBase64);
       const payload = await decryptE2eeEnvelope<unknown>(item.envelope, passphrase, { cachedKey: keyMat });
       if (!canonicalSaltBase64) {
@@ -161,10 +195,12 @@ export async function pullStoreRemoteDeltas(store: MobileStoreInternals): Promis
         canonicalFingerprint = item.envelope.keyFingerprint;
       }
       decryptedItems.push({ record: item, payload });
+      processedCount += 1;
+      if (processedCount % DECRYPT_YIELD_BATCH_SIZE === 0) await yieldToUiLoop();
     }
 
     const decryptedEvents: Array<{ record: CloudSyncEventRecord; payload: unknown }> = [];
-    for (const ev of page.events ?? []) {
+    for (const ev of pageEvents) {
       const keyMat = await getOrDeriveStoreKeyMaterial(store, passphrase, ev.envelope.kdfSaltBase64);
       const payload = await decryptE2eeEnvelope<unknown>(ev.envelope, passphrase, { cachedKey: keyMat });
       if (!canonicalSaltBase64) {
@@ -172,6 +208,13 @@ export async function pullStoreRemoteDeltas(store: MobileStoreInternals): Promis
         canonicalFingerprint = ev.envelope.keyFingerprint;
       }
       decryptedEvents.push({ record: ev, payload });
+      processedCount += 1;
+      if (processedCount % DECRYPT_YIELD_BATCH_SIZE === 0) await yieldToUiLoop();
+    }
+
+    const lazyConvIds = collectReferencedConvIds(pageItems, pageEvents, store.deletedConversationIds);
+    for (const convId of lazyConvIds) {
+      await store.ensureConversationLoaded(convId);
     }
 
     for (const entry of decryptedItems) {
@@ -207,15 +250,37 @@ export async function ingestStoreSyncDeltaFrame(
   const passphrase = store.e2eePassphrase;
   if (!passphrase) return;
 
-  for (const item of frame.items ?? []) {
+  const frameItems = frame.items ?? [];
+  const frameEvents = frame.events ?? [];
+  let processed = 0;
+
+  const decryptedItems: Array<{ record: CloudSyncItemRecord; payload: unknown }> = [];
+  for (const item of frameItems) {
     const keyMat = await getOrDeriveStoreKeyMaterial(store, passphrase, item.envelope.kdfSaltBase64);
     const payload = await decryptE2eeEnvelope<unknown>(item.envelope, passphrase, { cachedKey: keyMat });
-    applyDecryptedLwwItemToStore(store, item, payload);
+    decryptedItems.push({ record: item, payload });
+    processed += 1;
+    if (processed % DECRYPT_YIELD_BATCH_SIZE === 0) await yieldToUiLoop();
   }
-  for (const ev of frame.events ?? []) {
+
+  const decryptedEvents: Array<{ record: CloudSyncEventRecord; payload: unknown }> = [];
+  for (const ev of frameEvents) {
     const keyMat = await getOrDeriveStoreKeyMaterial(store, passphrase, ev.envelope.kdfSaltBase64);
     const payload = await decryptE2eeEnvelope<unknown>(ev.envelope, passphrase, { cachedKey: keyMat });
-    applyDecryptedConversationEventToStore(store, ev, payload);
+    decryptedEvents.push({ record: ev, payload });
+    processed += 1;
+    if (processed % DECRYPT_YIELD_BATCH_SIZE === 0) await yieldToUiLoop();
+  }
+
+  for (const convId of collectReferencedConvIds(frameItems, frameEvents, store.deletedConversationIds)) {
+    await store.ensureConversationLoaded(convId);
+  }
+
+  for (const entry of decryptedItems) {
+    applyDecryptedLwwItemToStore(store, entry.record, entry.payload);
+  }
+  for (const entry of decryptedEvents) {
+    applyDecryptedConversationEventToStore(store, entry.record, entry.payload);
   }
 
   store.updateSnapshot({
@@ -275,7 +340,7 @@ export async function unlockStoreE2eeAndSync(
         false
       );
 
-      enqueuePreLoginStateIntoOutbox(store);
+      await enqueuePreLoginStateIntoOutbox(store);
       await pushStoreOutboxDeltas(store);
 
       store.recordLog('sync', 'info', `Unlocked E2EE v0.8 delta sync (seq=${store.snapshot.syncCursorSeq})`);

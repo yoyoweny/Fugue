@@ -149,4 +149,15 @@ export interface MobileChatStrings {
   hostE2eeLockedBanner: string;
   hostE2eeMismatchBanner: string;
   hostE2eeUnlockAction: string;
+
+  // Phase U5 Unified Cross-Engine Handoff & ACP-First Switcher
+  pocketDirectFallbackBanner: string;
+  diffOfflineReadonlyTag: string;
+  modelEngineLocalAgentsSection: string;
+  modelEngineDirectModelsSection: string;
+  agentGoLoginBadge: string;
+  agentGoLoginHint: (agentName: string) => string;
+  agentReadyLabel: string;
+  agentSubmodelHeading: string;
+  agentThinkingDepthHeading: string;
 }

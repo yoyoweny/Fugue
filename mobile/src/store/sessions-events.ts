@@ -14,6 +14,7 @@ import type {
   MobileDiffEntry,
   PendingToolApproval
 } from '../core/mobile-types';
+import { mirrorHostAgentToUnifiedThread } from './host-thread-bridge';
 import { createEmptyHostCache } from './selectors';
 import type { MobileStoreInternals } from './types';
 
@@ -350,6 +351,16 @@ export function ingestStoreRemoteEvent(
       }
     }
   });
+
+  if (envelope.payload.type === 'run.finished' || envelope.payload.type === 'plan.updated') {
+    const activeAgent = agentsForProject.find((a) => a.agentId === agentId);
+    if (activeAgent) {
+      mirrorHostAgentToUnifiedThread(store, {
+        deviceId: sourceDeviceId, projectId, agent: activeAgent,
+        messages, artifacts, diffs, activePlan
+      });
+    }
+  }
 
   if (runFinishedNaturally) {
     store.tryAutoDequeueForTarget(targetKey);

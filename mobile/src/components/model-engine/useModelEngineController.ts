@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Keyboard, Platform } from 'react-native';
 import {
-  formatEngineBadgeLabel,
   POCKET_DIRECT_NODE_ID,
   type AcpAgentDescriptor,
-  type AgentEngineType,
   type DirectVendorSlotId,
   type HostNodeSummary,
   type MobileStore,
@@ -23,7 +21,8 @@ import {
   triggerSuccessHaptic,
   triggerWarningHaptic
 } from '../../utils/native-bridge';
-import type { ContextSegmentId, HostEngineOption } from './model-engine-styles';
+import { buildMobileAcpEngineItems, type MobileAcpEngineItem } from './acp-switcher-model';
+import type { ContextSegmentId } from './model-engine-styles';
 import type { ConfiguredVendorGroup } from './ModelsEnginesTab';
 
 export interface UseModelEngineControllerParams {
@@ -37,32 +36,19 @@ export interface UseModelEngineControllerParams {
   onOpenSwitchHost?: () => void;
 }
 
-/**
- * State, probing effects, and switching actions for ModelEngineSheet.
- */
 export function useModelEngineController({
-  visible,
-  store,
-  snapshot,
-  t,
-  locale,
-  onClose,
-  onOpenConnectHost,
-  onOpenSwitchHost
+  visible, store, snapshot, t, locale, onClose, onOpenConnectHost, onOpenSwitchHost
 }: UseModelEngineControllerParams) {
   const effectiveLocale: ResolvedMobileLocale =
     locale ?? resolveMobileStrings(snapshot.localePreference).locale;
 
   const [activeSegment, setActiveSegment] = useState<ContextSegmentId>('models');
   const [probedAcpAgents, setProbedAcpAgents] = useState<AcpAgentDescriptor[]>([]);
-  const [acpSwitchMode, setAcpSwitchMode] = useState<'continue' | 'new'>('continue');
   const [switchingEngine, setSwitchingEngine] = useState<string | null>(null);
   const [offlineExpanded, setOfflineExpanded] = useState(false);
   const [filterText, setFilterText] = useState('');
   const [keyboardVisible, setKeyboardVisible] = useState(false);
-  const [openProjectPickerHostId, setOpenProjectPickerHostId] = useState<string | null>(
-    null
-  );
+  const [openProjectPickerHostId, setOpenProjectPickerHostId] = useState<string | null>(null);
 
   const isPocket = snapshot.selectedNodeId === POCKET_DIRECT_NODE_ID;
   const activeStandalone = store.getActiveStandaloneSession();
@@ -70,20 +56,22 @@ export function useModelEngineController({
     snapshot.directModels.find((m) => m.modelId === activeStandalone?.modelId) ??
     snapshot.directModels[0];
 
-  const hostDevice = !isPocket
-    ? snapshot.hostDevices.find((h) => h.deviceId === snapshot.selectedNodeId)
-    : undefined;
-  const hostCache = !isPocket
-    ? snapshot.hostWorkspaces[snapshot.selectedNodeId]
-    : undefined;
-  const activeProjectId =
-    hostCache?.selectedProjectId ?? hostCache?.projects[0]?.projectId;
+  const acpTargetHost = useMemo(
+    () =>
+      !isPocket
+        ? snapshot.hostDevices.find((h) => h.deviceId === snapshot.selectedNodeId)
+        : snapshot.hostDevices.find((h) => h.deviceId === activeStandalone?.boundHostId && h.online) ??
+          snapshot.hostDevices.find((h) => h.online) ??
+          snapshot.hostDevices[0],
+    [activeStandalone?.boundHostId, isPocket, snapshot.hostDevices, snapshot.selectedNodeId]
+  );
+
+  const hostCache = !isPocket ? snapshot.hostWorkspaces[snapshot.selectedNodeId] : undefined;
+  const activeProjectId = hostCache?.selectedProjectId ?? hostCache?.projects[0]?.projectId;
   const activeAgentId = hostCache?.selectedAgentId;
   const activeRemoteAgent =
     activeProjectId && activeAgentId
-      ? (hostCache?.agentsByProject[activeProjectId] ?? []).find(
-          (a) => a.agentId === activeAgentId
-        )
+      ? (hostCache?.agentsByProject[activeProjectId] ?? []).find((a) => a.agentId === activeAgentId)
       : undefined;
 
   useEffect(() => {
@@ -109,20 +97,17 @@ export function useModelEngineController({
   }, [visible]);
 
   useEffect(() => {
-    if (!visible || isPocket) return;
+    if (!visible || !acpTargetHost || !store.isHostReachable(acpTargetHost.deviceId)) {
+      if (!acpTargetHost) setProbedAcpAgents([]);
+      return;
+    }
     let cancelled = false;
     void store
-      .listHostAcpAgents(snapshot.selectedNodeId)
-      .then((agents) => {
-        if (!cancelled) setProbedAcpAgents(agents);
-      })
-      .catch(() => {
-        if (!cancelled) setProbedAcpAgents([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isPocket, snapshot.selectedNodeId, store, visible]);
+      .listHostAcpAgents(acpTargetHost.deviceId)
+      .then((agents) => { if (!cancelled) setProbedAcpAgents(agents); })
+      .catch(() => { if (!cancelled) setProbedAcpAgents([]); });
+    return () => { cancelled = true; };
+  }, [acpTargetHost, store, visible]);
 
   const orderedVendorSlots = useMemo(
     (): readonly { slotId: DirectVendorSlotId; title: string }[] => [
@@ -140,159 +125,85 @@ export function useModelEngineController({
     for (const vendor of orderedVendorSlots) {
       const cred = snapshot.directCredentials[vendor.slotId];
       if (!cred || !cred.apiKey.trim()) continue;
-      const models = snapshot.directModels.filter(
-        (m) => m.slotId === vendor.slotId && m.enabled
-      );
-      if (models.length > 0) {
-        groups.push({ slotId: vendor.slotId, title: vendor.title, models });
-      }
+      const models = snapshot.directModels.filter((m) => m.slotId === vendor.slotId && m.enabled);
+      if (models.length > 0) groups.push({ slotId: vendor.slotId, title: vendor.title, models });
     }
     return groups;
   }, [orderedVendorSlots, snapshot.directCredentials, snapshot.directModels]);
 
-  const hostEngineOptions = useMemo((): HostEngineOption[] => {
-    if (isPocket) return [];
-    const byEngine = new Map<AgentEngineType, HostEngineOption>();
-
-    const nativeCap = hostDevice?.engines.find((e) => e.engineType === 'native');
-    byEngine.set('native', {
-      engineType: 'native',
-      displayName: 'Fugue Native',
-      modelSubtitle:
-        activeRemoteAgent?.engineType === 'native' && activeRemoteAgent.modelId
-          ? activeRemoteAgent.modelId
-          : nativeCap?.modelId || 'Claude Sonnet 4.5',
-      isAcp: false
+  const acpTargetHostOnline = Boolean(acpTargetHost && store.isHostReachable(acpTargetHost.deviceId));
+  const acpEngineItems = useMemo(() => {
+    if (!acpTargetHost && probedAcpAgents.length === 0) return [];
+    return buildMobileAcpEngineItems({
+      acpAgents: probedAcpAgents,
+      hostCapabilities: acpTargetHost?.engines,
+      activeEngineType: activeRemoteAgent?.engineType,
+      activeModelId: activeRemoteAgent?.modelId,
+      hostOnline: acpTargetHostOnline,
+      locale: effectiveLocale
     });
-
-    for (const cap of hostDevice?.engines ?? []) {
-      if (!cap.available || cap.engineType === 'native') continue;
-      byEngine.set(cap.engineType, {
-        engineType: cap.engineType,
-        displayName: formatEngineBadgeLabel(cap.engineType),
-        ...(cap.modelId ? { modelSubtitle: cap.modelId } : {}),
-        isAcp: true
-      });
-    }
-
-    for (const acp of probedAcpAgents) {
-      if (!acp.available) continue;
-      byEngine.set(acp.engineType, {
-        engineType: acp.engineType,
-        displayName: acp.displayName || formatEngineBadgeLabel(acp.engineType),
-        ...(acp.defaultModel ? { modelSubtitle: acp.defaultModel } : {}),
-        isAcp: true
-      });
-    }
-
-    if (activeRemoteAgent && !byEngine.has(activeRemoteAgent.engineType)) {
-      byEngine.set(activeRemoteAgent.engineType, {
-        engineType: activeRemoteAgent.engineType,
-        displayName: formatEngineBadgeLabel(activeRemoteAgent.engineType),
-        ...(activeRemoteAgent.modelId ? { modelSubtitle: activeRemoteAgent.modelId } : {}),
-        isAcp: activeRemoteAgent.engineType !== 'native'
-      });
-    }
-
-    return Array.from(byEngine.values());
-  }, [activeRemoteAgent, hostDevice?.engines, isPocket, probedAcpAgents]);
+  }, [acpTargetHost, acpTargetHostOnline, activeRemoteAgent?.engineType, activeRemoteAgent?.modelId, effectiveLocale, probedAcpAgents]);
 
   const normalizedFilter = filterText.trim().toLowerCase();
-
   const filteredHosts = useMemo(() => {
     if (!normalizedFilter) return snapshot.hostDevices;
     return snapshot.hostDevices.filter((host) => {
-      if (
-        host.name.toLowerCase().includes(normalizedFilter) ||
-        host.platform.toLowerCase().includes(normalizedFilter)
-      ) {
-        return true;
-      }
+      if (host.name.toLowerCase().includes(normalizedFilter) || host.platform.toLowerCase().includes(normalizedFilter)) return true;
       const cache = snapshot.hostWorkspaces[host.deviceId];
-      return Boolean(
-        cache?.projects.some((p) => p.name.toLowerCase().includes(normalizedFilter))
-      );
+      return Boolean(cache?.projects.some((p) => p.name.toLowerCase().includes(normalizedFilter)));
     });
   }, [normalizedFilter, snapshot.hostDevices, snapshot.hostWorkspaces]);
 
-  const onlineHosts = useMemo(
-    () => filteredHosts.filter((h) => h.online),
-    [filteredHosts]
-  );
-  const offlineHosts = useMemo(
-    () => filteredHosts.filter((h) => !h.online),
-    [filteredHosts]
-  );
+  const onlineHosts = useMemo(() => filteredHosts.filter((h) => h.online), [filteredHosts]);
+  const offlineHosts = useMemo(() => filteredHosts.filter((h) => !h.online), [filteredHosts]);
 
   const currentEffort: ReasoningEffortLevel = isPocket
     ? (activeStandalone?.reasoningEffort ?? 'medium')
     : (activeRemoteAgent?.reasoningEffort ?? 'medium');
 
-  const callAgentConfigRpc = async (
-    deviceId: string,
-    rpcParams: Record<string, unknown>
-  ): Promise<void> => {
-    const lanRecord = snapshot.lanHosts.find((h) => h.deviceId === deviceId);
-    if (lanRecord) {
-      await store
-        .getLanClient()
-        .callRpc(
-          { host: lanRecord.host, port: lanRecord.port, token: lanRecord.token },
-          'agent.updateConfig',
-          rpcParams
-        );
-    } else {
-      await store.getRelayClient().callRpc(deviceId, 'agent.updateConfig', rpcParams);
-    }
-  };
-
   const handleSelectEffort = (effort: ReasoningEffortLevel) => {
     triggerSelectionHaptic(snapshot.hapticsEnabled);
     store.setActiveReasoningEffort(effort);
     if (!isPocket && activeAgentId) {
-      void callAgentConfigRpc(snapshot.selectedNodeId, {
-        agentId: activeAgentId,
-        reasoningEffort: effort
-      }).catch(() => undefined);
+      const deviceId = snapshot.selectedNodeId;
+      const lanRecord = snapshot.lanHosts.find((h) => h.deviceId === deviceId);
+      const rpcParams = { agentId: activeAgentId, reasoningEffort: effort };
+      const call = lanRecord
+        ? store.getLanClient().callRpc({ host: lanRecord.host, port: lanRecord.port, token: lanRecord.token }, 'agent.updateConfig', rpcParams)
+        : store.getRelayClient().callRpc(deviceId, 'agent.updateConfig', rpcParams);
+      void call.catch(() => undefined);
     }
   };
 
-  const handleSelectHostEngine = async (option: HostEngineOption) => {
-    if (switchingEngine) return;
-    const deviceId = snapshot.selectedNodeId;
-    if (!activeProjectId) {
-      onClose();
-      return;
-    }
+  const handleSelectAcpAgentModel = async (
+    agent: MobileAcpEngineItem,
+    modelId?: string,
+    effort?: ReasoningEffortLevel
+  ) => {
+    if (switchingEngine || !acpTargetHost) return;
     triggerLightImpactHaptic(snapshot.hapticsEnabled);
-    setSwitchingEngine(option.engineType);
+    setSwitchingEngine(agent.engineType);
     try {
-      const targetModelId =
-        option.modelSubtitle || activeRemoteAgent?.modelId || 'claude-sonnet-4-5';
-      if (acpSwitchMode === 'new' || !activeAgentId) {
-        await store.createRemoteAgentOnHost(deviceId, {
-          projectId: activeProjectId,
-          displayName: option.displayName,
-          engineType: option.engineType,
-          modelId: targetModelId,
-          isolationMode: 'shared_tree',
-          reasoningEffort: currentEffort
-        });
-      } else {
-        await callAgentConfigRpc(deviceId, {
-          agentId: activeAgentId,
-          engineType: option.engineType,
-          ...(option.modelSubtitle ? { modelId: option.modelSubtitle } : {}),
-          reasoningEffort: currentEffort
-        });
-        await store.refreshHostWorkspace(deviceId);
-      }
+      await store.switchThreadToHostEngine({
+        deviceId: acpTargetHost.deviceId,
+        engineType: agent.engineType,
+        ...(modelId ? { modelId } : {}),
+        ...(effort ? { reasoningEffort: effort } : {}),
+        mode: 'continue'
+      });
       triggerSuccessHaptic(snapshot.hapticsEnabled);
       onClose();
     } catch {
       triggerWarningHaptic(snapshot.hapticsEnabled);
     } finally {
       setSwitchingEngine(null);
+    }
+  };
+
+  const handleSelectDirectModel = (modelId: string) => {
+    store.setActiveDirectModel(modelId);
+    if (!isPocket) {
+      void store.selectNode(POCKET_DIRECT_NODE_ID);
     }
   };
 
@@ -315,9 +226,7 @@ export function useModelEngineController({
     triggerSelectionHaptic(snapshot.hapticsEnabled);
     setOpenProjectPickerHostId(null);
     const cache = snapshot.hostWorkspaces[hostId];
-    const cachedAgents = (cache?.agentsByProject[projectId] ?? []).filter(
-      (a) => !a.archivedAt
-    );
+    const cachedAgents = (cache?.agentsByProject[projectId] ?? []).filter((a) => !a.archivedAt);
     if (cachedAgents[0]) {
       await store.selectRemoteAgent(hostId, projectId, cachedAgents[0].agentId);
       onClose();
@@ -326,21 +235,13 @@ export function useModelEngineController({
     try {
       const lanRecord = snapshot.lanHosts.find((h) => h.deviceId === hostId);
       const agents = lanRecord
-        ? await store.getLanClient().listAgents(
-            { host: lanRecord.host, port: lanRecord.port, token: lanRecord.token },
-            projectId
-          )
+        ? await store.getLanClient().listAgents({ host: lanRecord.host, port: lanRecord.port, token: lanRecord.token }, projectId)
         : await store.getRelayClient().listAgents(hostId, projectId);
       const targetAgent = agents.find((a) => !a.archivedAt) ?? agents[0];
-      if (targetAgent) {
-        await store.selectRemoteAgent(hostId, projectId, targetAgent.agentId);
-      } else {
+      if (targetAgent) await store.selectRemoteAgent(hostId, projectId, targetAgent.agentId);
+      else {
         await store.createRemoteAgentOnHost(hostId, {
-          projectId,
-          displayName: t.newSession,
-          engineType: 'native',
-          modelId: 'claude-sonnet-4-5',
-          isolationMode: 'shared_tree'
+          projectId, displayName: t.newSession, engineType: 'native', modelId: 'claude-sonnet-4-5', isolationMode: 'shared_tree'
         });
       }
       onClose();
@@ -359,48 +260,18 @@ export function useModelEngineController({
 
   const syncedDeviceCount = Math.max(1, snapshot.accountDevices.length);
   return {
-    activeSegment,
-    setActiveSegment,
-    acpSwitchMode,
-    setAcpSwitchMode,
-    switchingEngine,
-    offlineExpanded,
-    setOfflineExpanded,
-    filterText,
-    setFilterText,
-    keyboardVisible,
-    openProjectPickerHostId,
-    setOpenProjectPickerHostId,
-    isPocket,
-    activeStandalone,
-    activeAgentId,
-    activeRemoteAgent,
-    configuredGroups,
-    hostEngineOptions,
-    onlineHosts,
-    offlineHosts,
+    activeSegment, setActiveSegment, switchingEngine, offlineExpanded, setOfflineExpanded,
+    filterText, setFilterText, keyboardVisible, openProjectPickerHostId, setOpenProjectPickerHostId,
+    isPocket, activeStandalone, activeAgentId, activeRemoteAgent, configuredGroups,
+    acpEngineItems, acpTargetHostName: acpTargetHost?.name, acpTargetHostOnline,
+    onlineHosts, offlineHosts,
     showOfflineRows: offlineExpanded || normalizedFilter.length > 0,
-    currentDirectShortModel: formatCompactModelShortName(
-      activeDirectModel?.displayName ?? activeStandalone?.modelId ?? 'R1'
-    ),
-    generalChatSubtitle:
-      snapshot.authSession && snapshot.e2eeUnlocked
-        ? t.generalChatSyncedCountDesc(syncedDeviceCount)
-        : t.generalChatGuestDesc,
+    currentDirectShortModel: formatCompactModelShortName(activeDirectModel?.displayName ?? activeStandalone?.modelId ?? 'R1'),
+    generalChatSubtitle: snapshot.authSession && snapshot.e2eeUnlocked ? t.generalChatSyncedCountDesc(syncedDeviceCount) : t.generalChatGuestDesc,
     currentEffort,
-    showReasoningBar:
-      activeSegment === 'models' &&
-      (isPocket ? Boolean(activeDirectModel?.supportsThinking) : true),
-    modelsTabLabel: isPocket
-      ? t.settingsRowModels
-      : effectiveLocale === 'zh-CN'
-        ? '引擎'
-        : 'Engines',
-    handleSelectEffort,
-    handleSelectHostEngine,
-    handleSelectGeneralChat,
-    handleSelectHost,
-    handleSelectProject,
-    handleTriggerConnectComputer
+    showReasoningBar: activeSegment === 'models' && (isPocket ? Boolean(activeDirectModel?.supportsThinking) : true),
+    modelsTabLabel: t.settingsRowModels,
+    handleSelectEffort, handleSelectAcpAgentModel, handleSelectDirectModel,
+    handleSelectGeneralChat, handleSelectHost, handleSelectProject, handleTriggerConnectComputer
   };
 }

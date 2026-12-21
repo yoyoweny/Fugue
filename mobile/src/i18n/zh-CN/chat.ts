@@ -152,5 +152,16 @@ export const ZH_CN_CHAT: MobileChatStrings = {
   errorRpcFailedPrimary: '重试',
   hostE2eeLockedBanner: '该电脑已开启端到端加密 · 点击输入同步口令解锁',
   hostE2eeMismatchBanner: '同步口令与该电脑不一致 · 点击重新输入解锁',
-  hostE2eeUnlockAction: '去解锁'
+  hostE2eeUnlockAction: '去解锁',
+
+  // Phase U5 Unified Cross-Engine Handoff & ACP-First Switcher
+  pocketDirectFallbackBanner: '当前为随身直连模式，不含本机文件读写与终端执行 · 电脑上线后自动回流',
+  diffOfflineReadonlyTag: '电脑离线 · 仅查看',
+  modelEngineLocalAgentsSection: '本机智能体',
+  modelEngineDirectModelsSection: '直连模型',
+  agentGoLoginBadge: '去登录',
+  agentGoLoginHint: (agentName) => `请在电脑端打开 ${agentName} 完成登录后自动就绪`,
+  agentReadyLabel: '就绪',
+  agentSubmodelHeading: '子模型',
+  agentThinkingDepthHeading: '思考深度'
 };

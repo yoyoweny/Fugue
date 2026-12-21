@@ -1,8 +1,9 @@
 import type {
-  AgentInstanceSummary, CanonicalMessage, ChatFileAttachment, ChatImageAttachment,
-  CloudDeviceEngineCapability, CloudDevicePlatform, CloudDeviceSummary, CloudSyncDomain,
-  GeneralUserPreferences, PersistedChatItem, ProviderDialect, ProviderFamily,
-  ProviderModelConfigItem, ReasoningEffortLevel, TokenUsage
+  AgentEngineType, AgentInstanceSummary, AgentPlanSnapshot, AnchoredStateCard,
+  CanonicalMessage, ChatFileAttachment, ChatImageAttachment, CloudDeviceEngineCapability,
+  CloudDevicePlatform, CloudDeviceSummary, CloudSyncDomain, GeneralUserPreferences,
+  PersistedChatItem, ProviderDialect, ProviderFamily, ProviderModelConfigItem,
+  ReasoningEffortLevel, TokenUsage
 } from '@fugue/protocol';
 
 export const MOBILE_CLOUD_SYNC_DOMAINS: readonly CloudSyncDomain[] = [
@@ -65,6 +66,7 @@ export interface PendingToolApproval {
 }
 
 export interface MobileChatMessage extends PersistedChatItem {
+  originModelId?: string;
   streaming?: boolean;
   optimistic?: boolean;
   startedAt?: number;
@@ -129,14 +131,27 @@ export type DirectModelSpec = MobileDirectModelSpec;
 export interface StandaloneMobileSession {
   sessionId: string;
   title: string;
+  engineType?: AgentEngineType;
   modelId: string;
   reasoningEffort: ReasoningEffortLevel;
   messages: MobileChatMessage[];
   artifacts: MobileArtifactItem[];
+  diffs?: MobileDiffEntry[];
+  stateCard?: AnchoredStateCard;
+  activePlan?: AgentPlanSnapshot;
+  boundHostId?: string;
+  boundProjectId?: string;
+  boundAgentId?: string;
+  executionMode?: 'host-relay' | 'pocket-direct';
+  acpConfigOptions?: Record<string, string>;
+  transcriptLoaded?: boolean;
+  messageCount?: number;
   createdAt: number;
   updatedAt: number;
   archivedAt?: number;
 }
+
+export type UnifiedMobileConversation = StandaloneMobileSession;
 
 export interface QueuedMobilePrompt {
   id: string;

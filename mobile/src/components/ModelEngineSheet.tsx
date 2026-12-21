@@ -231,16 +231,19 @@ export function ModelEngineSheet({
                 palette={palette}
                 t={t}
                 hapticsEnabled={snapshot.hapticsEnabled}
+                acpEngineItems={ctrl.acpEngineItems}
+                acpTargetHostName={ctrl.acpTargetHostName}
+                acpTargetHostOnline={ctrl.acpTargetHostOnline}
+                activeRemoteEngineType={ctrl.activeRemoteAgent?.engineType}
+                activeRemoteModelId={ctrl.activeRemoteAgent?.modelId}
+                currentEffort={ctrl.currentEffort}
+                switchingEngine={ctrl.switchingEngine}
                 configuredGroups={ctrl.configuredGroups}
                 activeDirectModelId={ctrl.activeStandalone?.modelId}
-                activeAgentId={ctrl.activeAgentId}
-                activeRemoteEngineType={ctrl.activeRemoteAgent?.engineType}
-                acpSwitchMode={ctrl.acpSwitchMode}
-                switchingEngine={ctrl.switchingEngine}
-                hostEngineOptions={ctrl.hostEngineOptions}
-                onSelectDirectModel={(id) => store.setActiveDirectModel(id)}
-                onChangeAcpSwitchMode={ctrl.setAcpSwitchMode}
-                onSelectHostEngine={(opt) => void ctrl.handleSelectHostEngine(opt)}
+                onSelectAcpAgentModel={(agent, modelId, effort) =>
+                  void ctrl.handleSelectAcpAgentModel(agent, modelId, effort)
+                }
+                onSelectDirectModel={ctrl.handleSelectDirectModel}
                 onOpenQuickProvider={onOpenQuickProvider}
                 onOpenConfigureProviders={onOpenConfigureProviders}
                 onClose={onClose}

@@ -70,6 +70,8 @@ function WorkerStateIndicator({
       </View>
     );
   }
+  const fallbackLabel =
+    worker.state === 'waiting' ? t.queueBadgeSingle : t.topBarStatusOffline;
   return (
     <View style={styles.workerStatusBadge}>
       <ClockIcon size={12} color={palette.inkMuted} />
@@ -77,7 +79,7 @@ function WorkerStateIndicator({
         maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
         style={[styles.workerStateLabel, { color: palette.inkMuted }]}
       >
-        {worker.state}
+        {fallbackLabel}
       </Text>
     </View>
   );

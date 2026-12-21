@@ -1,14 +1,32 @@
-import type {
-  AcpAgentDescriptor, AgentCreateRpcParams, AgentInstanceSummary, CloudDeviceSummary,
-  EventEnvelope, ProjectWorkspace, SwarmSessionSnapshot, WorkspaceGitDiffRpcResult
-} from '@fugue/protocol';
+function extractHistoryVisuals(
+  projectId: string,
+  agentId: string,
+  messages: readonly MobileChatMessage[]
+): { artifacts: MobileArtifactItem[]; diffs: MobileDiffEntry[] } {
+  const artifacts: MobileArtifactItem[] = [];
+  const diffs: MobileDiffEntry[] = [];
+  for (const msg of messages) {
+    if (msg.role === 'assistant' && msg.text) {
+      artifacts.push(...extractArtifactsFromMarkdown(msg.text, msg.id, msg.createdAt));
+    }
+    for (const step of msg.toolSteps ?? []) {
+      if (step.diffPreview && step.filePath) {
+        const counts = summarizeDiffCounts(step.diffPreview);
+        diffs.push({
+          id: `diff-${step.callId}`, projectId, agentId, filePath: step.filePath, toolName: step.toolName,
+          additions: counts.additions, deletions: counts.deletions, diffPreview: step.diffPreview, updatedAt: step.finishedAt ?? msg.createdAt
+        });
+      }
+    }
+  }
+  return { artifacts, diffs };
+}
+import type { AcpAgentDescriptor, AgentCreateRpcParams, AgentInstanceSummary, CloudDeviceSummary, EventEnvelope, ProjectWorkspace, SwarmSessionSnapshot, WorkspaceGitDiffRpcResult } from '@fugue/protocol';
 import { buildInteractionScopedKey, extractArtifactsFromMarkdown, summarizeDiffCounts } from '../core/mobile-helpers';
-import {
-  POCKET_DIRECT_NODE_ID, type HostNodeSummary, type LanHostRecord,
-  type MobileArtifactItem, type MobileDiffEntry, type PendingToolApproval
-} from '../core/mobile-types';
+import { POCKET_DIRECT_NODE_ID, type HostNodeSummary, type LanHostRecord, type MobileArtifactItem, type MobileChatMessage, type MobileDiffEntry, type PendingToolApproval } from '../core/mobile-types';
 import { createEmptyHostCache, sortDevicesOnlineFirst } from './selectors';
 import { attachFetchedSwarmToHostAgent, reconcileHostE2eeLocksFromPresence } from './host-refresh-guard';
+import { mirrorHostAgentToUnifiedThread } from './host-thread-bridge';
 import type { MobileStoreInternals } from './types';
 
 export function buildCombinedHostDevicesList(
@@ -43,16 +61,21 @@ export function buildCombinedHostDevicesList(
 }
 
 export function handleStorePresenceUpdate(store: MobileStoreInternals, devices: CloudDeviceSummary[]): void {
-  const prevSelectedOnline = store.snapshot.hostDevices.find((d) => d.deviceId === store.snapshot.selectedNodeId)?.online ?? false;
+  const prevOnlineIds = new Set(store.snapshot.hostDevices.filter((d) => d.online).map((d) => d.deviceId));
+  const prevSelectedOnline = prevOnlineIds.has(store.snapshot.selectedNodeId);
   store.cloudRelayDevices = devices;
   const sortedAccountDevices = sortDevicesOnlineFirst(devices);
   const combinedHosts = store.buildCombinedHostDevices(devices, store.snapshot.lanHosts);
+  const anyCameOnline = combinedHosts.some((h) => h.online && !prevOnlineIds.has(h.deviceId));
   const nextWorkspaces = { ...store.snapshot.hostWorkspaces };
   for (const host of combinedHosts) {
     if (!nextWorkspaces[host.deviceId]) nextWorkspaces[host.deviceId] = createEmptyHostCache(host.deviceId);
   }
   const { nextLockedByDeviceId, shouldAutoRefreshSelected } = reconcileHostE2eeLocksFromPresence(store, devices, prevSelectedOnline);
   store.updateSnapshot({ accountDevices: sortedAccountDevices, hostDevices: combinedHosts, hostWorkspaces: nextWorkspaces, hostE2eeLockedByDeviceId: nextLockedByDeviceId });
+  if (anyCameOnline && store.snapshot.authSession && store.e2eePassphrase && !store.snapshot.syncInFlight) {
+    void store.flushAndPullDeltasBestEffort();
+  }
   if (shouldAutoRefreshSelected) {
     void store.refreshHostWorkspace(store.snapshot.selectedNodeId, { silent: true }).catch(() => undefined);
   }
@@ -295,42 +318,23 @@ export async function selectStoreRemoteAgent(
       status: 'pending'
     }));
 
-    const artifacts: MobileArtifactItem[] = [];
-    const diffs: MobileDiffEntry[] = [];
-    for (const msg of history.messages ?? []) {
-      if (msg.role === 'assistant' && msg.text) {
-        artifacts.push(...extractArtifactsFromMarkdown(msg.text, msg.id, msg.createdAt));
-      }
-      for (const step of msg.toolSteps ?? []) {
-        if (step.diffPreview && step.filePath) {
-          const counts = summarizeDiffCounts(step.diffPreview);
-          diffs.push({
-            id: `diff-${step.callId}`,
-            projectId,
-            agentId,
-            filePath: step.filePath,
-            toolName: step.toolName,
-            additions: counts.additions,
-            deletions: counts.deletions,
-            diffPreview: step.diffPreview,
-            updatedAt: step.finishedAt ?? msg.createdAt
-          });
-        }
-      }
-    }
-
+    const historyMsgs = (history.messages ?? []).map((m) => ({ ...m }));
+    const { artifacts, diffs } = extractHistoryVisuals(projectId, agentId, historyMsgs);
     const latestCache = store.snapshot.hostWorkspaces[deviceId] ?? createEmptyHostCache(deviceId);
+    const activeAgent = (latestCache.agentsByProject[projectId] ?? []).find((a) => a.agentId === agentId);
+    const mergedMessages = activeAgent
+      ? mirrorHostAgentToUnifiedThread(store, {
+          deviceId, projectId, agent: activeAgent, messages: historyMsgs,
+          artifacts, diffs, activePlan: history.activePlan,
+          selectAsActive: store.snapshot.selectedNodeId === deviceId
+        })
+      : historyMsgs;
     store.updateSnapshot({
       hostWorkspaces: {
         ...store.snapshot.hostWorkspaces,
         [deviceId]: {
-          ...latestCache,
-          selectedProjectId: projectId,
-          selectedAgentId: agentId,
-          messagesByAgent: {
-            ...latestCache.messagesByAgent,
-            [agentId]: (history.messages ?? []).map((m) => ({ ...m }))
-          },
+          ...latestCache, selectedProjectId: projectId, selectedAgentId: agentId,
+          messagesByAgent: { ...latestCache.messagesByAgent, [agentId]: mergedMessages },
           pendingApprovalsByAgent: { ...latestCache.pendingApprovalsByAgent, [agentId]: pendingApprovals },
           pendingChoicesByAgent: { ...latestCache.pendingChoicesByAgent, [agentId]: [...(history.pendingChoices ?? [])] },
           activePlanByAgent: { ...latestCache.activePlanByAgent, [agentId]: history.activePlan },

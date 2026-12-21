@@ -57,6 +57,10 @@ export class HostRelayClient {
     this.openSocket(false);
   }
 
+  setAccessToken(accessToken: string | undefined): void {
+    this.accessToken = accessToken;
+  }
+
   disconnect(): void {
     this.manualDisconnect = true;
     this.clearReconnectTimer();
@@ -289,11 +293,20 @@ export class HostRelayClient {
     const requestId = `mob-rpc-${Date.now()}-${this.requestCounter}`;
     const passphrase = this.options.getE2eePassphrase?.();
     const shouldEncrypt = Boolean(this.options.encryptOutboundRpc && passphrase);
+    const cachedSalt = this.options.getE2eeKdfSalt?.();
+    const cachedKey =
+      shouldEncrypt && passphrase && cachedSalt && this.options.resolveE2eeKey
+        ? await this.options.resolveE2eeKey(passphrase, cachedSalt)
+        : undefined;
     const encryptedPayload =
       shouldEncrypt && passphrase
         ? await encryptE2eeEnvelope(
             { method, params: params ?? {} },
-            { passphrase, deviceId: this.options.deviceId }
+            {
+              passphrase,
+              deviceId: this.options.deviceId,
+              ...(cachedKey ? { kdfSaltBase64: cachedKey.kdfSaltBase64, cachedKey } : {})
+            }
           )
         : undefined;
     const effectiveTimeout = timeoutMs ?? this.options.rpcTimeoutMs ?? 15_000;

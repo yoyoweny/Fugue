@@ -14,24 +14,37 @@ import {
   type SyncedSkillEntry, type WorkspaceRootState
 } from '../core/mobile-types';
 import { CloudApiClient, HostRelayClient, LanDirectClient, normalizeCloudServerUrl, type LanEndpointTarget, type MobileFetchLike } from '../core/relay';
-import { applyAuthSession, checkStoreAndroidAppUpdate, loginStoreWithEmail, loginStoreWithOAuth, logoutStore, pairStoreWithDesktopQr, refreshStoreAccountDevices, revokeStoreAccountDevice } from './auth-slice';
+import { applyAuthSession, checkStoreAndroidAppUpdate, loginStoreWithEmail, loginStoreWithOAuth, logoutStore, pairStoreWithDesktopQr, refreshStoreAccountDevices, refreshStoreRelayTokenIfExpiring, revokeStoreAccountDevice } from './auth-slice';
 import { handleStoreEncryptedEventError, handleStoreHostE2eeState, maybeAutoRefreshSelectedCloudHost, resetInFlightRefreshesForDisconnect, runDedupedHostRefresh } from './host-refresh-guard';
 import { buildCombinedHostDevicesList, connectStoreLanHost, createStoreRemoteAgentOnHost, getStoreHostWorkspaceGitDiff, handleStorePresenceUpdate, listStoreHostAcpAgents, reconnectStoreLanHost, refreshStoreHostWorkspace, removeStoreLanHost, selectStoreNode, selectStoreRemoteAgent, stopStoreAllSwarmOnHost } from './hosts-slice';
+import { switchStoreThreadToHostEngine } from './host-thread-bridge';
 import { appendStoreDiagnosticLog, applyStorePreferences, createRedactedDiagnosticEntry, exportStoreDiagnosticsReport, resolveMobileWorkspaceRootState, updateStoreServerUrl } from './preferences-slice';
 import { clearStoreDirectCredential, fetchStoreModelsForProvider, setStoreDirectCredential, testStoreProviderConnection, toggleStoreDirectModelEnabled, toggleStoreGlobalSkill, updateStoreGlobalMemory, upsertStoreDirectModel, upsertStoreGlobalSkill } from './providers-slice';
 import { classifyMobileErrorCode, createInitialStandaloneSession, generateShortId, selectActiveStandaloneSession, selectActiveTargetKey, selectHostDisplayName, selectIsTargetRunning } from './selectors';
 import { ingestStoreRemoteEvent } from './sessions-events';
 import { convertStoreQueuedToSteer, createStoreStandaloneSession, deleteStoreStandaloneSession, enqueueStorePrompt, renameStoreStandaloneSession, respondStoreToToolApproval, respondStoreToUserChoice, retractStoreQueuedPrompt, selectStoreStandaloneSession, sendStorePrompt, sendStoreQueuedPromptNow, setStoreActiveDirectModel, setStoreActiveReasoningEffort, stopStoreActiveRun, tryStoreAutoDequeueForTarget } from './sessions-slice';
-import { hydrateMobileStoreFromStorage, persistMobileStoreToStorage, resetMobileLocalCache } from './storage-hydration';
+import { hydrateMobileStoreFromStorage, persistMobileStoreToStorage, resetMobileLocalCache, ensureStoreConversationLoaded } from './storage-hydration';
 import { syncStoreAllDomains, syncStoreSingleDomain } from './sync-legacy';
 import { buildStoreConversationMetaPayload, calibrateStoreClockWithServer, enqueueStoreConversationEvent, flushAndPullStoreDeltasBestEffort, getOrDeriveStoreKeyMaterial, ingestStoreSyncDeltaFrame, pullStoreRemoteDeltas, pushStoreOutboxDeltas, recordStoreLocalLwwAndEnqueue, unlockStoreE2eeAndSync } from './sync-outbox-slice';
-import { InMemoryMobileStorage, type LwwItemTimestampEntry, type MobilePreferencesPatch, type MobileStorageAdapter, type MobileStoreInternals, type MobileStoreOptions, type MobileStoreSnapshot, type PendingOutboxEventIntent, type PendingOutboxItemIntent, type SendPromptOptions, type SendPromptResult } from './types';
+import { InMemoryMobileDocumentStore, InMemoryMobileStorage, type LwwItemTimestampEntry, type MobileDocumentStore, type MobilePreferencesPatch, type MobileStorageAdapter, type MobileStoreInternals, type MobileStoreOptions, type MobileStoreSnapshot, type PendingOutboxEventIntent, type PendingOutboxItemIntent, type SendPromptOptions, type SendPromptResult } from './types';
+
+const defaultDocStoreByStorage = new WeakMap<MobileStorageAdapter, MobileDocumentStore>();
+
+function resolveDefaultDocumentStore(storage: MobileStorageAdapter): MobileDocumentStore {
+  let existing = defaultDocStoreByStorage.get(storage);
+  if (!existing) {
+    existing = new InMemoryMobileDocumentStore();
+    defaultDocStoreByStorage.set(storage, existing);
+  }
+  return existing;
+}
 
 export class MobileStore implements MobileStoreInternals {
   snapshot: MobileStoreSnapshot;
   readonly defaultServerUrl: string;
   private readonly listeners = new Set<() => void>();
   readonly storage: MobileStorageAdapter;
+  readonly documentStore: MobileDocumentStore;
   readonly fetchImpl: MobileFetchLike | undefined;
   readonly cloudApi: CloudApiClient;
   readonly relayClient: HostRelayClient;
@@ -48,6 +61,9 @@ export class MobileStore implements MobileStoreInternals {
   readonly outboxEvents: PendingOutboxEventIntent[] = [];
   readonly seenSyncEventIds = new Set<string>();
   readonly syncedLocalMessageIds = new Set<string>();
+  readonly deletedConversationIds = new Set<string>();
+  readonly dirtyConversationIds = new Set<string>();
+  persistChain: Promise<void> = Promise.resolve();
   deltaPushInFlight: Promise<void> | null = null;
 
   constructor(options?: MobileStoreOptions) {
@@ -60,10 +76,11 @@ export class MobileStore implements MobileStoreInternals {
     this.defaultServerUrl = serverUrl;
     this.fetchImpl = options?.fetchImpl;
     this.storage = options?.storage ?? new InMemoryMobileStorage();
+    this.documentStore = options?.documentStore ?? resolveDefaultDocumentStore(this.storage);
     this.cloudApi = new CloudApiClient({ serverUrl, fetchImpl: options?.fetchImpl });
     this.lanClient = new LanDirectClient({ fetchImpl: options?.fetchImpl, now: this.nowFn });
     this.directClient = new DirectProviderClient({ fetchImpl: options?.fetchImpl });
-    const initialSession = createInitialStandaloneSession(now);
+    const initialSession = { ...createInitialStandaloneSession(now), transcriptLoaded: true, messageCount: 0 };
 
     this.snapshot = {
       deviceId, deviceName, platform, onboardingDismissed: false,
@@ -72,6 +89,7 @@ export class MobileStore implements MobileStoreInternals {
       hapticsIntensity: 'medium', voiceEngine: 'auto', voiceLanguage: 'system', voiceTriggerMode: 'hold',
       pushNotifications: { approvals: true, runCompleted: true, swarmAlerts: true },
       anonymousDiagnosticsEnabled: true,
+      shareCrossEngineMemory: true, syncedGeneralPreferences: {}, deletedConversationIds: [],
       serverUrl, authSession: null, relayState: 'disconnected', e2eeUnlocked: false, hostE2eeLockedByDeviceId: {}, syncInFlight: false,
       domainRevisions: {}, clockOffsetMs: 0, syncCursorSeq: 0, pendingOutboxCount: 0, itemTimestamps: {},
       accountDevices: [], selectedNodeId: POCKET_DIRECT_NODE_ID, hostDevices: [], lanHosts: [],
@@ -86,8 +104,9 @@ export class MobileStore implements MobileStoreInternals {
       deviceId, deviceName, platform,
       webSocketFactory: options?.webSocketFactory,
       autoReconnect: options?.autoReconnectRelay ?? true,
-      encryptOutboundRpc: options?.encryptRelayRpc ?? false,
+      encryptOutboundRpc: options?.encryptRelayRpc ?? true,
       getE2eePassphrase: () => this.e2eePassphrase,
+      getE2eeKdfSalt: () => this.snapshot.kdfSaltBase64,
       resolveE2eeKey: (pass, salt) => this.getOrDeriveKeyMaterial(pass, salt),
       onStateChange: (state, error) => {
         this.updateSnapshot({ relayState: state, relayError: error });
@@ -97,6 +116,7 @@ export class MobileStore implements MobileStoreInternals {
           if (this.snapshot.authSession && this.e2eePassphrase) void this.flushAndPullDeltasBestEffort();
         } else if (state === 'disconnected' || state === 'reconnecting') {
           resetInFlightRefreshesForDisconnect(this);
+          if (state === 'reconnecting') void refreshStoreRelayTokenIfExpiring(this);
         }
       },
       onPresenceUpdate: (devices) => handleStorePresenceUpdate(this, devices),
@@ -189,6 +209,8 @@ export class MobileStore implements MobileStoreInternals {
   resetLocalCache(): Promise<void> { return resetMobileLocalCache(this); }
   hydrateFromStorage(): Promise<void> { return hydrateMobileStoreFromStorage(this); }
   persistToStorage(): Promise<void> { return persistMobileStoreToStorage(this); }
+  ensureConversationLoaded(conversationId: string): Promise<void> { return ensureStoreConversationLoaded(this, conversationId); }
+  markConversationDirty(conversationId: string): void { if (conversationId && !this.deletedConversationIds.has(conversationId)) this.dirtyConversationIds.add(conversationId); }
 
   calibratedNowMs(): number { return Math.round(this.nowFn() + this.snapshot.clockOffsetMs); }
   applyServerTimeSample(serverTimeMs: number, midpointLocalMs?: number): void {
@@ -249,7 +271,7 @@ export class MobileStore implements MobileStoreInternals {
     const lan = this.snapshot.lanHosts.find((h) => h.deviceId === deviceId);
     if (lan) return lan.online;
     const hostSummary = this.snapshot.hostDevices.find((d) => d.deviceId === deviceId);
-    return this.snapshot.relayState === 'connected' && (!hostSummary || hostSummary.online);
+    return this.snapshot.relayState === 'connected' && Boolean(hostSummary?.online);
   }
 
   connectLanHost(input: { host: string; port: number; token: string; name?: string; deviceId?: string; selectImmediately?: boolean }): Promise<LanHostRecord> {
@@ -273,9 +295,8 @@ export class MobileStore implements MobileStoreInternals {
   selectRemoteAgent(deviceId: string, projectId: string, agentId: string): Promise<void> {
     return selectStoreRemoteAgent(this, deviceId, projectId, agentId, (src, env) => this.ingestRemoteEvent(src, env));
   }
-  createRemoteAgentOnHost(deviceId: string, params: AgentCreateRpcParams): Promise<AgentInstanceSummary> {
-    return createStoreRemoteAgentOnHost(this, deviceId, params);
-  }
+  createRemoteAgentOnHost(deviceId: string, params: AgentCreateRpcParams): Promise<AgentInstanceSummary> { return createStoreRemoteAgentOnHost(this, deviceId, params); }
+  switchThreadToHostEngine(params: { deviceId: string; engineType: AgentCreateRpcParams['engineType']; modelId?: string; reasoningEffort?: ReasoningEffortLevel; acpConfigOptions?: Record<string, string>; mode?: 'continue' | 'new'; }): Promise<void> { return switchStoreThreadToHostEngine(this, params); }
 
   setDirectCredential(slotId: DirectVendorSlotId, apiKey: string, baseUrl?: string): void {
     setStoreDirectCredential(this, slotId, apiKey, baseUrl);
@@ -303,7 +324,8 @@ export class MobileStore implements MobileStoreInternals {
   setActiveDirectModel(modelId: string): void { setStoreActiveDirectModel(this, modelId); }
   setActiveReasoningEffort(effort: ReasoningEffortLevel): void { setStoreActiveReasoningEffort(this, effort); }
   updateStandaloneSession(sessionId: string, updater: (session: StandaloneMobileSession) => StandaloneMobileSession): void {
-    this.updateSnapshot({ standaloneSessions: this.snapshot.standaloneSessions.map((s) => (s.sessionId === sessionId ? updater(s) : s)) });
+    this.markConversationDirty(sessionId);
+    this.updateSnapshot({ standaloneSessions: this.snapshot.standaloneSessions.map((s) => { if (s.sessionId !== sessionId) return s; const next = updater(s); return { ...next, transcriptLoaded: true, messageCount: next.messages.length }; }) });
   }
 
   upsertGlobalSkill(input: { id?: string; slug?: string; name: string; description?: string; enabled?: boolean; content: string }): SyncedSkillEntry {

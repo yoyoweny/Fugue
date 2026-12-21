@@ -136,4 +136,12 @@ export interface MobileSettingsStrings {
   diagnosticsSubmitFailed: string;
   diagnosticsCopyJsonCta: string;
   diagnosticsShareFileCta: string;
+
+  // Phase U5 ACP-First Settings & Cross-Engine Memory
+  settingsLocalAgentsSection: string;
+  settingsDirectApiModelsSection: string;
+  settingsLocalAgentConfigured: string;
+  settingsLocalAgentUnavailable: string;
+  settingsShareCrossEngineMemory: string;
+  settingsShareCrossEngineMemorySub: string;
 }

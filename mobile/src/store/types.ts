@@ -1,5 +1,6 @@
 import type { DerivedE2eeKeyMaterial } from '@fugue/client-core';
 import type {
+  AgentCreateRpcParams,
   AgentInstanceSummary,
   AgentPlanSnapshot,
   ChatFileAttachment,
@@ -10,6 +11,7 @@ import type {
   CloudSyncConversationEventType,
   CloudSyncDomain,
   CloudSyncItemKind,
+  GeneralUserPreferences,
   ProjectWorkspace,
   ReasoningEffortLevel,
   SwarmSessionSnapshot,
@@ -75,6 +77,45 @@ export class InMemoryMobileStorage implements MobileStorageAdapter {
   }
 }
 
+export interface MobileDocumentStore {
+  readJson<T>(relativePath: string): Promise<T | null>;
+  writeJson(relativePath: string, value: unknown): Promise<void>;
+  deletePath(relativePath: string): Promise<void>;
+  clearAll(): Promise<void>;
+}
+
+export class InMemoryMobileDocumentStore implements MobileDocumentStore {
+  private readonly files = new Map<string, string>();
+
+  async readJson<T>(relativePath: string): Promise<T | null> {
+    const raw = this.files.get(relativePath);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  async writeJson(relativePath: string, value: unknown): Promise<void> {
+    this.files.set(relativePath, JSON.stringify(value));
+  }
+
+  async deletePath(relativePath: string): Promise<void> {
+    const prefix = relativePath.endsWith('/') ? relativePath : `${relativePath}/`;
+    this.files.delete(relativePath);
+    for (const key of Array.from(this.files.keys())) {
+      if (key.startsWith(prefix)) {
+        this.files.delete(key);
+      }
+    }
+  }
+
+  async clearAll(): Promise<void> {
+    this.files.clear();
+  }
+}
+
 export interface HostNodeWorkspaceCache {
   deviceId: string;
   projects: ProjectWorkspace[];
@@ -123,6 +164,9 @@ export interface MobileStoreSnapshot {
   voiceTriggerMode: VoiceTriggerMode;
   pushNotifications: MobileNotificationPreferences;
   anonymousDiagnosticsEnabled: boolean;
+  shareCrossEngineMemory: boolean;
+  syncedGeneralPreferences: Partial<GeneralUserPreferences>;
+  deletedConversationIds: string[];
 
   serverUrl: string;
   authSession: CloudAuthSession | null;
@@ -174,6 +218,7 @@ export interface MobileStoreOptions {
   platform?: Extract<CloudDevicePlatform, 'ios' | 'android' | 'harmonyos'>;
   serverUrl?: string;
   storage?: MobileStorageAdapter;
+  documentStore?: MobileDocumentStore;
   fetchImpl?: MobileFetchLike;
   webSocketFactory?: WebSocketFactory;
   encryptRelayRpc?: boolean;
@@ -228,12 +273,14 @@ export interface MobilePreferencesPatch {
   voiceTriggerMode?: VoiceTriggerMode;
   pushNotifications?: Partial<MobileNotificationPreferences>;
   anonymousDiagnosticsEnabled?: boolean;
+  shareCrossEngineMemory?: boolean;
 }
 
 export interface MobileStoreInternals {
   snapshot: MobileStoreSnapshot;
   readonly defaultServerUrl: string;
   readonly storage: MobileStorageAdapter;
+  readonly documentStore: MobileDocumentStore;
   readonly fetchImpl: MobileFetchLike | undefined;
   readonly cloudApi: CloudApiClient;
   readonly relayClient: HostRelayClient;
@@ -250,11 +297,16 @@ export interface MobileStoreInternals {
   readonly outboxEvents: PendingOutboxEventIntent[];
   readonly seenSyncEventIds: Set<string>;
   readonly syncedLocalMessageIds: Set<string>;
+  readonly deletedConversationIds: Set<string>;
+  readonly dirtyConversationIds: Set<string>;
+  persistChain: Promise<void>;
   deltaPushInFlight: Promise<void> | null;
 
   computeOutboxCount(): number;
   updateSnapshot(patch: Partial<MobileStoreSnapshot>, persist?: boolean): void;
   persistToStorage(): Promise<void>;
+  ensureConversationLoaded(conversationId: string): Promise<void>;
+  markConversationDirty(conversationId: string): void;
   calibratedNowMs(): number;
   applyServerTimeSample(serverTimeMs: number, midpointLocalMs?: number): void;
 
@@ -287,6 +339,8 @@ export interface MobileStoreInternals {
   connectLanHost(input: { host: string; port: number; token: string; name?: string; deviceId?: string; selectImmediately?: boolean }): Promise<LanHostRecord>;
   selectNode(nodeId: string): Promise<void>;
   refreshHostWorkspace(deviceId: string, options?: { silent?: boolean }): Promise<void>;
+  selectRemoteAgent(deviceId: string, projectId: string, agentId: string): Promise<void>;
+  createRemoteAgentOnHost(deviceId: string, params: AgentCreateRpcParams): Promise<AgentInstanceSummary>;
   setServerUrl(serverUrl: string): void;
 
   recordLocalLwwAndEnqueue(params: { itemKind: CloudSyncItemKind; itemKey: string; payload: unknown; deleted?: boolean; calibratedTsMs?: number }): LwwItemTimestampEntry;

@@ -2091,6 +2091,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
         deviceName: 'vivo V2055A',
         platform: 'android',
         autoReconnectRelay: false,
+        encryptRelayRpc: false,
         fetchImpl: async (url, init) => {
           if (url.endsWith('/v1/auth/pair/redeem')) {
             redeemBody = JSON.parse(init?.body ?? '{}') as Record<string, unknown>;

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, TextInput } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { CheckIcon } from '../../../components/MobileIcons';
 import type { MobileStrings } from '../../../i18n/mobile-i18n';
 import {
@@ -7,13 +7,15 @@ import {
   STUDIO_SPACING,
   type StudioPalette
 } from '../../../theme/monochrome-studio';
-import { SettingsSectionHeader } from '../SettingsShared';
+import { SettingsGroupSurface, SettingsSectionHeader } from '../SettingsShared';
 
 export interface GlobalMemoryEditorProps {
   draft: string;
   savedFlash: boolean;
+  shareCrossEngineMemory: boolean;
   palette: StudioPalette;
   t: MobileStrings;
+  onToggleShareCrossEngineMemory: (next: boolean) => void;
   onChange: (next: string) => void;
   onSave: () => void;
 }
@@ -21,8 +23,10 @@ export interface GlobalMemoryEditorProps {
 export function GlobalMemoryEditor({
   draft,
   savedFlash,
+  shareCrossEngineMemory,
   palette,
   t,
+  onToggleShareCrossEngineMemory,
   onChange,
   onSave
 }: GlobalMemoryEditorProps) {
@@ -33,6 +37,27 @@ export function GlobalMemoryEditor({
       keyboardShouldPersistTaps="handled"
       showsVerticalScrollIndicator={false}
     >
+      <SettingsGroupSurface palette={palette}>
+        <View style={styles.switchRow}>
+          <View style={styles.switchTextCol}>
+            <Text
+              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+              style={[styles.switchTitle, { color: palette.inkPrimary }]}
+            >
+              {t.settingsShareCrossEngineMemory}
+            </Text>
+            <Text style={[styles.switchSub, { color: palette.inkMuted }]}>
+              {t.settingsShareCrossEngineMemorySub}
+            </Text>
+          </View>
+          <Switch
+            value={shareCrossEngineMemory}
+            onValueChange={onToggleShareCrossEngineMemory}
+            trackColor={{ false: palette.field, true: palette.accentTint }}
+          />
+        </View>
+      </SettingsGroupSurface>
+
       <SettingsSectionHeader
         title={t.globalMemoryLabel}
         palette={palette}
@@ -140,5 +165,17 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     gap: STUDIO_SPACING.md
   },
-  primarySaveText: { fontSize: 15, fontWeight: '600' }
+  primarySaveText: { fontSize: 15, fontWeight: '600' },
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    minHeight: 54,
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    gap: 12
+  },
+  switchTextCol: { flex: 1, minWidth: 0, gap: 2 },
+  switchTitle: { fontSize: 15, fontWeight: '500' },
+  switchSub: { fontSize: 12.5, lineHeight: 17 }
 });

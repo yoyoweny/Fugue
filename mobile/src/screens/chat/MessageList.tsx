@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo, useRef } from 'react';
 import {
   FlatList,
   Image,
@@ -12,6 +12,7 @@ import {
 import { ChevronDownIcon, FileDocIcon } from '../../components/MobileIcons';
 import type {
   ChatImageAttachment,
+  MessageOriginEngineType,
   MobileArtifactItem,
   MobileChatMessage,
   MobileDiffEntry,
@@ -26,11 +27,13 @@ import {
   type StudioTypographyScale
 } from '../../theme/monochrome-studio';
 import { triggerLightImpactHaptic, triggerSelectionHaptic } from '../../utils/native-bridge';
+import { computeMobileHandoffDisplay } from './handoff-display';
 import { MessagePartView } from './MessagePartView';
 
 export interface MessageListProps {
   listRef: React.RefObject<FlatList<MobileChatMessage>>;
   messages: readonly MobileChatMessage[];
+  defaultEngineType?: MessageOriginEngineType;
   artifactsByMessage: Map<string, MobileArtifactItem[]>;
   activeSwarm: SwarmSessionSnapshot | null | undefined;
   swarmOwnerMessageId: string | null;
@@ -50,6 +53,8 @@ export interface MessageListProps {
   resolveTurnModelShortLabel: (item: MobileChatMessage) => string;
   hasPrecedingUserPrompt: (index: number) => boolean;
   onScroll: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
+  onScrollBeginDrag?: () => void;
+  onScrollEnd?: () => void;
   onPreviewImage: (att: ChatImageAttachment) => void;
   onSelectToolStep: (step: PersistedToolStep) => void;
   onOpenDiffs: (diffs: MobileDiffEntry[], initialDiffId: string | null) => void;
@@ -63,6 +68,7 @@ export interface MessageListProps {
 export function MessageList({
   listRef,
   messages,
+  defaultEngineType,
   artifactsByMessage,
   activeSwarm,
   swarmOwnerMessageId,
@@ -82,6 +88,8 @@ export function MessageList({
   resolveTurnModelShortLabel,
   hasPrecedingUserPrompt,
   onScroll,
+  onScrollBeginDrag,
+  onScrollEnd,
   onPreviewImage,
   onSelectToolStep,
   onOpenDiffs,
@@ -91,6 +99,12 @@ export function MessageList({
   onRegenerateAtIndex,
   errorNode
 }: MessageListProps) {
+  const lastMeasuredHeightRef = useRef(0);
+  const handoffDisplay = useMemo(
+    () => computeMobileHandoffDisplay(messages, locale, defaultEngineType),
+    [defaultEngineType, locale, messages]
+  );
+
   const renderMessage = ({
     item,
     index
@@ -99,6 +113,7 @@ export function MessageList({
     index: number;
   }) => {
     const prevMsg = index > 0 ? messages[index - 1] : undefined;
+    const divider = handoffDisplay.dividerBeforeMsgId.get(item.id);
     const topGap =
       index === 0
         ? 0
@@ -107,6 +122,20 @@ export function MessageList({
           : item.role === 'system'
             ? typography.intraTurnGap
             : typography.turnGap;
+
+    const renderDivider = divider ? (
+      <View style={styles.handoffDividerRow}>
+        <View style={[styles.handoffLine, { backgroundColor: palette.hairline }]} />
+        <Text
+          numberOfLines={1}
+          maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+          style={[styles.handoffDividerLabel, { color: palette.inkMuted }]}
+        >
+          {divider.label}
+        </Text>
+        <View style={[styles.handoffLine, { backgroundColor: palette.hairline }]} />
+      </View>
+    ) : null;
 
     if (item.role === 'system') {
       return (
@@ -123,6 +152,7 @@ export function MessageList({
       const docAttachments = item.fileAttachments ?? [];
       return (
         <View style={[styles.readingColumn, { marginTop: topGap }]}>
+          {renderDivider}
           <View style={styles.userTurnRow}>
             <View style={[styles.userBubble, { backgroundColor: palette.userBubble }]}>
               {imageAttachments.length > 0 ? (
@@ -194,9 +224,12 @@ export function MessageList({
 
     return (
       <View style={[styles.readingColumn, { marginTop: topGap }]}>
+        {renderDivider}
         <MessagePartView
           item={item}
           modelShortLabel={resolveTurnModelShortLabel(item)}
+          showOriginAttribution={Boolean(handoffDisplay.showAttributionByMsgId.get(item.id))}
+          originAttributionLabel={handoffDisplay.attributionLabelByMsgId.get(item.id)}
           liveNowMs={liveNowMs}
           frozenThinkingMs={frozenThinkingMsMap[item.id]}
           turnDiffs={turnDiffs}
@@ -229,14 +262,25 @@ export function MessageList({
         data={messages}
         keyExtractor={(item) => item.id}
         renderItem={renderMessage}
+        initialNumToRender={20}
+        maxToRenderPerBatch={16}
         contentContainerStyle={styles.listContentContainer}
         keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
         onScroll={onScroll}
+        onScrollBeginDrag={onScrollBeginDrag}
+        onScrollEndDrag={onScrollEnd}
+        onMomentumScrollEnd={onScrollEnd}
         scrollEventThrottle={16}
-        onContentSizeChange={() => {
-          if (nearBottomRef.current) {
-            listRef.current?.scrollToEnd({ animated: isRunning });
+        onLayout={() => {
+          if (nearBottomRef.current && lastMeasuredHeightRef.current > 0) {
+            listRef.current?.scrollToOffset({ offset: lastMeasuredHeightRef.current, animated: false });
+          }
+        }}
+        onContentSizeChange={(_w, contentHeight) => {
+          lastMeasuredHeightRef.current = contentHeight;
+          if (nearBottomRef.current && contentHeight > 0) {
+            listRef.current?.scrollToOffset({ offset: contentHeight, animated: isRunning });
           }
         }}
         ListFooterComponent={
@@ -265,7 +309,11 @@ export function MessageList({
         <Pressable
           onPress={() => {
             triggerSelectionHaptic(hapticsEnabled);
-            listRef.current?.scrollToEnd({ animated: true });
+            nearBottomRef.current = true;
+            listRef.current?.scrollToOffset({
+              offset: Math.max(lastMeasuredHeightRef.current, 999_999),
+              animated: true
+            });
           }}
           hitSlop={6}
           accessibilityRole="button"
@@ -295,6 +343,14 @@ const styles = StyleSheet.create({
   },
   systemRow: { alignItems: 'center', paddingVertical: STUDIO_SPACING.xs },
   systemText: { fontSize: 12, textAlign: 'center' },
+  handoffDividerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: STUDIO_SPACING.md,
+    marginBottom: STUDIO_SPACING.lg
+  },
+  handoffLine: { flex: 1, height: STUDIO_METRICS.hairlineWidth },
+  handoffDividerLabel: { fontSize: 11.5, fontWeight: '500', textAlign: 'center' },
   userTurnRow: { alignItems: 'flex-end' },
   userBubble: {
     maxWidth: '82%',

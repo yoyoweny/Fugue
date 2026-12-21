@@ -16,6 +16,18 @@ import type { MobileStoreInternals } from './types';
 
 export function applyAuthSession(store: MobileStoreInternals, session: CloudAuthSession): void {
   const normalizedServer = normalizeCloudServerUrl(session.serverUrl || store.snapshot.serverUrl);
+  const prevUserId = store.snapshot.authSession?.user?.userId;
+  const switchedAccount = Boolean(prevUserId && prevUserId !== session.user.userId);
+  if (switchedAccount) {
+    store.e2eePassphrase = undefined;
+    store.derivedKeyCache.clear();
+    store.outboxItems.clear();
+    store.outboxEvents.length = 0;
+    store.seenSyncEventIds.clear();
+    store.syncedLocalMessageIds.clear();
+    store.deletedConversationIds.clear();
+    store.dirtyConversationIds.clear();
+  }
   store.cloudApi.setServerUrl(normalizedServer);
   store.recordLog('auth', 'info', `Signed in as ${session.user.email}`);
   store.updateSnapshot({
@@ -25,6 +37,16 @@ export function applyAuthSession(store: MobileStoreInternals, session: CloudAuth
       ...session,
       serverUrl: normalizedServer
     },
+    ...(switchedAccount
+      ? {
+          e2eeUnlocked: false,
+          kdfSaltBase64: undefined,
+          keyFingerprint: undefined,
+          syncCursorSeq: 0,
+          itemTimestamps: {},
+          deletedConversationIds: []
+        }
+      : {}),
     lastUiError: undefined,
     lastBannerError: undefined
   });
@@ -148,13 +170,121 @@ export async function pairStoreWithDesktopQr(
   return null;
 }
 
+const PROACTIVE_REFRESH_SKEW_MS = 60_000;
+const inFlightAuthRefreshByStore = new WeakMap<MobileStoreInternals, Promise<CloudAuthSession>>();
+
+export function isCloudUnauthorizedError(err: unknown): boolean {
+  if (typeof err === 'object' && err !== null && (err as { status?: unknown }).status === 401) {
+    return true;
+  }
+  return err instanceof Error && /failed\s*\(\s*401\b/i.test(err.message);
+}
+
+/** Ensures cloud access token is valid, rotating single-use refresh tokens via a single-flight lock. */
+export async function ensureFreshStoreAuthSession(
+  store: MobileStoreInternals,
+  options?: { forceRefresh?: boolean; failedAccessToken?: string }
+): Promise<CloudAuthSession> {
+  const current = store.snapshot.authSession;
+  if (!current) throw new Error('Sign in to your Fugue account first.');
+
+  if (options?.forceRefresh && options.failedAccessToken && current.accessToken !== options.failedAccessToken) {
+    return current;
+  }
+
+  const hasFiniteExpiry =
+    typeof current.expiresAt === 'number' && Number.isFinite(current.expiresAt) && current.expiresAt > 0;
+  const needsProactive = hasFiniteExpiry && current.expiresAt <= store.calibratedNowMs() + PROACTIVE_REFRESH_SKEW_MS;
+  if (!options?.forceRefresh && !needsProactive) return current;
+
+  if (!current.refreshToken?.trim()) {
+    if (!options?.forceRefresh) return current;
+    throw new Error('Cloud refresh token unavailable');
+  }
+
+  const existing = inFlightAuthRefreshByStore.get(store);
+  if (existing) return existing;
+
+  const flight = (async (): Promise<CloudAuthSession> => {
+    const startUserId = current.user.userId;
+    const refreshed = await store.cloudApi.refreshSession(current.refreshToken);
+    if (store.snapshot.authSession?.user?.userId !== startUserId) {
+      throw new Error('Cloud session changed during token refresh');
+    }
+    const serverUrl = normalizeCloudServerUrl(refreshed.serverUrl || store.snapshot.serverUrl);
+    const nextSession: CloudAuthSession = { ...refreshed, serverUrl };
+    store.updateSnapshot({ authSession: nextSession });
+    store.relayClient.setAccessToken(nextSession.accessToken);
+    if (store.relayClient.getState() === 'reconnecting') {
+      store.relayClient.connect(serverUrl, nextSession.accessToken);
+    }
+    store.recordLog('auth', 'info', 'Refreshed cloud access token');
+    return nextSession;
+  })().finally(() => {
+    if (inFlightAuthRefreshByStore.get(store) === flight) inFlightAuthRefreshByStore.delete(store);
+  });
+  inFlightAuthRefreshByStore.set(store, flight);
+  return flight;
+}
+
+/** Runs an authenticated cloud API call with proactive refresh and a single-flight 401 retry. */
+export async function runWithFreshCloudToken<T>(
+  store: MobileStoreInternals,
+  task: (accessToken: string) => Promise<T>
+): Promise<T> {
+  const session = await ensureFreshStoreAuthSession(store);
+  try {
+    return await task(session.accessToken);
+  } catch (err) {
+    if (isCloudUnauthorizedError(err) && store.snapshot.authSession?.refreshToken?.trim()) {
+      const refreshed = await ensureFreshStoreAuthSession(store, {
+        forceRefresh: true,
+        failedAccessToken: session.accessToken
+      });
+      return await task(refreshed.accessToken);
+    }
+    throw err;
+  }
+}
+
+export async function connectStoreRelayWithFreshToken(store: MobileStoreInternals): Promise<void> {
+  const auth = store.snapshot.authSession;
+  if (!auth) return;
+  const needsRefresh =
+    typeof auth.expiresAt === 'number' &&
+    Number.isFinite(auth.expiresAt) &&
+    auth.expiresAt > 0 &&
+    auth.expiresAt <= store.calibratedNowMs() + PROACTIVE_REFRESH_SKEW_MS &&
+    Boolean(auth.refreshToken?.trim());
+  if (!needsRefresh) {
+    store.relayClient.connect(store.snapshot.serverUrl, auth.accessToken);
+    return;
+  }
+  const active = await ensureFreshStoreAuthSession(store).catch(() => store.snapshot.authSession ?? auth);
+  if (store.snapshot.authSession?.user?.userId !== auth.user.userId) return;
+  store.relayClient.connect(store.snapshot.serverUrl, active.accessToken);
+}
+
+export async function refreshStoreRelayTokenIfExpiring(store: MobileStoreInternals): Promise<void> {
+  const auth = store.snapshot.authSession;
+  if (!auth?.refreshToken?.trim()) return;
+  if (
+    typeof auth.expiresAt === 'number' &&
+    Number.isFinite(auth.expiresAt) &&
+    auth.expiresAt > 0 &&
+    auth.expiresAt <= store.calibratedNowMs() + PROACTIVE_REFRESH_SKEW_MS
+  ) {
+    await ensureFreshStoreAuthSession(store).catch(() => undefined);
+  }
+}
+
 export async function refreshStoreAccountDevices(
   store: MobileStoreInternals
 ): Promise<CloudDeviceSummary[]> {
   const auth = store.snapshot.authSession;
   if (!auth) return [];
   try {
-    const devices = await store.cloudApi.listDevices(auth.accessToken);
+    const devices = await runWithFreshCloudToken(store, (token) => store.cloudApi.listDevices(token));
     store.cloudRelayDevices = devices;
     const sortedAccountDevices = sortDevicesOnlineFirst(devices);
     const combinedHosts = store.buildCombinedHostDevices(devices, store.snapshot.lanHosts);
@@ -183,7 +313,7 @@ export async function revokeStoreAccountDevice(
     store.raiseUiError('ERR_AUTH_FAILED');
     throw new Error('Sign in before managing account devices');
   }
-  await store.cloudApi.revokeDevice(auth.accessToken, trimmedId);
+  await runWithFreshCloudToken(store, (token) => store.cloudApi.revokeDevice(token, trimmedId));
   store.cloudRelayDevices = store.cloudRelayDevices.filter((d) => d.deviceId !== trimmedId);
   const nextAccountDevices = store.snapshot.accountDevices.filter((d) => d.deviceId !== trimmedId);
   const nextHosts = store.buildCombinedHostDevices(store.cloudRelayDevices, store.snapshot.lanHosts);
@@ -237,6 +367,12 @@ export async function logoutStore(store: MobileStoreInternals): Promise<void> {
   store.e2eePassphrase = undefined;
   store.derivedKeyCache.clear();
   store.cloudRelayDevices = [];
+  store.outboxItems.clear();
+  store.outboxEvents.length = 0;
+  store.seenSyncEventIds.clear();
+  store.syncedLocalMessageIds.clear();
+  store.deletedConversationIds.clear();
+  store.dirtyConversationIds.clear();
   const nextHosts = store.buildCombinedHostDevices([], store.snapshot.lanHosts);
   const nextSelected = store.isLanNode(store.snapshot.selectedNodeId)
     ? store.snapshot.selectedNodeId
@@ -245,6 +381,11 @@ export async function logoutStore(store: MobileStoreInternals): Promise<void> {
   store.updateSnapshot({
     authSession: null,
     e2eeUnlocked: false,
+    kdfSaltBase64: undefined,
+    keyFingerprint: undefined,
+    syncCursorSeq: 0,
+    itemTimestamps: {},
+    deletedConversationIds: [],
     hostE2eeLockedByDeviceId: {},
     relayState: 'disconnected',
     accountDevices: [],

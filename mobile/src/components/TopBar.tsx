@@ -8,12 +8,7 @@ import Animated, {
   withSequence,
   withTiming
 } from 'react-native-reanimated';
-import {
-  formatEngineBadgeLabel,
-  POCKET_DIRECT_NODE_ID,
-  type MobileStore,
-  type MobileStoreSnapshot
-} from '../core';
+import { type MobileStore, type MobileStoreSnapshot } from '../core';
 import type { MobileStrings } from '../i18n/mobile-i18n';
 import {
   STUDIO_METRICS,
@@ -29,6 +24,7 @@ import {
   DrawerMenuIcon,
   NewChatIcon
 } from './MobileIcons';
+import { resolveTopBarCenterViewModel } from './top-bar-model';
 
 export interface TopBarProps {
   store: MobileStore;
@@ -57,148 +53,25 @@ export function TopBar({
   onOpenUnconfiguredSetup,
   onNewChat
 }: TopBarProps) {
-  const isPocket = snapshot.selectedNodeId === POCKET_DIRECT_NODE_ID;
-  const activeStandalone = isPocket ? store.getActiveStandaloneSession() : undefined;
-  const hostDevice = !isPocket
-    ? snapshot.hostDevices.find((d) => d.deviceId === snapshot.selectedNodeId)
-    : undefined;
-  const lanRecord = !isPocket
-    ? snapshot.lanHosts.find((h) => h.deviceId === snapshot.selectedNodeId)
-    : undefined;
-  const hostCache = !isPocket
-    ? snapshot.hostWorkspaces[snapshot.selectedNodeId]
-    : undefined;
-  const activeProjectId = hostCache?.selectedProjectId;
-  const activeAgentId = hostCache?.selectedAgentId;
-  const activeRemoteAgent =
-    activeProjectId && activeAgentId
-      ? (hostCache?.agentsByProject[activeProjectId] ?? []).find(
-          (a) => a.agentId === activeAgentId
-        )
-      : undefined;
-
-  const hasAnyDirectKey = Object.values(snapshot.directCredentials).some((cred) =>
-    Boolean(cred?.apiKey?.trim())
-  );
-  const hasAnyPairedHost =
-    snapshot.hostDevices.length > 0 || snapshot.lanHosts.length > 0;
-  const isUnconfigured = isPocket && !hasAnyDirectKey && !hasAnyPairedHost;
-
-  const isRunning = store.isTargetRunning();
-  const remoteGenerating = isPocket && store.isSessionGeneratingOnOtherDevice();
-
-  // Check if any background computer/agent awaits approval (7pt amber dot on menu button)
-  const hasBackgroundApproval = Object.entries(snapshot.hostWorkspaces).some(
-    ([deviceId, cache]) =>
-      Object.entries(cache.pendingApprovalsByAgent).some(([agentId, list]) => {
-        if (list.length === 0) return false;
-        const isCurrentViewing =
-          !isPocket &&
-          snapshot.selectedNodeId === deviceId &&
-          cache.selectedAgentId === agentId;
-        return !isCurrentViewing;
-      })
-  );
-
-  const activeApprovalsCount =
-    !isPocket && activeAgentId
-      ? (hostCache?.pendingApprovalsByAgent[activeAgentId]?.length ?? 0)
-      : 0;
-
-  // Resolve Center Slot Unified Context Title & Optional 2nd Status Line (Spec §1.2)
-  let primaryTitle = 'Fugue';
-  let showChevron = !isUnconfigured;
-  let statusLineText: string | null = null;
-  let statusDotColor = palette.emerald;
-  let shouldPulseDot = false;
-
-  if (isUnconfigured) {
-    primaryTitle = 'Fugue';
-    showChevron = false;
-    statusLineText = null;
-  } else if (isPocket) {
-    const activeModelSpec =
-      snapshot.directModels.find((m) => m.modelId === activeStandalone?.modelId) ??
-      snapshot.directModels.find((m) =>
-        Boolean(snapshot.directCredentials[m.slotId]?.apiKey?.trim())
-      ) ??
-      snapshot.directModels[0];
-
-    primaryTitle =
-      activeModelSpec?.displayName?.trim() ||
-      activeStandalone?.modelId ||
-      'DeepSeek R1';
-    showChevron = true;
-
-    if (remoteGenerating) {
-      statusDotColor = palette.accentTint;
-      statusLineText = t.remoteDeviceGenerating;
-      shouldPulseDot = true;
-    } else if (isRunning) {
-      statusDotColor = palette.emerald;
-      statusLineText = t.topBarStatusGenerating;
-      shouldPulseDot = true;
-    } else {
-      // Quiet = healthy: single-line model display name only when idle in General Chat!
-      statusLineText = null;
-    }
-  } else {
-    const engineType = activeRemoteAgent?.engineType ?? 'native';
-    if (engineType === 'native') {
-      const matchedModel = snapshot.directModels.find(
-        (m) => m.modelId === activeRemoteAgent?.modelId
-      );
-      primaryTitle =
-        matchedModel?.displayName?.trim() ||
-        activeRemoteAgent?.modelId ||
-        'Fugue Native';
-    } else {
-      primaryTitle = formatEngineBadgeLabel(engineType);
-    }
-    showChevron = true;
-
-    const hostName = hostDevice?.name ?? lanRecord?.name ?? snapshot.selectedNodeId;
-    const isLan = Boolean(lanRecord);
-    const isReconnecting =
-      !isLan &&
-      (snapshot.relayState === 'connecting' ||
-        snapshot.relayState === 'reconnecting');
-    const isOnline = isLan
-      ? Boolean(lanRecord?.online)
-      : snapshot.relayState === 'connected' &&
-        (hostDevice ? hostDevice.online : true);
-
-    if (isReconnecting) {
-      statusDotColor = palette.amber;
-      statusLineText = t.topBarStatusReconnecting;
-      shouldPulseDot = true;
-    } else if (!isOnline) {
-      statusDotColor = palette.inkMuted;
-      statusLineText = t.topBarStatusOffline;
-    } else if (
-      activeApprovalsCount > 0 ||
-      activeRemoteAgent?.lifecycleState === 'AWAITING_APPROVAL'
-    ) {
-      statusDotColor = palette.amber;
-      statusLineText = t.topBarStatusAwaitingApproval;
-      shouldPulseDot = true;
-    } else if (isRunning) {
-      statusDotColor = palette.emerald;
-      statusLineText = t.topBarStatusGenerating;
-      shouldPulseDot = true;
-    } else {
-      statusDotColor = palette.emerald;
-      statusLineText = hostName;
-    }
-  }
-
-  // Right Slot: Disable New Chat button when current chat is already empty
-  const activeMessageCount = isPocket
-    ? (activeStandalone?.messages.length ?? 0)
-    : activeAgentId
-      ? (hostCache?.messagesByAgent[activeAgentId]?.length ?? 0)
-      : 0;
-  const isCurrentChatEmpty = activeMessageCount === 0;
+  const vm = resolveTopBarCenterViewModel(store, snapshot, t);
+  const {
+    primaryTitle,
+    showChevron,
+    statusLineText,
+    statusDotColorKey,
+    shouldPulseDot,
+    isUnconfigured,
+    isCurrentChatEmpty,
+    hasBackgroundApproval
+  } = vm;
+  const statusDotColor =
+    statusDotColorKey === 'amber'
+      ? palette.amber
+      : statusDotColorKey === 'muted'
+        ? palette.inkMuted
+        : statusDotColorKey === 'accent'
+          ? palette.accentTint
+          : palette.emerald;
 
   const dotOpacity = useSharedValue(1);
 

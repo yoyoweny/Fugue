@@ -76,12 +76,20 @@ export function inferVendorSlotFromKey(
   return { slotId: 'custom', dialect: 'openai-standard' };
 }
 
+const MESSAGE_ROLE_RANK: Record<MobileChatMessage['role'], number> = {
+  system: 0,
+  user: 1,
+  assistant: 2
+};
+
 export function sortMessagesDeterministically(messages: MobileChatMessage[]): MobileChatMessage[] {
   return [...messages]
     .sort((a, b) => {
       const tsA = a.calibratedTsMs ?? a.createdAt;
       const tsB = b.calibratedTsMs ?? b.createdAt;
       if (tsA !== tsB) return tsA - tsB;
+      const rankDiff = (MESSAGE_ROLE_RANK[a.role] ?? 9) - (MESSAGE_ROLE_RANK[b.role] ?? 9);
+      if (rankDiff !== 0) return rankDiff;
       const devA = a.sourceDeviceId ?? '';
       const devB = b.sourceDeviceId ?? '';
       if (devA !== devB) return devA.localeCompare(devB);

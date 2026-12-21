@@ -1,33 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { FlatList, LayoutAnimation, type NativeScrollEvent, type NativeSyntheticEvent, Share } from 'react-native';
 import {
-  FlatList,
-  LayoutAnimation,
-  type NativeScrollEvent,
-  type NativeSyntheticEvent,
-  Share
-} from 'react-native';
-import {
-  formatEngineBadgeLabel,
-  POCKET_DIRECT_NODE_ID,
-  type ChatImageAttachment,
-  type MobileArtifactItem,
-  type MobileChatMessage,
-  type MobileDiffEntry,
-  type MobileStore,
-  type MobileStoreSnapshot,
-  type PersistedToolStep
+  formatEngineBadgeLabel, type ChatImageAttachment, type MobileArtifactItem, type MobileChatMessage,
+  type MobileDiffEntry, type MobileStore, type MobileStoreSnapshot, type PersistedToolStep
 } from '../../core';
 import { formatCompactModelShortName } from '../../i18n/mobile-i18n';
-import {
-  copyTextToClipboard,
-  triggerLightImpactHaptic,
-  triggerSelectionHaptic
-} from '../../utils/native-bridge';
-import {
-  resolveTurnDiffs as buildTurnDiffs,
-  selectOnlineHosts,
-  stripMarkdownToPlainText
-} from './chat-helpers';
+import { copyTextToClipboard, triggerLightImpactHaptic, triggerSelectionHaptic } from '../../utils/native-bridge';
+import { resolveTurnDiffs as buildTurnDiffs, selectOnlineHosts, stripMarkdownToPlainText } from './chat-helpers';
+import { resolveUnifiedChatStageState } from './unified-thread-selector';
 import { useForegroundReconnect } from './useForegroundReconnect';
 
 export interface UseChatStageControllerParams {
@@ -53,6 +33,8 @@ export function useChatStageController({
   const listRef = useRef<FlatList<MobileChatMessage>>(null);
   const scrollElevatedRef = useRef(false);
   const nearBottomRef = useRef(true);
+  const lastContentHeightRef = useRef(0);
+  const userDraggingRef = useRef(false);
   const scrollPillVisibleRef = useRef(false);
   const handledScrollReqSeqRef = useRef<number | undefined>(scrollToBottomRequestSeq);
   const handledSwarmReqSeqRef = useRef<number | undefined>(swarmSheetRequest?.seq);
@@ -82,29 +64,31 @@ export function useChatStageController({
     };
   }, []);
 
-  const isPocket = snapshot.selectedNodeId === POCKET_DIRECT_NODE_ID;
-  const activeStandalone = store.getActiveStandaloneSession();
+  const unified = resolveUnifiedChatStageState(store, snapshot);
+  const {
+    isPocket,
+    activeStandalone,
+    hostCache,
+    activeLanHost,
+    activeHostDevice,
+    activeProjectId,
+    activeAgentId,
+    activeHostAgent,
+    isHostOfflineOrReconnecting,
+    isOfflinePocketFallback,
+    hostDisplayName,
+    messages,
+    artifacts,
+    activePlan,
+    activeSwarm,
+    diffs: activeDiffs,
+    defaultEngineType
+  } = unified;
+
   const activeDirectModel =
     snapshot.directModels.find((m) => m.modelId === activeStandalone?.modelId) ??
     snapshot.directModels.find((m) => m.enabled) ??
     snapshot.directModels[0];
-
-  const hostCache = !isPocket ? snapshot.hostWorkspaces[snapshot.selectedNodeId] : undefined;
-  const activeLanHost = !isPocket
-    ? snapshot.lanHosts.find((h) => h.deviceId === snapshot.selectedNodeId)
-    : undefined;
-  const activeHostDevice = !isPocket
-    ? snapshot.hostDevices.find((d) => d.deviceId === snapshot.selectedNodeId)
-    : undefined;
-  const hostDisplayName =
-    activeHostDevice?.name ?? activeLanHost?.name ?? snapshot.selectedNodeId;
-
-  const activeProjectId = hostCache?.selectedProjectId;
-  const activeAgentId = hostCache?.selectedAgentId;
-  const activeHostAgent =
-    activeProjectId && activeAgentId
-      ? (hostCache?.agentsByProject[activeProjectId] ?? []).find((a) => a.agentId === activeAgentId)
-      : undefined;
 
   const activeHostEngineLabel = useMemo(() => {
     if (activeHostAgent) return formatEngineBadgeLabel(activeHostAgent.engineType);
@@ -113,25 +97,6 @@ export function useChatStageController({
       activeLanHost?.engines.find((e) => e.available)?.engineType;
     return availableEngine ? formatEngineBadgeLabel(availableEngine) : 'Fugue Native';
   }, [activeHostAgent, activeHostDevice, activeLanHost]);
-
-  const isHostOfflineOrReconnecting = useMemo(() => {
-    if (isPocket) return false;
-    if (activeLanHost) return !activeLanHost.online;
-    if (snapshot.relayState === 'reconnecting' || snapshot.relayState !== 'connected') return true;
-    return activeHostDevice !== undefined && !activeHostDevice.online;
-  }, [isPocket, activeLanHost, snapshot.relayState, activeHostDevice]);
-
-  const messages: MobileChatMessage[] = isPocket
-    ? activeStandalone?.messages ?? []
-    : activeAgentId
-      ? hostCache?.messagesByAgent[activeAgentId] ?? []
-      : [];
-
-  const artifacts: MobileArtifactItem[] = isPocket
-    ? activeStandalone?.artifacts ?? []
-    : activeAgentId
-      ? hostCache?.artifactsByAgent[activeAgentId] ?? []
-      : [];
 
   const artifactsByMessage = useMemo(() => {
     const map = new Map<string, MobileArtifactItem[]>();
@@ -143,19 +108,13 @@ export function useChatStageController({
     return map;
   }, [artifacts]);
 
-  const activePlan = !isPocket && activeAgentId ? hostCache?.activePlanByAgent[activeAgentId] : undefined;
-  const activeSwarm = !isPocket && activeAgentId ? hostCache?.activeSwarmByAgent[activeAgentId] : undefined;
-  const activeDiffs = useMemo(
-    () => (!isPocket && activeAgentId ? hostCache?.diffsByAgent[activeAgentId] ?? [] : []),
-    [isPocket, activeAgentId, hostCache]
-  );
   const diffByIdMap = useMemo(() => {
     const map = new Map<string, MobileDiffEntry>();
     for (const d of activeDiffs) map.set(d.id, d);
     return map;
   }, [activeDiffs]);
 
-  const isRunning = isPocket
+  const isRunning = isPocket || isOfflinePocketFallback
     ? snapshot.activeDirectStreaming
     : activeHostAgent?.lifecycleState === 'WORKING' ||
       activeHostAgent?.lifecycleState === 'AWAITING_APPROVAL' ||
@@ -192,12 +151,22 @@ export function useChatStageController({
   }, [messages.length, onScrollElevatedChange]);
 
   useEffect(() => {
+    nearBottomRef.current = true;
+  }, [activeStandalone?.sessionId, activeAgentId]);
+
+  useEffect(() => {
     if (
       scrollToBottomRequestSeq !== undefined &&
       scrollToBottomRequestSeq !== handledScrollReqSeqRef.current
     ) {
       handledScrollReqSeqRef.current = scrollToBottomRequestSeq;
-      if (messages.length > 0) listRef.current?.scrollToEnd({ animated: true });
+      if (messages.length > 0) {
+        nearBottomRef.current = true;
+        listRef.current?.scrollToOffset({
+          offset: Math.max(lastContentHeightRef.current, 999_999),
+          animated: true
+        });
+      }
     }
   }, [scrollToBottomRequestSeq, messages.length]);
 
@@ -342,6 +311,9 @@ export function useChatStageController({
     });
   };
 
+  const handleScrollBeginDrag = () => { userDraggingRef.current = true; };
+  const handleScrollEnd = () => { userDraggingRef.current = false; };
+
   const handleFlatListScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
     const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
     const elevated = contentOffset.y > 4;
@@ -349,9 +321,14 @@ export function useChatStageController({
       scrollElevatedRef.current = elevated;
       onScrollElevatedChange?.(elevated);
     }
+    lastContentHeightRef.current = contentSize.height;
     const distanceFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
-    nearBottomRef.current = distanceFromBottom <= 96;
-    const nextShowPill = distanceFromBottom > 180;
+    if (distanceFromBottom <= 96) {
+      nearBottomRef.current = true;
+    } else if (userDraggingRef.current) {
+      nearBottomRef.current = false;
+    }
+    const nextShowPill = !nearBottomRef.current && distanceFromBottom > 180;
     if (nextShowPill !== scrollPillVisibleRef.current) {
       scrollPillVisibleRef.current = nextShowPill;
       setShowScrollToBottomPill(nextShowPill);
@@ -381,6 +358,8 @@ export function useChatStageController({
     isPocket,
     hostDisplayName,
     isHostOfflineOrReconnecting,
+    isOfflinePocketFallback,
+    defaultEngineType,
     messages,
     artifactsByMessage,
     activePlan,
@@ -400,6 +379,8 @@ export function useChatStageController({
     findPrecedingUserPrompt,
     handleRetryAfterError,
     handleShareSheetAction,
-    handleFlatListScroll
+    handleFlatListScroll,
+    handleScrollBeginDrag,
+    handleScrollEnd
   };
 }

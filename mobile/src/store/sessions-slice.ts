@@ -4,9 +4,10 @@ import type {
 } from '@fugue/protocol';
 import {
   POCKET_DIRECT_NODE_ID,
-  type QueuedMobilePrompt,
   type StandaloneMobileSession
 } from '../core/mobile-types';
+import { mirrorHostAgentToUnifiedThread } from './host-thread-bridge';
+import { enqueueStorePrompt } from './prompt-queue';
 import { createInitialStandaloneSession, generateShortId } from './selectors';
 import { sendStorePocketDirectPrompt } from './sessions-direct';
 import {
@@ -15,7 +16,16 @@ import {
   sendStoreHostRelayPrompt,
   stopStoreActiveRun
 } from './sessions-host-ops';
+import { markConversationDeletedPermanently } from './sync-state-plan';
 import type { MobileStoreInternals, SendPromptOptions, SendPromptResult } from './types';
+
+export {
+  convertStoreQueuedToSteer,
+  enqueueStorePrompt,
+  retractStoreQueuedPrompt,
+  sendStoreQueuedPromptNow,
+  tryStoreAutoDequeueForTarget
+} from './prompt-queue';
 
 export {
   respondStoreToToolApproval,
@@ -42,9 +52,13 @@ export function createStoreStandaloneSession(
     reasoningEffort: options?.reasoningEffort ?? currentSession?.reasoningEffort ?? 'medium',
     messages: [],
     artifacts: [],
+    executionMode: 'pocket-direct',
+    transcriptLoaded: true,
+    messageCount: 0,
     createdAt: now,
     updatedAt: now
   };
+  store.markConversationDirty(session.sessionId);
   store.updateSnapshot({
     selectedNodeId: POCKET_DIRECT_NODE_ID,
     standaloneSessions: [session, ...store.snapshot.standaloneSessions],
@@ -77,13 +91,17 @@ export function selectStoreStandaloneSession(
   store: MobileStoreInternals,
   sessionId: string
 ): void {
-  if (!store.snapshot.standaloneSessions.some((s) => s.sessionId === sessionId)) return;
+  const matched = store.snapshot.standaloneSessions.find((s) => s.sessionId === sessionId);
+  if (!matched) return;
   const targetKey = `${POCKET_DIRECT_NODE_ID}:${sessionId}`;
   store.updateSnapshot({
     selectedNodeId: POCKET_DIRECT_NODE_ID,
     activeStandaloneSessionId: sessionId,
     unreadCountByTarget: store.clearUnreadForTargetKey(targetKey)
   });
+  if (matched.transcriptLoaded === false) {
+    void store.ensureConversationLoaded(sessionId);
+  }
 }
 
 export function deleteStoreStandaloneSession(
@@ -92,7 +110,24 @@ export function deleteStoreStandaloneSession(
 ): void {
   const ts = store.calibratedNowMs();
   const existing = store.snapshot.standaloneSessions.find((s) => s.sessionId === sessionId);
-  if (existing && existing.messages.length > 0) {
+  const hasRemoteOrHistory = Boolean(
+    existing &&
+      (existing.messages.length > 0 ||
+        (existing.messageCount ?? 0) > 0 ||
+        store.snapshot.itemTimestamps[`conversation_meta:${sessionId}`])
+  );
+  if (hasRemoteOrHistory && existing) {
+    store.enqueueConversationEvent({
+      eventId: generateShortId('evdel'),
+      conversationId: sessionId,
+      eventType: 'conversation.deleted',
+      payload: {
+        conversationId: sessionId,
+        calibratedTsMs: ts,
+        sourceDeviceId: store.snapshot.deviceId
+      },
+      calibratedTsMs: ts
+    });
     store.recordLocalLwwAndEnqueue({
       itemKind: 'conversation_meta',
       itemKey: sessionId,
@@ -107,26 +142,20 @@ export function deleteStoreStandaloneSession(
       } satisfies SyncedConversationMetaPayload,
       calibratedTsMs: ts
     });
-    store.enqueueConversationEvent({
-      eventId: generateShortId('evdel'),
-      conversationId: sessionId,
-      eventType: 'conversation.deleted',
-      payload: {
-        conversationId: sessionId,
-        calibratedTsMs: ts,
-        sourceDeviceId: store.snapshot.deviceId
-      },
-      calibratedTsMs: ts
-    });
   }
+  const nextDeleted = markConversationDeletedPermanently(store, sessionId, {
+    keepDeleteEvent: hasRemoteOrHistory
+  });
 
   const nextRemoteGen = { ...store.snapshot.remoteGeneratingBySessionId };
   delete nextRemoteGen[sessionId];
 
   const remaining = store.snapshot.standaloneSessions.filter((s) => s.sessionId !== sessionId);
   if (remaining.length === 0) {
-    const fresh = createInitialStandaloneSession(store.nowFn());
+    const fresh = { ...createInitialStandaloneSession(store.nowFn()), transcriptLoaded: true, messageCount: 0 };
+    store.markConversationDirty(fresh.sessionId);
     store.updateSnapshot({
+      deletedConversationIds: nextDeleted,
       standaloneSessions: [fresh],
       activeStandaloneSessionId: fresh.sessionId,
       remoteGeneratingBySessionId: nextRemoteGen
@@ -138,6 +167,7 @@ export function deleteStoreStandaloneSession(
       ? remaining[0]!.sessionId
       : store.snapshot.activeStandaloneSessionId;
   store.updateSnapshot({
+    deletedConversationIds: nextDeleted,
     standaloneSessions: remaining,
     activeStandaloneSessionId: nextActive,
     remoteGeneratingBySessionId: nextRemoteGen
@@ -187,136 +217,6 @@ export function setStoreActiveReasoningEffort(
   });
 }
 
-export function enqueueStorePrompt(
-  store: MobileStoreInternals,
-  rawPrompt: string,
-  options?: SendPromptOptions,
-  targetKey?: string
-): QueuedMobilePrompt {
-  const key = targetKey ?? store.getActiveTargetKey();
-  const item: QueuedMobilePrompt = {
-    id: generateShortId('qmsg'),
-    targetKey: key,
-    prompt: rawPrompt.trim(),
-    ...(options?.attachments && options.attachments.length > 0
-      ? { attachments: [...options.attachments] }
-      : {}),
-    ...(options?.fileAttachments && options.fileAttachments.length > 0
-      ? { fileAttachments: [...options.fileAttachments] }
-      : {}),
-    ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
-    ...(options?.swarmMode ? { swarmMode: options.swarmMode } : {}),
-    createdAt: store.nowFn()
-  };
-
-  const existing = store.snapshot.queuedPromptsByTarget[key] ?? [];
-  store.updateSnapshot({
-    queuedPromptsByTarget: { ...store.snapshot.queuedPromptsByTarget, [key]: [...existing, item] }
-  });
-  return item;
-}
-
-function removeQueuedPromptById(
-  store: MobileStoreInternals,
-  queueId: string
-): QueuedMobilePrompt | null {
-  for (const [targetKey, list] of Object.entries(store.snapshot.queuedPromptsByTarget)) {
-    const found = list.find((q) => q.id === queueId);
-    if (found) {
-      const remaining = list.filter((q) => q.id !== queueId);
-      const nextMap = { ...store.snapshot.queuedPromptsByTarget };
-      if (remaining.length > 0) nextMap[targetKey] = remaining;
-      else delete nextMap[targetKey];
-      store.updateSnapshot({ queuedPromptsByTarget: nextMap });
-      return found;
-    }
-  }
-  return null;
-}
-
-export function retractStoreQueuedPrompt(
-  store: MobileStoreInternals,
-  queueId: string
-): QueuedMobilePrompt | null {
-  const removed = removeQueuedPromptById(store, queueId);
-  if (!removed) return null;
-  const existingDraft = store.snapshot.draftsByTargetKey[removed.targetKey] ?? '';
-  const mergedDraft = existingDraft ? `${removed.prompt}\n${existingDraft}` : removed.prompt;
-  store.restoreDraft(removed.targetKey, mergedDraft);
-  return removed;
-}
-
-export async function sendStoreQueuedPromptNow(
-  store: MobileStoreInternals,
-  queueId: string
-): Promise<SendPromptResult | null> {
-  const removed = removeQueuedPromptById(store, queueId);
-  if (!removed) return null;
-  store.stopActiveRun();
-  return dispatchPromptToTargetKey(store, removed.targetKey, removed.prompt, {
-    attachments: removed.attachments,
-    fileAttachments: removed.fileAttachments,
-    reasoningEffort: removed.reasoningEffort,
-    swarmMode: removed.swarmMode,
-    forceImmediate: true
-  });
-}
-
-export async function convertStoreQueuedToSteer(
-  store: MobileStoreInternals,
-  queueId: string
-): Promise<SendPromptResult | null> {
-  const removed = removeQueuedPromptById(store, queueId);
-  if (!removed) return null;
-  return dispatchPromptToTargetKey(store, removed.targetKey, removed.prompt, {
-    attachments: removed.attachments,
-    fileAttachments: removed.fileAttachments,
-    reasoningEffort: removed.reasoningEffort,
-    swarmMode: removed.swarmMode,
-    steerLive: true
-  });
-}
-
-export function tryStoreAutoDequeueForTarget(
-  store: MobileStoreInternals,
-  targetKey: string
-): void {
-  const oldest = store.snapshot.queuedPromptsByTarget[targetKey]?.[0];
-  if (!oldest) return;
-  const popped = removeQueuedPromptById(store, oldest.id);
-  if (!popped) return;
-  void dispatchPromptToTargetKey(store, popped.targetKey, popped.prompt, {
-    attachments: popped.attachments,
-    fileAttachments: popped.fileAttachments,
-    reasoningEffort: popped.reasoningEffort,
-    swarmMode: popped.swarmMode,
-    forceImmediate: true
-  }).catch(() => undefined);
-}
-
-async function dispatchPromptToTargetKey(
-  store: MobileStoreInternals,
-  targetKey: string,
-  prompt: string,
-  options: SendPromptOptions
-): Promise<SendPromptResult> {
-  if (targetKey.startsWith(`${POCKET_DIRECT_NODE_ID}:`)) {
-    const sessionId = targetKey.slice(`${POCKET_DIRECT_NODE_ID}:`.length);
-    if (store.snapshot.activeStandaloneSessionId !== sessionId) {
-      store.selectStandaloneSession(sessionId);
-    }
-    await sendStorePocketDirectPrompt(store, prompt, options, targetKey);
-    return { mode: 'pocket-direct' };
-  }
-  if (targetKey.startsWith('host:')) {
-    const parts = targetKey.split(':');
-    const deviceId = parts[1] ?? store.snapshot.selectedNodeId;
-    const res = await sendStoreHostRelayPrompt(store, deviceId, prompt, options, targetKey);
-    return { mode: 'host-relay', queued: res.queued };
-  }
-  return store.sendPrompt(prompt, options);
-}
-
 export async function sendStorePrompt(
   store: MobileStoreInternals,
   rawPrompt: string,
@@ -333,8 +233,53 @@ export async function sendStorePrompt(
   store.setDraftForActiveTarget('');
   store.clearUiError();
 
+  const selectedNodeId = store.snapshot.selectedNodeId;
+  const hostSelectedOffline =
+    selectedNodeId !== POCKET_DIRECT_NODE_ID && !store.isHostReachable(selectedNodeId);
+
+  let fallbackSessionId: string | undefined;
+  if (hostSelectedOffline) {
+    const cache = store.snapshot.hostWorkspaces[selectedNodeId];
+    const projId = cache?.selectedProjectId;
+    const agId = cache?.selectedAgentId;
+    const fallbackModelSpec =
+      store.snapshot.directModels.find(
+        (m) => m.enabled && Boolean(store.snapshot.directCredentials[m.slotId]?.apiKey?.trim())
+      ) ??
+      store.snapshot.directModels.find((m) =>
+        Boolean(store.snapshot.directCredentials[m.slotId]?.apiKey?.trim())
+      );
+    if (projId && agId && fallbackModelSpec) {
+      const hostAgent = (cache?.agentsByProject[projId] ?? []).find((a) => a.agentId === agId);
+      if (hostAgent) {
+        const existingMirror = store.snapshot.standaloneSessions.find((s) => s.sessionId === agId);
+        const usableModel =
+          existingMirror &&
+          store.snapshot.directModels.some(
+            (m) => m.modelId === existingMirror.modelId && Boolean(store.snapshot.directCredentials[m.slotId]?.apiKey?.trim())
+          )
+            ? existingMirror.modelId
+            : fallbackModelSpec.modelId;
+        mirrorHostAgentToUnifiedThread(store, {
+          deviceId: selectedNodeId,
+          projectId: projId,
+          agent: { ...hostAgent, modelId: usableModel },
+          messages: cache?.messagesByAgent[agId] ?? [],
+          artifacts: cache?.artifactsByAgent[agId] ?? [],
+          diffs: cache?.diffsByAgent[agId] ?? [],
+          activePlan: cache?.activePlanByAgent[agId],
+          selectAsActive: true
+        });
+        store.updateStandaloneSession(agId, (s) => ({ ...s, modelId: usableModel }));
+        fallbackSessionId = agId;
+      }
+    }
+  }
+
   const mode: 'host-relay' | 'pocket-direct' =
-    store.snapshot.selectedNodeId === POCKET_DIRECT_NODE_ID ? 'pocket-direct' : 'host-relay';
+    selectedNodeId === POCKET_DIRECT_NODE_ID || Boolean(fallbackSessionId)
+      ? 'pocket-direct'
+      : 'host-relay';
 
   if (
     !options?.forceImmediate &&
@@ -347,13 +292,13 @@ export async function sendStorePrompt(
   }
 
   if (mode === 'pocket-direct') {
-    await sendStorePocketDirectPrompt(store, prompt, options, savedTargetKey);
+    await sendStorePocketDirectPrompt(store, prompt, options, savedTargetKey, fallbackSessionId);
     return { mode: 'pocket-direct' };
   }
 
   const res = await sendStoreHostRelayPrompt(
     store,
-    store.snapshot.selectedNodeId,
+    selectedNodeId,
     prompt,
     options,
     savedTargetKey

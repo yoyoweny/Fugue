@@ -151,7 +151,18 @@ export const EN_US_CHAT: MobileChatStrings = {
   errorRpcFailedTitle: 'Computer did not respond',
   errorRpcFailedDetail: 'The request timed out. Please try again.',
   errorRpcFailedPrimary: 'Retry',
-  hostE2eeLockedBanner: 'This computer uses E2EE · Tap to enter sync passphrase',
+  hostE2eeLockedBanner: 'Encrypted sync locked · Tap to enter sync passphrase',
   hostE2eeMismatchBanner: 'Sync passphrase mismatch · Tap to re-enter',
-  hostE2eeUnlockAction: 'Unlock'
+  hostE2eeUnlockAction: 'Unlock',
+
+  // Phase U5 Unified Cross-Engine Handoff & ACP-First Switcher
+  pocketDirectFallbackBanner: 'Pocket Direct mode — local files and terminal unavailable · syncs back when computer is online',
+  diffOfflineReadonlyTag: 'Computer offline · Read-only',
+  modelEngineLocalAgentsSection: 'Local Agents',
+  modelEngineDirectModelsSection: 'Direct Models',
+  agentGoLoginBadge: 'Sign in',
+  agentGoLoginHint: (agentName) => `Sign in to ${agentName} on your computer to activate`,
+  agentReadyLabel: 'Ready',
+  agentSubmodelHeading: 'Models',
+  agentThinkingDepthHeading: 'Thinking'
 };

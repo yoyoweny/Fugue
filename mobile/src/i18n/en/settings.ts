@@ -141,5 +141,13 @@ export const EN_US_SETTINGS: MobileSettingsStrings = {
   diagnosticsSubmitReceiptCopied: (code) => `Copied ${code}`,
   diagnosticsSubmitFailed: 'Submission failed. Retry or copy/share instead.',
   diagnosticsCopyJsonCta: 'Copy JSON',
-  diagnosticsShareFileCta: 'Share File'
+  diagnosticsShareFileCta: 'Share File',
+
+  // Phase U5 ACP-First Settings & Cross-Engine Memory
+  settingsLocalAgentsSection: 'Computer Local Agents (No API Key)',
+  settingsDirectApiModelsSection: 'Direct API Models',
+  settingsLocalAgentConfigured: 'Ready',
+  settingsLocalAgentUnavailable: 'Computer offline',
+  settingsShareCrossEngineMemory: 'Share conversation memory across engines',
+  settingsShareCrossEngineMemorySub: 'Carry key decisions and recent turns across engines and Pocket Direct'
 };

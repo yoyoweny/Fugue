@@ -299,8 +299,13 @@ export function SkillsMemoryScreen({
         <GlobalMemoryEditor
           draft={memoryDraft}
           savedFlash={memorySavedFlash}
+          shareCrossEngineMemory={snapshot.shareCrossEngineMemory}
           palette={palette}
           t={t}
+          onToggleShareCrossEngineMemory={(next) => {
+            triggerSelectionHaptic(snapshot.hapticsEnabled);
+            store.setPreferences({ shareCrossEngineMemory: next });
+          }}
           onChange={(txt) => {
             setMemoryDraft(txt);
             setMemoryDirty(true);

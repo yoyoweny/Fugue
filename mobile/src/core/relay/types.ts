@@ -74,6 +74,7 @@ export interface HostRelayClientOptions {
   baseReconnectMs?: number;
   maxReconnectMs?: number;
   getE2eePassphrase?: () => string | undefined;
+  getE2eeKdfSalt?: () => string | undefined;
   resolveE2eeKey?: (passphrase: string, kdfSaltBase64: string) => Promise<DerivedE2eeKeyMaterial>;
   encryptOutboundRpc?: boolean;
   onStateChange?: (state: RelayConnectionState, error?: string) => void;
