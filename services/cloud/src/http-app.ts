@@ -127,7 +127,7 @@ export async function handleCloudHttpRequest(
       ctx.sendJson(req, res, 200, {
         ok: true,
         service: '@fugue/cloud',
-        version: '0.8.0',
+        version: '0.8.1',
         providers: getEnabledAuthProviders(ctx.config)
       });
       return;
@@ -139,7 +139,7 @@ export async function handleCloudHttpRequest(
       ctx.sendJson(req, res, dbOk ? 200 : 503, {
         ok: dbOk,
         service: '@fugue/cloud',
-        version: '0.8.0',
+        version: '0.8.1',
         db: dbOk ? 'ok' : 'unavailable',
         relay: stats
       });

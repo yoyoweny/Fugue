@@ -1,6 +1,6 @@
 {
   "name": "@fugue/mobile",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "private": true,
   "description": "Fugue Go — Native iOS & Android companion for host-node remote orchestration and general chat",
   "license": "Apache-2.0",

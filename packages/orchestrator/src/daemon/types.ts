@@ -47,7 +47,7 @@ import type { SkillsManager } from '../skills-manager.js';
 import type { OrchestratorStore } from '../store.js';
 import type { SwarmEngine } from '../swarm-engine.js';
 
-export const DEFAULT_DAEMON_APP_VERSION = '0.8.0';
+export const DEFAULT_DAEMON_APP_VERSION = '0.8.1';
 
 export type DaemonEnv = Readonly<Record<string, string | undefined>>;
 
