@@ -676,17 +676,33 @@ cmd_build_mac() {
     fi
     find apps/desktop/node_modules/@lydell -name 'spawn-helper' -exec chmod +x {} + 2>/dev/null || true
 
-    if [[ -n \"\${KEYCHAIN_PASSWORD:-}\" ]]; then
+    USE_SIGNING_WRAPPER=0
+    if [[ -n \"\${MAC_SIGNING_WRAPPER:-}\" && -x \"\${MAC_SIGNING_WRAPPER}\" && -n \"\${MAC_SIGNING_KEYCHAIN:-}\" && -f \"\${MAC_SIGNING_KEYCHAIN}\" ]]; then
+      KEYCHAIN_IDENTITIES=\"\$(security find-identity -v -p codesigning \"\$MAC_SIGNING_KEYCHAIN\" 2>/dev/null || true)\"
+      if grep -q 'Developer ID Application' <<< \"\$KEYCHAIN_IDENTITIES\"; then
+        USE_SIGNING_WRAPPER=1
+      fi
+    fi
+
+    if [[ \"\$USE_SIGNING_WRAPPER\" != '1' && -n \"\${KEYCHAIN_PASSWORD:-}\" ]]; then
       security unlock-keychain -p \"\$KEYCHAIN_PASSWORD\" \"\$HOME/Library/Keychains/login.keychain-db\" 2>/dev/null || true
     fi
 
     (
       cd apps/desktop
-      if [[ -z \"\${CSC_LINK:-}\" ]] && { ! security find-identity -v -p codesigning | grep -q 'Developer ID Application' || ! security show-keychain-info \"\$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1; }; then
-        echo '[pve-mac] Warning: No unlocked Developer ID certificate available in SSH session; building unsigned preview.'
-        export CSC_IDENTITY_AUTO_DISCOVERY=false
+      if [[ \"\$USE_SIGNING_WRAPPER\" == '1' ]]; then
+        echo '[pve-mac] Using configured headless signing wrapper with Developer ID Application keychain.'
+        export CSC_KEYCHAIN=\"\$MAC_SIGNING_KEYCHAIN\"
+        unset CSC_IDENTITY_AUTO_DISCOVERY
+        \"\$MAC_SIGNING_WRAPPER\" --long -- \"\$(pwd)/../../node_modules/.bin/electron-builder\" --mac \"--\${TARGET_ARCH}\" --publish never \"-c.electronVersion=\${ELECTRON_VERSION}\"
+      else
+        LOGIN_IDENTITIES=\"\$(security find-identity -v -p codesigning 2>/dev/null || true)\"
+        if [[ -z \"\${CSC_LINK:-}\" ]] && { ! grep -q 'Developer ID Application' <<< \"\$LOGIN_IDENTITIES\" || ! security show-keychain-info \"\$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1; }; then
+          echo '[pve-mac] Warning: No unlocked Developer ID certificate available in SSH session; building unsigned preview.'
+          export CSC_IDENTITY_AUTO_DISCOVERY=false
+        fi
+        ../../node_modules/.bin/electron-builder --mac \"--\${TARGET_ARCH}\" --publish never \"-c.electronVersion=\${ELECTRON_VERSION}\"
       fi
-      ../../node_modules/.bin/electron-builder --mac --\${TARGET_ARCH} --publish never -c.electronVersion=\"\${ELECTRON_VERSION}\"
     )
 
     APP_DIR=\"apps/desktop/release/mac-\${TARGET_ARCH}\"
@@ -695,7 +711,34 @@ cmd_build_mac() {
     DMG_PATH=\"apps/desktop/release/Fugue-\${PKG_VERSION}-\${TARGET_ARCH}.dmg\"
     ZIP_PATH=\"apps/desktop/release/Fugue-\${PKG_VERSION}-\${TARGET_ARCH}-mac.zip\"
 
-    if [[ -n \"\${APPLE_ID:-}\" && -n \"\${APPLE_PASSWORD:-}\" && -n \"\${APPLE_TEAM_ID:-}\" ]] && codesign -dv \"\$APP_PATH\" 2>&1 | grep -q 'Developer ID Application'; then
+    CODESIGN_INFO=\"\$(codesign -dv \"\$APP_PATH\" 2>&1 || true)\"
+    if [[ \"\$USE_SIGNING_WRAPPER\" == '1' ]]; then
+      echo \"[pve-mac] Verifying Developer ID code signature on \$APP_PATH ...\"
+      codesign --verify --deep --strict --verbose=2 \"\$APP_PATH\"
+      if ! grep -q 'Developer ID Application' <<< \"\$CODESIGN_INFO\"; then
+        echo \"[pve-mac] Error: \$APP_PATH is missing a Developer ID Application signature; aborting.\" >&2
+        exit 1
+      fi
+    fi
+
+    if [[ \"\$USE_SIGNING_WRAPPER\" == '1' && -n \"\${MAC_NOTARY_KEYCHAIN_PROFILE:-}\" ]]; then
+      echo '[pve-mac] Submitting Fugue.app & DMG for Apple notarization & stapling via keychain profile...'
+      XCODE_EXEC=\"\${MAC_XCODE_WRAPPER:-/usr/bin/env}\"
+      NOTARIZE_ZIP=\"/tmp/Fugue-\${TARGET_ARCH}-notarize.zip\"
+      rm -f \"\$NOTARIZE_ZIP\"
+      ditto -c -k --keepParent \"\$APP_PATH\" \"\$NOTARIZE_ZIP\"
+      \"\$MAC_SIGNING_WRAPPER\" --long -- \"\$XCODE_EXEC\" /usr/bin/xcrun notarytool submit \"\$NOTARIZE_ZIP\" --keychain-profile \"\$MAC_NOTARY_KEYCHAIN_PROFILE\" --keychain \"\$MAC_SIGNING_KEYCHAIN\" --wait
+      rm -f \"\$NOTARIZE_ZIP\"
+      \"\$XCODE_EXEC\" /usr/bin/xcrun stapler staple \"\$APP_PATH\"
+      \"\$XCODE_EXEC\" /usr/bin/xcrun stapler validate \"\$APP_PATH\"
+
+      rm -f \"\$ZIP_PATH\" \"\${ZIP_PATH}.blockmap\"
+      ditto -c -k --keepParent \"\$APP_PATH\" \"\$ZIP_PATH\"
+
+      \"\$MAC_SIGNING_WRAPPER\" --long -- \"\$XCODE_EXEC\" /usr/bin/xcrun notarytool submit \"\$DMG_PATH\" --keychain-profile \"\$MAC_NOTARY_KEYCHAIN_PROFILE\" --keychain \"\$MAC_SIGNING_KEYCHAIN\" --wait
+      \"\$XCODE_EXEC\" /usr/bin/xcrun stapler staple \"\$DMG_PATH\"
+      \"\$XCODE_EXEC\" /usr/bin/xcrun stapler validate \"\$DMG_PATH\"
+    elif [[ -n \"\${APPLE_ID:-}\" && -n \"\${APPLE_PASSWORD:-}\" && -n \"\${APPLE_TEAM_ID:-}\" ]] && grep -q 'Developer ID Application' <<< \"\$CODESIGN_INFO\"; then
       echo '[pve-mac] Submitting Fugue.app & DMG for Apple notarization & stapling...'
       NOTARIZE_ZIP=\"/tmp/Fugue-\${TARGET_ARCH}-notarize.zip\"
       rm -f \"\$NOTARIZE_ZIP\"

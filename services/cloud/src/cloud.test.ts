@@ -1541,7 +1541,7 @@ describe('@fugue/cloud server', () => {
     const healthRes = await fetch(`${baseUrl}/healthz`);
     expect(healthRes.status).toBe(200);
     const healthJson = (await healthRes.json()) as { version: string };
-    expect(healthJson.version).toBe('0.8.1');
+    expect(healthJson.version).toBe('0.8.2');
 
     const loginRes = await loginWithEmailPassword(baseUrl, {
       email: 'platforms@example.com',
@@ -1566,7 +1566,7 @@ describe('@fugue/cloud server', () => {
         isHostNode,
         activeRunCount: 0,
         engines: [],
-        appVersion: '0.8.1'
+        appVersion: '0.8.2'
       });
       connectedByPlatform.set(platform, ws);
     }

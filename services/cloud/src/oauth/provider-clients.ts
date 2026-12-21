@@ -77,7 +77,7 @@ export async function verifyGitHubOAuth(
   const authHeaders = {
     Authorization: `Bearer ${tokenJson.access_token}`,
     Accept: 'application/vnd.github+json',
-    'User-Agent': 'Fugue-Cloud/0.8.1'
+    'User-Agent': 'Fugue-Cloud/0.8.2'
   };
 
   const userRes = await deps.fetchImpl('https://api.github.com/user', {

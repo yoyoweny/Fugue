@@ -131,7 +131,7 @@ export function buildRedactedDiagnosticBundle(
   const bundle: RedactedDiagnosticBundle = {
     schemaVersion: 1,
     generatedAt,
-    appVersion: redactDiagnosticText(input.appVersion ?? '0.8.1', 32) || '0.8.1',
+    appVersion: redactDiagnosticText(input.appVersion ?? '0.8.2', 32) || '0.8.2',
     runtime: input.runtime ?? 'unknown',
     platform: redactDiagnosticText(input.platform ?? 'unknown', 32) || 'unknown',
     arch: redactDiagnosticText(input.arch ?? 'unknown', 32) || 'unknown',

@@ -14,7 +14,7 @@ let firstMessageTracked = false;
 let firstTokenTracked = false;
 const turnStartAtByAgent = new Map<string, number>();
 
-export function initDesktopDiagnostics(appVersion = '0.8.1'): void {
+export function initDesktopDiagnostics(appVersion = '0.8.2'): void {
   if (initialized) {
     return;
   }
