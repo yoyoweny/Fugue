@@ -22,6 +22,9 @@ import {
   invokeApprovalDecision
 } from './components/chat/ApprovalChoiceCards';
 import { filterSlashCommands } from './components/chat/ChatComposer';
+import { PermissionModeSelector } from './components/chat/composer/PermissionModeSelector';
+import { getMessages } from './i18n';
+import { computeSweetSpotGauge } from './state/inspector-metrics';
 import {
   MAX_COLLAPSED_TOOL_OUTPUT_LINES,
   ThinkingBlock,
@@ -574,5 +577,80 @@ describe('Phase 3B Chat Stage, Virtualization, Folding, Composer & Directory App
 
     const legacyBlocks = parseMarkdownBlocks(md);
     expect(legacyBlocks.some((b) => b.type === 'code' && b.lang === 'ts')).toBe(true);
+  });
+
+  it('restores per-conversation permission mode quick switcher and insets the 2px context progress bar inside the rounded composer edge', () => {
+    const onUpdateAgentConfig = vi.fn().mockResolvedValue(undefined);
+    const onChangePermissionMode = vi.fn();
+
+    // 1. Active thread reflects per-agent permissionMode ('ask' -> 每次确认) & insets 2px top gauge bar
+    const askHtml = renderToStaticMarkup(
+      createElement(
+        ChatStage,
+        makeBaseStageProps({
+          activeAgent: makeAgent({ permissionMode: 'ask' }),
+          latestGauge: computeSweetSpotGauge(6_400, { triggerThreshold: 200_000 }),
+          onUpdateAgentConfig
+        })
+      )
+    );
+    expect(askHtml).toContain('data-testid="composer-permission-mode-selector"');
+    expect(askHtml).toContain('data-permission-mode="ask"');
+    expect(askHtml).toContain('每次确认');
+    expect(askHtml).toContain('data-testid="composer-context-horizon-bar"');
+    expect(askHtml).toContain('inset-x-6 top-0 h-[2px] overflow-hidden rounded-full');
+    expect(askHtml).not.toContain('inset-x-0 top-0 h-[2px]');
+
+    // 2. Draft mode reflects newChatDraft.permissionMode ('full_auto' -> 完全放行 / Full Auto)
+    const draftFullAutoZh = renderToStaticMarkup(
+      createElement(
+        ChatStage,
+        makeBaseStageProps({
+          activeAgent: null,
+          newChatDraft: {
+            projectId: SAMPLE_PROJECT.projectId,
+            baseBranch: 'main',
+            engineType: 'native',
+            modelId: SAMPLE_MODEL.modelId,
+            reasoningEffort: 'default',
+            permissionMode: 'full_auto',
+            isolationMode: 'shared_tree'
+          },
+          messages: [],
+          onChangePermissionMode
+        })
+      )
+    );
+    expect(draftFullAutoZh).toContain('data-permission-mode="full_auto"');
+    expect(draftFullAutoZh).toContain('完全放行');
+
+    const draftAutoEn = renderToStaticMarkup(
+      createElement(
+        ChatStage,
+        makeBaseStageProps({
+          locale: 'en',
+          activeAgent: makeAgent({ permissionMode: 'auto' })
+        })
+      )
+    );
+    expect(draftAutoEn).toContain('data-permission-mode="auto"');
+    expect(draftAutoEn).toContain('Smart Auto');
+
+    // 3. Direct invocation of PermissionModeSelector SelectMenu.onChange dispatches mode switch
+    const tree = PermissionModeSelector({
+      locale: 'zh-CN',
+      m: getMessages('zh-CN'),
+      value: 'auto',
+      defaultPolicyMode: 'auto',
+      onChange: onChangePermissionMode
+    });
+    const selectEl = tree.props.children as { props: { onChange: (mode: 'auto' | 'ask' | 'full_auto') => void; options: Array<{ value: string; label: string }> } };
+    expect(selectEl.props.options.map((o) => `${o.value}:${o.label}`)).toEqual([
+      'auto:智能自动',
+      'ask:每次确认',
+      'full_auto:完全放行'
+    ]);
+    selectEl.props.onChange('full_auto');
+    expect(onChangePermissionMode).toHaveBeenCalledWith('full_auto');
   });
 });

@@ -232,10 +232,11 @@ export function ChatComposer(props: ChatComposerProps) {
               {latestGauge && (
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-x-0 top-0 h-[2px] overflow-hidden rounded-t-[24px] bg-[var(--surface-hover)]"
+                  data-testid="composer-context-horizon-bar"
+                  className="pointer-events-none absolute inset-x-6 top-0 h-[2px] overflow-hidden rounded-full bg-[var(--surface-hover)]"
                 >
                   <div
-                    className="h-full transition-[width] duration-200"
+                    className="h-full rounded-full transition-[width] duration-200"
                     style={{ width: `${fillPct}%`, backgroundColor: horizonColor }}
                   />
                 </div>
@@ -363,6 +364,10 @@ export function ChatComposer(props: ChatComposerProps) {
                   availableEffortOptions={props.availableEffortOptions}
                   effortSelectorOptions={props.effortSelectorOptions}
                   onEffortChange={props.onEffortChange}
+                  effectivePermissionMode={props.effectivePermissionMode}
+                  defaultPolicyMode={props.resolvedPolicy?.mode}
+                  onPermissionModeChange={props.onPermissionModeChange}
+                  onOpenPermissionSettings={props.onOpenPermissionSettings}
                   swarmMode={props.swarmMode}
                   labsSwarmEnabled={labsSwarmEnabled}
                   onToggleSwarmMode={props.onToggleSwarmMode}

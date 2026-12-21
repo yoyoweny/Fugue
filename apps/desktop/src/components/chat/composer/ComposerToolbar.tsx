@@ -16,6 +16,7 @@ import type {
   BridgeStatusSummary,
   CloudConnectionStatus,
   ExecutionMode,
+  ExecutionPermissionMode,
   ModelProfile,
   ProviderModelConfigItem,
   ReasoningEffortLevel
@@ -29,6 +30,7 @@ import type {
 } from '../../../state/workbench-store';
 import { SelectMenu, type SelectMenuOption } from '../../ui/SelectMenu';
 import { MAX_IMAGE_ATTACHMENTS } from './constants';
+import { PermissionModeSelector } from './PermissionModeSelector';
 import { UnifiedEngineSwitcher } from './UnifiedEngineSwitcher';
 
 export interface ComposerToolbarProps {
@@ -69,6 +71,10 @@ export interface ComposerToolbarProps {
   availableEffortOptions: readonly ReasoningEffortLevel[];
   effortSelectorOptions: readonly SelectMenuOption<ReasoningEffortLevel>[];
   onEffortChange: (effort: ReasoningEffortLevel) => void;
+  effectivePermissionMode?: ExecutionPermissionMode;
+  defaultPolicyMode?: ExecutionPermissionMode;
+  onPermissionModeChange?: (mode: ExecutionPermissionMode) => void;
+  onOpenPermissionSettings?: () => void;
   swarmMode: boolean;
   labsSwarmEnabled: boolean;
   onToggleSwarmMode?: () => void;
@@ -119,6 +125,10 @@ export function ComposerToolbar({
   availableEffortOptions,
   effortSelectorOptions,
   onEffortChange,
+  effectivePermissionMode,
+  defaultPolicyMode,
+  onPermissionModeChange,
+  onOpenPermissionSettings,
   swarmMode,
   labsSwarmEnabled,
   onToggleSwarmMode,
@@ -228,7 +238,19 @@ export function ComposerToolbar({
           onOpenChange={onSwitcherOpenChange}
         />
 
-        {/* 4. Reasoning effort (shown ONLY when active model supports reasoning) */}
+        {/* 4. Per-conversation execution permission mode quick switcher */}
+        {effectivePermissionMode && onPermissionModeChange && (
+          <PermissionModeSelector
+            locale={locale}
+            m={m}
+            value={effectivePermissionMode}
+            defaultPolicyMode={defaultPolicyMode}
+            onChange={onPermissionModeChange}
+            onOpenSettings={onOpenPermissionSettings}
+          />
+        )}
+
+        {/* 5. Reasoning effort (shown ONLY when active model supports reasoning) */}
         {thinkingCapability.mode === 'always_on' && (
           <span
             data-testid="composer-reasoning-indicator"
