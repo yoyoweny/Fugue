@@ -2,6 +2,8 @@
 
 # Fugue Desktop v1.1 Interaction & Visual Spec (Phase 3 / U4 Frozen Baseline)
 
+> **2026 Visual Authority Override**: Color tokens, optical materials (top `1px` specular rim & diffused shadows), editorial typography, the 6 custom brand SVG marks, and zero-`CLI` naming (strictly `Gemini`) are governed by [warm-atelier-2026.md](./warm-atelier-2026.md), superseding legacy cold-gray hex values (`#12/#18/#1e`) and `CLI` labels below.
+>
 > **Authority**: Single UX/UI gate for Desktop (macOS / Windows 11) Phase 3 and **Phase U4 (ACP-First & Unified Cross-Agent Memory)**, locked by `@ux-chief` and aligned with **C09–C12 / C20** in [BENCHMARK-SPEC.md](../BENCHMARK-SPEC.md). No desktop release ships without clearing every veto check at the bottom.
 
 ---
@@ -61,9 +63,9 @@
 
 ### 3.2 Strict Three-State Stage & Cold-Boot Probe Rules (Zero Welcome Wall)
 1. **State 1 · Cold Empty (Option A Default)**: **NEVER run unauthorized background CLI scans on first launch.** Centered `40px FugueMark` + "Connect a local CLI agent or model" + strictly 2 CTAs:
-   - **Primary**: **`Scan Local CLI Agents`** (on user consent, scans `DSH / Claude Code / Codex / Gemini CLI / OpenCode` and persists `autoProbeLocalAcpOnBoot: true`);
+   - **Primary**: **`Scan Local CLI Agents`** (on user consent, scans `DSH / Claude Code / Codex / Gemini / OpenCode` and persists `autoProbeLocalAcpOnBoot: true`);
    - **Secondary**: `Add API Key or Sign In`.
-   - **Default Ready Engine Priority**: When multiple ready ACP CLIs are discovered, auto-select in priority order **`DSH → Claude Code → Codex → Gemini CLI → OpenCode → Direct API models`** and advance to State 2; users switch freely anytime.
+   - **Default Ready Engine Priority**: When multiple ready ACP CLIs are discovered, auto-select in priority order **`DSH → Claude Code → Codex → Gemini → OpenCode → Direct API models`** and advance to State 2; users switch freely anytime.
 2. **State 2 · Ready Draft**: Centered `32px FugueMark` + "How can I help?" + up to 3 borderless prompt starter pills + auto-focused Composer. When bound to a project, header shows one compact `Project · Branch` chip.
 3. **State 3 · Active Thread**: `740px` max-width reading column; `200+` turn threads use true virtualization locked at `60fps`; floating circular "Scroll to bottom" button appears when scrolled `> 120px` above bottom.
 4. **Exit/Reopen Continuity & Remote Convergence**: Persist last active conversation, selected engine/model, and drafts across restarts, and immediately converge with newer Cloud Sync remote progress on reopen (timestamp/seq merge—never clobbering newer remote turns with stale local state).
@@ -107,7 +109,7 @@ Topbar shows one compact Workbench toggle when a thread is active (`+N -M` badge
 - **Single-Layer Floating Composer (`740px` max width)**: One `--surface-elevated` container (`18px` radius, `--shadow-composer`, zero inner boxes); attachment chips appear only when non-empty; footer `<= 5` items left-to-right (`+ Attach` · **`Plan / Build` pill** · **single unified `Engine · Model` pill** · `Thinking Effort` when supported) + Voice & Send/Stop on the right.
 - **Single Unified `Engine · Model` Switcher (NEVER dual side-by-side dropdowns)**:
   - Trigger displays `Claude Code · Sonnet 4.5` / `DSH` / `DeepSeek R1`.
-  - **2-Column Flat Cascading Popover (zero nested boxes)**: Left column (`168px`) pins **`Local CLI Agents`** at top (`DSH / Claude Code / Codex / Gemini CLI / OpenCode` + health dot / sign-in indicator) above **`Direct API Models`**; right column (`220px`) dynamically renders `discoveredModels` / `availableModels` + `configOptions` / reasoning effort (or vendor-grouped Direct API models). Left = switch Agent; Right = switch Model inside Agent.
+  - **2-Column Flat Cascading Popover (zero nested boxes)**: Left column (`168px`) pins **`Local CLI Agents`** at top (`DSH / Claude Code / Codex / Gemini / OpenCode` + health dot / sign-in indicator) above **`Direct API Models`**; right column (`220px`) dynamically renders `discoveredModels` / `availableModels` + `configOptions` / reasoning effort (or vendor-grouped Direct API models). Left = switch Agent; Right = switch Model inside Agent.
 - **Command Palette (`Cmd/Ctrl+K`) & Find (`Cmd/Ctrl+F`)**: `< 50ms` keyboard-first fuzzy search; `284px` top-right non-disruptive find bar.
 - **Silent Updates & Native Menu Sync**: Background check & download with zero modal interruptions and never hijacking Settings; ready state shows one dismissible footer link (`↑ vX.Y.Z Ready · Restart`). Language changes refresh OS menus within `200ms`.
 

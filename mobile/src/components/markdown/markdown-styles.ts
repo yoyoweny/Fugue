@@ -122,15 +122,15 @@ export const markdownStyles = StyleSheet.create({
     textDecorationLine: 'underline'
   },
   inlineCode: {
-    borderRadius: 5,
-    paddingHorizontal: 5,
-    paddingVertical: 1.5,
+    borderRadius: 4,
+    paddingHorizontal: 3,
+    paddingVertical: 0,
     overflow: 'hidden'
   },
   inlineMath: {
-    borderRadius: 5,
-    paddingHorizontal: 5,
-    paddingVertical: 1.5,
+    borderRadius: 4,
+    paddingHorizontal: 3,
+    paddingVertical: 0,
     overflow: 'hidden'
   },
   codeBlock: {

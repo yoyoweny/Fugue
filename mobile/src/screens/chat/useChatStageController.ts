@@ -251,9 +251,19 @@ export function useChatStageController({
   }, [messages, activeSwarm]);
 
   const resolveTurnModelShortLabel = (item: MobileChatMessage): string => {
-    if (item.modelId) {
-      const found = snapshot.directModels.find((m) => m.modelId === item.modelId);
-      return formatCompactModelShortName(found?.displayName ?? item.modelId);
+    const resolvedModelId = item.originModelId?.trim() || item.modelId?.trim();
+    if (resolvedModelId) {
+      const found = snapshot.directModels.find((m) => m.modelId === resolvedModelId);
+      return formatCompactModelShortName(found?.displayName ?? resolvedModelId);
+    }
+    if (item.originEngineType) {
+      return formatCompactModelShortName(
+        item.originEngineType === 'direct'
+          ? (store.resolveEffectiveLocale() === 'zh-CN' ? '随身直连' : 'Pocket Direct')
+          : item.originEngineType === 'native'
+            ? (store.resolveEffectiveLocale() === 'zh-CN' ? '电脑直连' : 'Fugue Native')
+            : formatEngineBadgeLabel(item.originEngineType)
+      );
     }
     return isPocket
       ? formatCompactModelShortName(activeDirectModel?.displayName ?? 'DeepSeek R1')

@@ -65,6 +65,7 @@ export function SettingsSectionContent({
         acpAgents={dialogProps.acpAgents}
         acpHealthById={dialogProps.acpHealthById}
         acpScanning={dialogProps.acpScanning}
+        hideInlineScanButton={true}
         onScanLocalAcpAgents={dialogProps.onScanLocalAcpAgents}
         generalPreferences={dialogProps.generalPreferences}
         onUpdateGeneralPreferences={dialogProps.onUpdateGeneralPreferences}

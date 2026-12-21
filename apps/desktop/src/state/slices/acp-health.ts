@@ -9,15 +9,15 @@ const AUTH_REQUIRED_REGEX =
 function buildMissingBinaryGuidance(agent: AcpAgentDescriptor): string {
   switch (agent.presetId) {
     case 'claude-code':
-      return 'Install Claude Code CLI (`npm i -g @anthropic-ai/claude-code`) and verify `claude` is on PATH.';
+      return 'Install Claude Code (`npm i -g @anthropic-ai/claude-code`) and verify `claude` is on PATH.';
     case 'codex':
-      return 'Install OpenAI Codex CLI (`npm i -g @openai/codex`) and verify `codex` is on PATH.';
+      return 'Install OpenAI Codex (`npm i -g @openai/codex`) and verify `codex` is on PATH.';
     case 'gemini':
-      return 'Install Gemini CLI (`npm i -g @google/gemini-cli`) and verify `gemini` is on PATH.';
+      return 'Install Gemini (`npm i -g @google/gemini-cli`) and verify `gemini` is on PATH.';
     case 'dsh':
-      return 'Install DSH (`dsh`) and ensure the binary is available on PATH.';
+      return 'Install DSH (`dsh`) and ensure the executable is available on PATH.';
     case 'opencode':
-      return 'Install OpenCode CLI and verify `opencode` is available on PATH.';
+      return 'Install OpenCode and verify `opencode` is available on PATH.';
     default:
       return `Install "${agent.command}" and ensure it is on PATH or specify an absolute command path.`;
   }

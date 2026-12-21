@@ -23,8 +23,10 @@ export interface SummaryHandoffNotice {
 
 export interface ThreadHandoffDisplay {
   dividerBeforeMsgId: Map<string, InlineHandoffDividerMeta>;
+  dividerEngineByMsgId: Map<string, AgentEngineType>;
   showAttributionByMsgId: Map<string, boolean>;
   attributionLabelByMsgId: Map<string, string>;
+  originEngineByMsgId: Map<string, AgentEngineType>;
   latestSummaryNotice: SummaryHandoffNotice | null;
 }
 
@@ -45,7 +47,11 @@ function resolveFriendlyEngineName(
   }
   const match = acpAgents?.find((a) => a.engineType === engine);
   if (match?.displayName && !/harness/i.test(match.displayName)) {
-    return match.displayName;
+    const clean = match.displayName.trim();
+    if (engine === 'acp:gemini' && /^gemini\s+cli$/i.test(clean)) {
+      return 'Gemini';
+    }
+    return clean;
   }
   return formatEngineLabel(engine, locale);
 }
@@ -110,8 +116,10 @@ export function computeThreadHandoffDisplay(params: {
   const m = getMessages(locale);
 
   const dividerBeforeMsgId = new Map<string, InlineHandoffDividerMeta>();
+  const dividerEngineByMsgId = new Map<string, AgentEngineType>();
   const showAttributionByMsgId = new Map<string, boolean>();
   const attributionLabelByMsgId = new Map<string, string>();
+  const originEngineByMsgId = new Map<string, AgentEngineType>();
   let latestSummaryNotice: SummaryHandoffNotice | null = null;
   let latestSummaryUserCount: number | undefined;
 
@@ -156,6 +164,7 @@ export function computeThreadHandoffDisplay(params: {
       acpAgents
     });
     attributionLabelByMsgId.set(msg.id, attribution);
+    originEngineByMsgId.set(msg.id, inferredEngine);
 
     const isFirstAssistant = prevEngine === undefined;
     const engineChanged =
@@ -194,6 +203,7 @@ export function computeThreadHandoffDisplay(params: {
             kind: 'engine_switch',
             label: m.composer.handoffSwitchedEngine(targetLabel, syncedTurns)
           });
+          dividerEngineByMsgId.set(anchorId, inferredEngine);
         } else {
           const modelLabel =
             inferredEngine === 'native'
@@ -203,6 +213,7 @@ export function computeThreadHandoffDisplay(params: {
             kind: 'model_switch',
             label: m.composer.handoffSwitchedModel(modelLabel)
           });
+          dividerEngineByMsgId.set(anchorId, inferredEngine);
         }
       }
     }
@@ -242,8 +253,10 @@ export function computeThreadHandoffDisplay(params: {
 
   return {
     dividerBeforeMsgId,
+    dividerEngineByMsgId,
     showAttributionByMsgId,
     attributionLabelByMsgId,
+    originEngineByMsgId,
     latestSummaryNotice
   };
 }

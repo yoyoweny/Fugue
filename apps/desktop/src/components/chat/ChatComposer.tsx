@@ -1,4 +1,4 @@
-import { useId, useRef, type FormEvent } from 'react';
+import { useId, useRef, useState, type FormEvent } from 'react';
 import { ArrowRight } from '@phosphor-icons/react';
 import { getMessages } from '../../i18n';
 import { AttachmentStrip } from './composer/AttachmentStrip';
@@ -84,6 +84,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const m = getMessages(locale);
   const composerId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
 
   const { speechSupported, isRecordingVoice, toggleVoiceDictation } = useVoiceDictation(
     locale,
@@ -160,7 +161,7 @@ export function ChatComposer(props: ChatComposerProps) {
 
   return (
     <div className="shrink-0 px-6 pt-2 pb-5">
-      <div className="mx-auto max-w-[740px]">
+      <div className="mx-auto max-w-[680px]">
         <DraftContextBar
           locale={locale}
           m={m}
@@ -177,6 +178,7 @@ export function ChatComposer(props: ChatComposerProps) {
           summaryHandoffNotice={props.summaryHandoffNotice}
           onDismissSummaryHandoffNotice={props.onDismissSummaryHandoffNotice}
           showProjectionHint={props.showProjectionHint}
+          dimmed={switcherOpen}
           submitError={submitError}
           onDraftProjectChange={props.onDraftProjectChange}
           onDraftAddProject={props.onDraftAddProject}
@@ -185,14 +187,14 @@ export function ChatComposer(props: ChatComposerProps) {
         />
 
         {!hasAnyActiveModel ? (
-          <div className="flex items-center justify-between gap-4 rounded-[18px] bg-[var(--surface-elevated)] px-4 py-3.5 shadow-[var(--shadow-composer)]">
+          <div className="flex items-center justify-between gap-4 rounded-[24px] bg-[var(--surface-elevated)] px-5 py-3.5 ring-1 ring-inset ring-[var(--edge-whisper)] shadow-[var(--shadow-composer)]">
             <span className="text-[13px] text-[var(--ink-secondary)]">
               {m.composer.noModelsHint}
             </span>
             <button
               type="button"
               onClick={onOpenSettings}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
             >
               <span>{m.composer.goToSettings}</span>
               <ArrowRight size={13} weight="regular" aria-hidden="true" />
@@ -221,16 +223,16 @@ export function ChatComposer(props: ChatComposerProps) {
               onDragOver={ingest.handleDragOver}
               onDragLeave={ingest.handleDragLeave}
               onDrop={ingest.handleDrop}
-              className={`relative rounded-[18px] bg-[var(--surface-elevated)] pb-2.5 ring-1 ring-inset shadow-[var(--shadow-composer)] transition-shadow ${
+              className={`relative rounded-[24px] bg-[var(--surface-elevated)] pb-2.5 ring-1 ring-inset shadow-[var(--shadow-composer)] transition-[box-shadow,ring-color] duration-200 ${
                 ingest.isDraggingImage
                   ? 'ring-[var(--accent-focus-ring)]'
-                  : 'ring-[var(--edge-whisper)] focus-within:ring-[var(--edge-subtle)]'
+                  : 'ring-[var(--edge-whisper)] focus-within:ring-[var(--accent-focus-ring)]'
               }`}
             >
               {latestGauge && (
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-x-0 top-0 h-[2px] overflow-hidden rounded-t-[18px] bg-[var(--surface-hover)]"
+                  className="pointer-events-none absolute inset-x-0 top-0 h-[2px] overflow-hidden rounded-t-[24px] bg-[var(--surface-hover)]"
                 >
                   <div
                     className="h-full transition-[width] duration-200"
@@ -312,12 +314,13 @@ export function ChatComposer(props: ChatComposerProps) {
                   }}
                   onKeyDown={popovers.handleKeyDown}
                   placeholder={placeholder}
-                  className="w-full max-h-[180px] min-h-[44px] resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                  className="w-full max-h-[180px] min-h-[44px] resize-none overflow-y-auto bg-transparent text-[14.5px] leading-[1.65] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
                 />
 
                 <ComposerToolbar
                   locale={locale}
                   m={m}
+                  onSwitcherOpenChange={setSwitcherOpen}
                   activeAgent={activeAgent}
                   draft={draft}
                   executionMode={executionMode}

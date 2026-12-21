@@ -6,6 +6,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CopyIcon,
+  EngineBrandIcon,
   RefreshIcon,
   ShareIcon
 } from '../../components/MobileIcons';
@@ -147,13 +148,20 @@ export function MessagePartView({
   return (
     <View style={styles.assistantTurnBlock}>
       {showOriginAttribution && originAttributionLabel ? (
-        <Text
-          numberOfLines={1}
-          maxFontSizeMultiplier={maxMult}
-          style={{ color: palette.inkMuted, fontSize: 12, fontWeight: '500', marginBottom: -4 }}
-        >
-          {originAttributionLabel}
-        </Text>
+        <View style={styles.attributionRow}>
+          <EngineBrandIcon
+            engineType={item.originEngineType ?? 'direct'}
+            size={13}
+            color={palette.accentTint}
+          />
+          <Text
+            numberOfLines={1}
+            maxFontSizeMultiplier={maxMult}
+            style={[styles.attributionLabel, { color: palette.inkMuted }]}
+          >
+            {originAttributionLabel}
+          </Text>
+        </View>
       ) : null}
 
       {/* 1. Smart Auto-Collapsing Thinking with Elapsed Duration */}

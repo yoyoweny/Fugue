@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy, GitFork } from '@phosphor-icons/react';
+import type { AgentEngineType } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../i18n';
 import type {
   ArtifactPreviewLanguage,
@@ -9,6 +10,7 @@ import type {
 import { ResolvedChoicesStrip } from '../chat/ApprovalChoiceCards';
 import { ThinkingBlock, ToolTimelineBlock } from '../chat/ToolStepTimeline';
 import { MarkdownContent } from '../MarkdownContent';
+import { EngineBrandIcon } from '../ui/EngineBrandIcon';
 import {
   SystemMessageRow,
   copyTextToClipboard,
@@ -21,6 +23,7 @@ export interface MessageBubbleRowProps {
   locale: EffectiveLocale;
   userTurnIndex?: number;
   assistantModelLabel: string;
+  assistantEngineType?: AgentEngineType;
   showAttributionHeader?: boolean;
   isLatestAssistant: boolean;
   isActivelyThinking: boolean;
@@ -49,6 +52,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
     locale,
     userTurnIndex,
     assistantModelLabel,
+    assistantEngineType,
     showAttributionHeader = true,
     isLatestAssistant,
     isActivelyThinking,
@@ -144,14 +148,26 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
       {(showAttributionHeader || msg.streaming) && (
         <div
           data-testid={showAttributionHeader ? 'assistant-attribution-header' : undefined}
-          className="flex items-center gap-2 text-[11.5px] text-[var(--ink-muted)]"
+          className="flex items-center gap-2 text-[12px] text-[var(--ink-muted)]"
         >
           {showAttributionHeader && (
-            <span className="font-medium text-[var(--ink-muted)]">{assistantModelLabel}</span>
+            <span className="inline-flex items-center gap-1.5">
+              <EngineBrandIcon
+                engine={assistantEngineType ?? msg.originEngineType ?? msg.modelId}
+                size={14}
+                className="shrink-0 text-[var(--ink-secondary)]"
+              />
+              <span className="font-medium text-[var(--ink-secondary)]">{assistantModelLabel}</span>
+            </span>
+          )}
+          {!msg.streaming && showAttributionHeader && timeLabel && (
+            <span className="text-[11px] tabular-nums text-[var(--ink-muted)] opacity-80">
+              {timeLabel}
+            </span>
           )}
           {msg.streaming && (
             <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--accent-ink)]">
-              <span className="fg-dot" data-state="WORKING" aria-hidden="true" />
+              <span className="fg-dot-pulse" data-tone="emerald" aria-hidden="true" />
               <span>{m.chat.streaming}</span>
             </span>
           )}

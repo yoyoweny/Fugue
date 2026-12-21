@@ -2,6 +2,8 @@
 
 # Fugue Desktop v1.1 交互与视觉规范（Phase 3 / U4 冻结基线）
 
+> **2026 视觉语言覆盖说明**：色彩 Token、光学材质（顶部 `1px` 高光边与弥散阴影）、衬线/无衬线排印、6 大定制品牌 SVG 徽标及去 `CLI` 命名（严格使用 `Gemini`），一律以最高权威规范 [warm-atelier-2026.zh-CN.md](./warm-atelier-2026.zh-CN.md) 为准，直接覆盖下文旧版冷灰（`#12/#18/#1e`）色值与 `CLI` 字样。
+>
 > **权威等级**：桌面端（macOS / Windows 11）Phase 3 与 **Phase U4（ACP-First 与跨引擎统一记忆）**唯一交互与视觉红线，由 `@ux-chief` 锁定，对齐 [BENCHMARK-SPEC.zh-CN.md](../BENCHMARK-SPEC.zh-CN.md) 中 **C09–C12 / C20**。未通过文末终审门禁不得发包。
 
 ---
@@ -61,9 +63,9 @@
 
 ### 3.2 主舞台严格三态状态机与冷启探测红线（零阻塞欢迎墙）
 1. **态 1 · 未配置空态（Cold Empty · Option A 默认）**：**首次启动严禁未经用户同意在后台静默扫描本机 CLI**。居中 `40px FugueMark` + 标题「连接本机智能体或模型」+ 仅 2 枚行动按钮：
-   - **主钮**：**`一键扫描本机智能体`**（用户授权点击后扫描 `DSH / Claude Code / Codex / Gemini CLI / OpenCode`，完成后持久化 `autoProbeLocalAcpOnBoot: true`）；
+   - **主钮**：**`一键扫描本机智能体`**（用户授权点击后扫描 `DSH / Claude Code / Codex / Gemini / OpenCode`，完成后持久化 `autoProbeLocalAcpOnBoot: true`）；
    - **次钮**：`添加 API 密钥或登录账号`。
-   - **默认就绪引擎优先级**：扫描发现多个就绪本机智能体时，按 **`DSH → Claude Code → Codex → Gemini CLI → OpenCode → 直连 API 模型`** 自动预选默认引擎，一步转入态 2；用户随时可自由切换。
+   - **默认就绪引擎优先级**：扫描发现多个就绪本机智能体时，按 **`DSH → Claude Code → Codex → Gemini → OpenCode → 直连 API 模型`** 自动预选默认引擎，一步转入态 2；用户随时可自由切换。
 2. **态 2 · 已就绪草稿（Ready Draft）**：居中 `32px FugueMark` + 「有什么可以帮你？」+ 最多 3 枚柔和无框场景建议胶囊 + 底部自动聚焦 Composer。绑定项目时，顶栏仅以单行轻芯片展示 `项目名 · 当前分支`。
 3. **态 3 · 活跃对话（Active Thread）**：正文阅读区最大宽 `740px` 居中流式排布；`200+` 轮长对话启用真虚拟滚动锁定 `60fps`；向上滚动离底 `> 120px` 时底部居中浮现圆形「回到底部」按钮。
 4. **退出重开延续与远端收敛**：本地持久化上次活跃对话、所选引擎/模型与未发草稿；重启恢复时**立即与云同步远端最新进度收敛**（按时间戳/序列号合并，绝不以陈旧本地状态覆盖其他端更新轮次）。
@@ -107,7 +109,7 @@
 - **单层浮起 Composer（最大宽 `740px`）**：单层 `--surface-elevated`（圆角 `18px`，`--shadow-composer`，零内部叠框）。附件芯片仅非空时显示于上沿；底栏左至右 `≤ 5` 项：`+ 附件` · **`Plan / Build` 轻胶囊** · **唯一统一 `引擎 · 模型` 胶囊** · `思考深度`（仅支持时出现）；右侧 `语音` 与 `发送 / 停止`。
 - **唯一统一 `引擎 · 模型` 切换器（严禁并列双下拉）**：
   - 触发胶囊直出 `Claude Code · Sonnet 4.5` / `DSH` / `DeepSeek R1`；
-  - **双列扁平级联 Popover（零嵌套框）**：左列 `168px` 置顶 **`本机智能体`**（按 `DSH / Claude Code / Codex / Gemini CLI / OpenCode` 顺序 + 就绪绿点/需登录标识）、下方 **`直连模型`**；右列 `220px` 动态呈现所选智能体的 `discoveredModels` / `availableModels` 与 `configOptions` / 思考深度（选中直连模型时按供应商轻分组）。点左列 = 切引擎，点右列 = 同引擎换模型。
+  - **双列扁平级联 Popover（零嵌套框）**：左列 `168px` 置顶 **`本机智能体`**（按 `DSH / Claude Code / Codex / Gemini / OpenCode` 顺序 + 就绪绿点/需登录标识）、下方 **`直连模型`**；右列 `220px` 动态呈现所选智能体的 `discoveredModels` / `availableModels` 与 `configOptions` / 思考深度（选中直连模型时按供应商轻分组）。点左列 = 切引擎，点右列 = 同引擎换模型。
 - **全局命令面板（`Cmd/Ctrl+K`）与页内查找（`Cmd/Ctrl+F`）**：`< 50ms` 键盘直达；右上角 `284px` 查找浮条不挤压对话流。
 - **静默更新与原生菜单栏**：后台静默下载，零模态打断、绝不抢切设置页；就绪仅于侧栏底角浮现单行芯片 `↑ 新版本 vX.Y.Z 已就绪 · 重启更新`；切换语言 `200ms` 内刷新系统原生菜单栏。
 

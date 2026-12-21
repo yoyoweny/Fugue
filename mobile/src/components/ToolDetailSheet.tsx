@@ -11,7 +11,7 @@ import {
 } from '../theme/monochrome-studio';
 import { copyTextToClipboard, triggerSelectionHaptic } from '../utils/native-bridge';
 import { tokenizeCodeLines } from '../utils/syntax-highlight';
-import { CheckIcon, CloseIcon, ShieldAlertIcon, TerminalIcon } from './MobileIcons';
+import { BoltIcon, CheckIcon, CloseIcon, ShieldAlertIcon } from './MobileIcons';
 import { ToolDetailCodeSection } from './tool-detail/ToolCodeBlock';
 import { toolDetailStyles as styles } from './tool-detail/tool-detail-styles';
 
@@ -127,7 +127,7 @@ export function ToolDetailSheet({
           <View style={styles.headerRow}>
             <View style={styles.headerMain}>
               <View style={styles.titleLine}>
-                <TerminalIcon size={17} color={palette.inkPrimary} />
+                <BoltIcon size={17} color={palette.inkPrimary} />
                 <Text
                   numberOfLines={1}
                   maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}

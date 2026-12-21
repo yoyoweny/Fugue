@@ -6,6 +6,8 @@ import type {
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../../i18n';
 import type { AcpPresetHealthView } from '../../../state/workbench-store';
+import { formatCompactModelLabel } from '../../chat/composer/engine-switcher-model';
+import { EngineBrandIcon } from '../../ui/EngineBrandIcon';
 import {
   API_PRESETS,
   BUILT_IN_ACP_PRESETS,
@@ -48,9 +50,9 @@ export function ProviderListSidebar({
 
   return (
     <div className="flex flex-col gap-5" data-testid="provider-directory">
-      {/* Group 1 (Pinned First · ACP-First §3.3): Local CLI Agents (No API Key) */}
-      <div className="flex flex-col gap-0.5" data-testid="provider-group-local-agents">
-        <div className="px-2 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
+      {/* Group 1 (Pinned First): Local Agents (No API Key) */}
+      <div className="flex flex-col gap-1" data-testid="provider-group-local-agents">
+        <div className="px-2.5 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
           {m.settings.providersGroupCli}
         </div>
         {useLegacyBridgesOnly ? (
@@ -64,13 +66,16 @@ export function ProviderListSidebar({
                 type="button"
                 aria-selected={selected}
                 onClick={() => onSelectProvider(engineType)}
-                className={`flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                className={`flex w-full items-center justify-between gap-2 rounded-[12px] px-2.5 py-2 text-left text-[13px] transition-all duration-150 cursor-pointer ${
                   selected
-                    ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                    ? 'bg-[var(--surface-elevated)] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)] shadow-[0_1px_3px_var(--shadow-composer-key)]'
                     : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                 }`}
               >
-                <span className="truncate">{label}</span>
+                <span className="inline-flex min-w-0 items-center gap-2.5">
+                  <EngineBrandIcon engine={engineType} size={16} className="shrink-0 opacity-85" />
+                  <span className="truncate">{label}</span>
+                </span>
                 {bridge?.enabled && (
                   <span
                     className="fg-dot shrink-0"
@@ -92,10 +97,14 @@ export function ProviderListSidebar({
             {BUILT_IN_ACP_PRESETS.map((preset) => {
               const descriptor = acpAgentByEngine.get(preset.engineType);
               const selected = selectedProvider === preset.engineType;
-              const displayLabel =
+              const rawDisplay =
                 preset.id === 'dsh'
                   ? 'DSH'
                   : descriptor?.displayName || preset.displayName;
+              const displayLabel =
+                preset.id === 'gemini' && /^gemini\s+cli$/i.test(rawDisplay.trim())
+                  ? 'Gemini'
+                  : rawDisplay;
               const health = resolveAcpHealth({
                 acpHealthById,
                 id: descriptor?.id ?? preset.id,
@@ -106,12 +115,15 @@ export function ProviderListSidebar({
                 descriptor
               });
               const badge = getAcpHealthBadgeMeta(health, locale);
-              const showBadge =
+              const showStatus =
                 health.status !== 'disabled' ||
                 Boolean(
                   (acpHealthById && Object.hasOwn(acpHealthById, preset.id) && acpHealthById[preset.id]) ||
                     (acpHealthById && Object.hasOwn(acpHealthById, preset.engineType) && acpHealthById[preset.engineType])
                 );
+              const modelHint =
+                descriptor?.discoveredModels?.[0]?.name ||
+                (descriptor?.defaultModel ? formatCompactModelLabel(descriptor.defaultModel) : '');
 
               return (
                 <button
@@ -121,19 +133,41 @@ export function ProviderListSidebar({
                   data-acp-id={preset.id}
                   data-acp-health={health.status}
                   onClick={() => onSelectProvider(preset.engineType)}
-                  className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-[12px] px-2.5 py-2 text-left transition-all duration-150 cursor-pointer ${
                     selected
-                      ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                      ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)] shadow-[0_1px_3px_var(--shadow-composer-key)]'
                       : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                   }`}
                 >
-                  <span className="min-w-0 truncate">{displayLabel}</span>
-                  {showBadge && (
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none ${badge.pillClass}`}
-                    >
-                      {badge.compactLabel}
+                  <span className="inline-flex min-w-0 items-center gap-2.5">
+                    <EngineBrandIcon
+                      engine={preset.engineType}
+                      size={16}
+                      className={`shrink-0 ${selected ? 'text-[var(--ink-primary)]' : 'text-[var(--ink-secondary)]'}`}
+                    />
+                    <span className="flex min-w-0 flex-col">
+                      <span className={`truncate text-[13px] leading-snug ${selected ? 'font-semibold' : 'font-medium'}`}>
+                        {displayLabel}
+                      </span>
+                      {modelHint && (
+                        <span className="truncate text-[11px] leading-tight text-[var(--ink-muted)]">
+                          {modelHint}
+                        </span>
+                      )}
                     </span>
+                  </span>
+                  {showStatus && (
+                    health.status === 'available' && !health.quotaExhausted ? (
+                      <span
+                        title={badge.label}
+                        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--tone-emerald)]"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <span className={`shrink-0 text-[11px] font-medium ${badge.textClass}`}>
+                        {badge.compactLabel}
+                      </span>
+                    )
                   )}
                 </button>
               );
@@ -159,19 +193,28 @@ export function ProviderListSidebar({
                   data-acp-id={agent.id}
                   data-acp-health={health.status}
                   onClick={() => onSelectProvider(agent.engineType)}
-                  className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-[12px] px-2.5 py-2 text-left text-[13px] transition-all duration-150 cursor-pointer ${
                     selected
-                      ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                      ? 'bg-[var(--surface-elevated)] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)] shadow-[0_1px_3px_var(--shadow-composer-key)]'
                       : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                   }`}
                 >
-                  <span className="min-w-0 truncate">{agent.displayName}</span>
+                  <span className="inline-flex min-w-0 items-center gap-2.5">
+                    <EngineBrandIcon engine={agent.engineType} size={15} className="shrink-0 opacity-80" />
+                    <span className="min-w-0 truncate">{agent.displayName}</span>
+                  </span>
                   {health.status !== 'disabled' && (
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none ${badge.pillClass}`}
-                    >
-                      {badge.compactLabel}
-                    </span>
+                    health.status === 'available' && !health.quotaExhausted ? (
+                      <span
+                        title={badge.label}
+                        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--tone-emerald)]"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <span className={`shrink-0 text-[11px] font-medium ${badge.textClass}`}>
+                        {badge.compactLabel}
+                      </span>
+                    )
                   )}
                 </button>
               );
@@ -183,7 +226,7 @@ export function ProviderListSidebar({
                 aria-selected={isCreatingCustomAcp}
                 data-testid="add-custom-native-agent-btn"
                 onClick={() => onSelectProvider('acp:new')}
-                className={`mt-0.5 flex h-8 w-full items-center gap-1.5 rounded-lg px-2.5 text-left text-[12px] transition-colors cursor-pointer ${
+                className={`mt-0.5 flex h-8 w-full items-center gap-2 rounded-[10px] px-2.5 text-left text-[12px] transition-colors duration-150 cursor-pointer ${
                   isCreatingCustomAcp
                     ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
                     : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
@@ -191,7 +234,7 @@ export function ProviderListSidebar({
               >
                 <Plus size={12} weight="bold" className="shrink-0" aria-hidden="true" />
                 <span className="truncate">
-                  {zh ? '添加自定义智能体' : 'Add custom CLI agent'}
+                  {zh ? '添加自定义智能体' : 'Add custom local agent'}
                 </span>
               </button>
             )}
@@ -200,8 +243,8 @@ export function ProviderListSidebar({
       </div>
 
       {/* Group 2: API Providers */}
-      <div className="flex flex-col gap-0.5" data-testid="provider-group-api">
-        <div className="px-2 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
+      <div className="flex flex-col gap-1" data-testid="provider-group-api">
+        <div className="px-2.5 pb-1 text-[11px] font-medium text-[var(--ink-muted)]">
           {m.settings.providersGroupApi}
         </div>
         {API_PRESETS.map((preset) => {
@@ -215,13 +258,16 @@ export function ProviderListSidebar({
               type="button"
               aria-selected={selected}
               onClick={() => onSelectProvider(preset.id)}
-              className={`flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors cursor-pointer ${
+              className={`flex w-full items-center justify-between gap-2 rounded-[12px] px-2.5 py-2 text-left text-[13px] transition-all duration-150 cursor-pointer ${
                 selected
-                  ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
+                  ? 'bg-[var(--surface-elevated)] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)] shadow-[0_1px_3px_var(--shadow-composer-key)]'
                   : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
               }`}
             >
-              <span className="truncate">{display}</span>
+              <span className="inline-flex min-w-0 items-center gap-2.5">
+                <EngineBrandIcon engine={preset.id} size={15.5} className="shrink-0 opacity-80" />
+                <span className="truncate">{display}</span>
+              </span>
               {visualState !== 'none' && (
                 <span
                   className="fg-dot shrink-0"

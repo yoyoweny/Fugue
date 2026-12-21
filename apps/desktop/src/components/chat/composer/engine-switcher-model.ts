@@ -59,6 +59,9 @@ function normalizeDisplayNameForEngine(
   }
   const clean = rawName?.trim();
   if (clean && !/harness/i.test(clean)) {
+    if (engineType === 'acp:gemini' && /^gemini\s+cli$/i.test(clean)) {
+      return 'Gemini';
+    }
     return clean;
   }
   return formatEngineLabel(engineType, locale);
@@ -122,8 +125,8 @@ export function formatCompactModelLabel(modelId: string): string {
 }
 
 /**
- * Builds left-column Local CLI Agent entries strictly ordered per frozen spec §3.2 & §6:
- * `DSH -> Claude Code -> Codex -> Gemini CLI -> OpenCode -> Custom ACP -> non-duplicate legacy bridges`.
+ * Builds left-column Local Agent entries strictly ordered per frozen spec:
+ * `DSH -> Claude Code -> Codex -> Gemini -> OpenCode -> Custom ACP -> non-duplicate legacy bridges`.
  */
 export function buildOrderedLocalAgentItems(params: {
   locale: EffectiveLocale;

@@ -338,7 +338,7 @@ export async function spawnAndInitializeAcpTransport(options: {
       'initialize',
       {
         protocolVersion: ACP_PROTOCOL_VERSION,
-        clientInfo: { name: 'fugue', version: '0.8.2' },
+        clientInfo: { name: 'fugue', version: '0.8.3' },
         clientCapabilities: {
           fs: { readTextFile: true, writeTextFile: true },
           terminal: false

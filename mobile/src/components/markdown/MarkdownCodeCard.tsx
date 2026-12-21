@@ -87,7 +87,8 @@ function MarkdownCodeCardInner({
         styles.codeBlock,
         {
           backgroundColor: palette.codeSurface,
-          borderColor: palette.hairline
+          borderColor: palette.hairline,
+          borderTopColor: palette.specularTopEdge
         }
       ]}
     >

@@ -96,6 +96,7 @@ export const modelEngineStyles = StyleSheet.create({
   segmentedTrack: {
     flexDirection: 'row',
     borderRadius: STUDIO_METRICS.radiusSm,
+    borderWidth: STUDIO_METRICS.hairlineWidth,
     padding: STUDIO_SPACING.xs,
     gap: STUDIO_SPACING.xs
   },

@@ -330,7 +330,7 @@ export async function executeBridgeRun(
         type: 'run.finished',
         status: 'failed',
         totalUsage: { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
-        error: `Local CLI agent (${engineType}) stream ended unexpectedly without a terminal completion event.`
+        error: `Local agent (${engineType}) stream ended unexpectedly without a terminal completion event.`
       });
     }
     if (retry) {

@@ -4,7 +4,7 @@ import { resolveTopBarCenterViewModel } from '../components/top-bar-model';
 import { resolveMobileStrings } from '../i18n/mobile-i18n';
 import { computeMobileHandoffDisplay } from '../screens/chat/handoff-display';
 import { resolveUnifiedChatStageState } from '../screens/chat/unified-thread-selector';
-import { MobileStore, type MobileChatMessage } from './index';
+import { MobileStore, formatEngineBadgeLabel, type MobileChatMessage } from './index';
 
 const MOCK_CAPS = {
   supportsInteractiveApproval: true,
@@ -14,7 +14,7 @@ const MOCK_CAPS = {
 };
 
 describe('Phase U5 — ACP Switcher Order, Handoff Dividers & Unified Stage Selectors', () => {
-  it('orders Local Agents strictly DSH -> Claude Code -> Codex -> Gemini CLI -> OpenCode, marks 去登录, and drops generic aliases', () => {
+  it('orders Local Agents strictly DSH -> Claude Code -> Codex -> Gemini -> OpenCode, marks 去登录, and drops generic aliases', () => {
     const items = buildMobileAcpEngineItems({
       hostOnline: true,
       activeEngineType: 'acp:claude-code',
@@ -23,6 +23,7 @@ describe('Phase U5 — ACP Switcher Order, Handoff Dividers & Unified Stage Sele
         { id: 'opencode', presetId: 'opencode', displayName: 'OpenCode', engineType: 'acp:opencode', command: 'opencode', args: [], enabled: true, available: true, healthStatus: 'ready', defaultModel: 'opencode', capabilities: MOCK_CAPS },
         { id: 'custom-x', presetId: 'custom', displayName: 'My Custom Agent', engineType: 'acp:custom:x', command: 'custom', args: [], enabled: true, available: true, healthStatus: 'ready', capabilities: MOCK_CAPS },
         { id: 'codex', presetId: 'codex', displayName: 'Codex', engineType: 'acp:codex', command: 'codex', args: [], enabled: true, available: false, healthStatus: 'auth_required', defaultModel: 'codex', capabilities: MOCK_CAPS },
+        { id: 'gemini', presetId: 'gemini', displayName: 'Gemini CLI', engineType: 'acp:gemini', command: 'gemini', args: [], enabled: true, available: true, healthStatus: 'ready', defaultModel: 'gemini-2.5-pro', capabilities: MOCK_CAPS },
         { id: 'dsh', presetId: 'dsh', displayName: 'DSH', engineType: 'acp:dsh', command: 'dsh', args: [], enabled: true, available: true, healthStatus: 'ready', defaultModel: 'deepseek-chat', discoveredModels: [{ modelId: 'deepseek-chat', name: 'DeepSeek V3' }, { modelId: 'deepseek-reasoner', name: 'DeepSeek R1' }], capabilities: MOCK_CAPS },
         { id: 'claude', presetId: 'claude-code', displayName: 'Claude Code', engineType: 'acp:claude-code', command: 'claude', args: [], enabled: true, available: true, healthStatus: 'ready', defaultModel: 'claude', discoveredModels: [{ modelId: 'claude-sonnet-4-5', name: 'Sonnet 4.5' }], capabilities: MOCK_CAPS }
       ]
@@ -37,6 +38,8 @@ describe('Phase U5 — ACP Switcher Order, Handoff Dividers & Unified Stage Sele
       'acp:custom:x'
     ]);
     expect(items[0]?.displayName).toBe('DSH');
+    expect(items[3]?.displayName).toBe('Gemini');
+    expect(formatEngineBadgeLabel('acp:gemini')).toBe('Gemini');
     expect(items[0]?.models.map((m) => m.modelId)).toEqual(['deepseek-chat', 'deepseek-reasoner']);
     expect(items[2]?.authRequired).toBe(true);
     expect(items[2]?.ready).toBe(false);
@@ -129,7 +132,7 @@ describe('Phase U5 — ACP Switcher Order, Handoff Dividers & Unified Stage Sele
       accountDevices: [{ deviceId: 'mac_host', name: 'MacBook Pro', platform: 'macos', isHostNode: false, online: true, lastSeenAt: 5200, activeRunCount: 0, engines: [] }]
     });
 
-    // Gemini CLI compact title format
+    // Gemini compact title format & CLI suffix stripping
     store.updateSnapshot({
       hostDevices: [{ deviceId: 'mac_host', name: 'MacBook Pro', platform: 'macos', isHostNode: true, online: true, lastSeenAt: 5300, activeRunCount: 0, engines: [] }],
       hostWorkspaces: {

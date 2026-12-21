@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { isGenericEngineModelAlias } from '@fugue/client-core';
 import { CaretDown, CaretRight, Laptop } from '@phosphor-icons/react';
+import { EngineBrandIcon } from '../../ui/EngineBrandIcon';
 import type {
   AcpAgentDescriptor,
   AcpSessionHandleState,
@@ -53,6 +54,7 @@ export interface UnifiedEngineSwitcherProps {
   ) => void;
   onEffortChange?: (effort: ReasoningEffortLevel) => void;
   onOpenSettings: () => void;
+  onOpenChange?: (open: boolean) => void;
 }
 
 type LeftHoverKey = Exclude<AgentEngineType, 'native'> | 'native' | 'remote';
@@ -79,10 +81,12 @@ export function UnifiedEngineSwitcher({
   onSelectRemoteTarget,
   onSelectAcpConfigOption,
   onEffortChange,
-  onOpenSettings
+  onOpenSettings,
+  onOpenChange
 }: UnifiedEngineSwitcherProps) {
   const zh = locale === 'zh-CN';
   const [open, setOpen] = useState(false);
+  useEffect(() => { onOpenChange?.(open); }, [onOpenChange, open]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const rightColRef = useRef<HTMLDivElement | null>(null);
@@ -127,7 +131,7 @@ export function UnifiedEngineSwitcher({
       if (typeof window === 'undefined' || !triggerRef.current) return;
       const rect = triggerRef.current.getBoundingClientRect();
       const vw = window.innerWidth;
-      const popoverW = Math.min(388, Math.max(0, vw - 24));
+      const popoverW = Math.min(436, Math.max(0, vw - 24));
       setShiftX(Math.round(Math.min(Math.max(12, rect.left), Math.max(12, vw - popoverW - 12)) - rect.left));
     };
     updatePosition();
@@ -216,22 +220,22 @@ export function UnifiedEngineSwitcher({
         aria-controls={popoverId}
         aria-label={m.composer.modelAndEffort}
         onClick={() => setOpen((prev) => !prev)}
-        className={`inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
+        className={`inline-flex h-7 max-w-[248px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium ring-1 ring-inset transition-colors duration-150 cursor-pointer ${
           open
-            ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
-            : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+            ? 'bg-[var(--surface-active)] text-[var(--ink-primary)] ring-[var(--accent-focus-ring)]'
+            : 'bg-[var(--surface-field)] text-[var(--ink-primary)] ring-[var(--edge-whisper)] hover:bg-[var(--surface-field-nested)]'
         }`}
       >
-        {triggerMeta.isLocalReady && (
-          <span
-            aria-hidden="true"
-            className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
-              triggerMeta.quotaExhausted ? 'bg-[var(--tone-amber)]' : 'bg-[var(--tone-emerald)]'
-            }`}
-          />
-        )}
+        <EngineBrandIcon
+          engine={activeRemoteTarget?.engineType ?? effectiveEngineType}
+          size={13.5}
+          className="shrink-0 text-[var(--ink-primary)]"
+        />
         <span className="truncate">{triggerMeta.label}</span>
-        <CaretDown size={11} weight="bold" className="shrink-0 opacity-70" aria-hidden="true" />
+        {triggerMeta.isLocalReady && triggerMeta.quotaExhausted && (
+          <span aria-hidden="true" className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--tone-amber)]" />
+        )}
+        <CaretDown size={11} weight="bold" className="shrink-0 opacity-65" aria-hidden="true" />
       </button>
 
       {open && (
@@ -241,13 +245,13 @@ export function UnifiedEngineSwitcher({
           aria-label={m.composer.modelAndEffort}
           data-testid="unified-engine-switcher-popover"
           style={shiftX !== 0 ? { left: `${shiftX}px` } : undefined}
-          className="fg-popover-menu absolute bottom-[calc(100%+8px)] left-0 z-40 grid w-[min(388px,calc(100vw-24px))] max-w-[calc(100vw-24px)] grid-cols-[minmax(136px,168px)_minmax(0,1fr)] overflow-hidden rounded-[12px] bg-[var(--surface-elevated)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-composer)]"
+          className="fg-popover-menu absolute bottom-[calc(100%+10px)] left-0 z-40 grid w-[min(436px,calc(100vw-24px))] max-w-[calc(100vw-24px)] grid-cols-[minmax(148px,176px)_minmax(0,1fr)] overflow-hidden rounded-[18px] bg-[var(--surface-elevated)] shadow-[var(--shadow-popover)]"
         >
-          {/* Left Column (168px): Pinned Local CLI Agents + Direct Models below */}
+          {/* Left Column: Pinned Local Agents + Direct Models below */}
           <div
             data-testid="engine-switcher-left-col"
             onKeyDown={handleLeftKeyDown}
-            className="flex max-h-[340px] flex-col overflow-y-auto border-r border-[var(--edge-whisper)] p-1.5"
+            className="flex max-h-[348px] flex-col overflow-y-auto border-r border-[var(--edge-whisper)] p-2"
           >
             <div className="px-2 pt-1 pb-1 text-[10.5px] font-medium text-[var(--ink-muted)] select-none">
               {m.composer.engineGroupLocalAcp}
@@ -283,7 +287,7 @@ export function UnifiedEngineSwitcher({
                     onSelectEngineModel(agent.key, preserved || agent.defaultModel || agent.key);
                     setOpen(false);
                   }}
-                  className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[7px] px-2 text-left text-[12px] transition-colors cursor-pointer ${
+                  className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[10px] px-2 text-left text-[12.5px] transition-colors duration-150 cursor-pointer ${
                     isPreviewed || isSelected
                       ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
                       : agent.ready
@@ -291,7 +295,10 @@ export function UnifiedEngineSwitcher({
                         : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)]'
                   }`}
                 >
-                  <span className="min-w-0 truncate">{agent.displayName}</span>
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <EngineBrandIcon engine={agent.key} size={14.5} className="shrink-0 opacity-85" />
+                    <span className="min-w-0 truncate">{agent.displayName}</span>
+                  </span>
                   <span className="flex shrink-0 items-center gap-1">
                     {agent.ready ? (
                       <span
@@ -328,13 +335,16 @@ export function UnifiedEngineSwitcher({
                   onSelectEngineModel('native', targetDirect.modelId);
                 }
               }}
-              className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[7px] px-2 text-left text-[12px] transition-colors cursor-pointer ${
+              className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[10px] px-2 text-left text-[12.5px] transition-colors duration-150 cursor-pointer ${
                 hoveredKey === 'native' || (!activeRemoteTarget && effectiveEngineType === 'native')
                   ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
                   : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
               }`}
             >
-              <span className="min-w-0 truncate">{m.composer.engineGroupDirectApi}</span>
+              <span className="inline-flex min-w-0 items-center gap-2">
+                <EngineBrandIcon kind="direct" size={14.5} className="shrink-0 opacity-80" />
+                <span className="min-w-0 truncate">{m.composer.engineGroupDirectApi}</span>
+              </span>
               <span className="flex shrink-0 items-center gap-1 text-[11px] text-[var(--ink-muted)]">
                 {enabledModels.length > 0 && <span>{enabledModels.length}</span>}
                 <CaretRight size={10} weight="bold" className="opacity-45" aria-hidden="true" />

@@ -4,7 +4,7 @@ import type { AgentEngineType, ReasoningEffortLevel } from '../../core';
 import type { MobileStrings } from '../../i18n/mobile-i18n';
 import { STUDIO_METRICS, STUDIO_SPACING, type StudioPalette } from '../../theme/monochrome-studio';
 import { triggerSelectionHaptic } from '../../utils/native-bridge';
-import { CheckIcon, ChevronDownIcon, ChevronRightIcon, TerminalIcon } from '../MobileIcons';
+import { CheckIcon, ChevronDownIcon, ChevronRightIcon, EngineBrandIcon } from '../MobileIcons';
 import type { MobileAcpEngineItem } from './acp-switcher-model';
 
 export interface LocalAgentAccordionListProps {
@@ -100,7 +100,18 @@ export function LocalAgentAccordionList({
                 }
               ]}
             >
-              <TerminalIcon size={16} color={isCurrent ? palette.inkPrimary : palette.inkSecondary} />
+              <View
+                style={[
+                  styles.iconTile,
+                  { backgroundColor: isCurrent ? palette.accentSoft : palette.field }
+                ]}
+              >
+                <EngineBrandIcon
+                  engineType={agent.engineType}
+                  size={16}
+                  color={isCurrent ? palette.accentTint : palette.inkSecondary}
+                />
+              </View>
               <View style={styles.textCol}>
                 <Text numberOfLines={1} style={[styles.agentTitle, { color: palette.inkPrimary, fontWeight: isCurrent ? '600' : '500' }]}>
                   {agent.displayName}
@@ -124,7 +135,7 @@ export function LocalAgentAccordionList({
                 </Text>
               ) : (
                 <View style={styles.trailingIcons}>
-                  {isCurrent ? <CheckIcon size={16} color={palette.emerald} /> : null}
+                  {isCurrent ? <CheckIcon size={16} color={palette.accentTint} /> : null}
                   {agent.models.length > 0 ? (
                     isExpanded ? <ChevronDownIcon size={14} color={palette.inkMuted} /> : <ChevronRightIcon size={14} color={palette.inkMuted} />
                   ) : null}
@@ -175,9 +186,24 @@ export function LocalAgentAccordionList({
                           triggerSelectionHaptic(hapticsEnabled);
                           onSelectAgentAndModel(agent, isCurrent && activeModelId ? activeModelId : agent.defaultModel, eff);
                         }}
-                        style={[styles.effortPill, { backgroundColor: selected ? palette.ctaBg : palette.field }]}
+                        style={[
+                          styles.effortPill,
+                          {
+                            backgroundColor: selected ? palette.accentSoft : palette.field,
+                            borderWidth: 1,
+                            borderColor: selected
+                              ? (palette.isDark ? 'rgba(223, 142, 98, 0.42)' : 'rgba(178, 82, 43, 0.30)')
+                              : 'transparent'
+                          }
+                        ]}
                       >
-                        <Text maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier} style={[styles.effortPillText, { color: selected ? palette.ctaFg : palette.inkSecondary }]}>
+                        <Text
+                          maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                          style={[
+                            styles.effortPillText,
+                            { color: selected ? palette.accentTint : palette.inkSecondary }
+                          ]}
+                        >
                           {effortLabel(eff, t)}
                         </Text>
                       </Pressable>
@@ -206,6 +232,13 @@ const styles = StyleSheet.create({
   row: {
     flexDirection: 'row', alignItems: 'center', minHeight: 46,
     paddingHorizontal: STUDIO_SPACING.lg, gap: STUDIO_SPACING.md
+  },
+  iconTile: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center'
   },
   agentGroup: { borderRadius: STUDIO_METRICS.radiusSm, overflow: 'hidden' },
   textCol: { flex: 1, minWidth: 0, gap: 1 },

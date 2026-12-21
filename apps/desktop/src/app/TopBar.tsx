@@ -157,8 +157,8 @@ export function TopBar({
     >
       <div className="pointer-events-none flex min-w-0 items-center gap-2.5">
         {activeAgent ? (
-          <div className="flex min-w-0 items-center gap-2">
-            <h1 className="min-w-[96px] truncate text-[14px] font-semibold tracking-[-0.012em] text-[var(--ink-primary)]">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <h1 className="font-editorial min-w-[96px] truncate text-[16px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)]">
               {activeAgent.displayName}
             </h1>
             {isStandaloneActive ? (
@@ -168,7 +168,7 @@ export function TopBar({
             ) : (
               <span
                 data-testid="topbar-project-chip"
-                className={`hidden sm:inline-flex shrink-0 items-center gap-1.5 rounded-md bg-[var(--surface-field)] px-2 py-0.5 text-[11.5px] text-[var(--ink-secondary)] ${
+                className={`hidden sm:inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--surface-rail)] px-2.5 py-0.5 text-[11.5px] text-[var(--ink-secondary)] ring-1 ring-inset ring-[var(--edge-whisper)] ${
                   showRightWorkbench ? 'max-w-[260px]' : 'max-w-[380px]'
                 }`}
               >
@@ -275,7 +275,7 @@ export function TopBar({
             data-testid="topbar-workbench-toggle"
             title={`${!isStandaloneActive ? m.rightPanel.workbenchToggle : m.rightPanel.panelToggle} (${modKey}I)`}
             onClick={onToggleWorkbench}
-            className={`inline-flex h-7 items-center gap-2 rounded-lg px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
+            className={`inline-flex h-7 items-center gap-2 rounded-full px-3 text-[12px] font-medium ring-1 ring-inset ring-[var(--edge-whisper)] transition-colors duration-150 cursor-pointer ${
               showRightWorkbench
                 ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
                 : 'bg-[var(--surface-rail)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'

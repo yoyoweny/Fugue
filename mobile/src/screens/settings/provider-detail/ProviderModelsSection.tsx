@@ -185,9 +185,10 @@ export function ProviderModelsSection({
                         onToggleModel(model.modelId, nextEnabled)
                       }
                       trackColor={{
-                        false: palette.field,
-                        true: palette.accentTint
+                        false: palette.settingsCard,
+                        true: palette.ctaBg
                       }}
+                      thumbColor="#FFFFFF"
                     />
                   </View>
                 </React.Fragment>

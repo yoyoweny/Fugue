@@ -38,6 +38,7 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
     acpAgents,
     acpHealthById,
     acpScanning = false,
+    hideInlineScanButton = false,
     onScanLocalAcpAgents,
     generalPreferences,
     onUpdateGeneralPreferences,
@@ -197,6 +198,7 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
   };
   const m = getMessages(locale);
   const autoProbeOnBoot = generalPreferences?.autoProbeLocalAcpOnBoot === true;
+  const shareCrossEngineMemory = generalPreferences?.shareCrossEngineMemory !== false;
 
   return (
     <div className="flex flex-col gap-5" data-testid="providers-settings-panel">
@@ -210,45 +212,22 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
         />
       )}
 
-      {/* Flat Option B Auto-Refresh Toggle + Instant Local Scan Strip (zero nested cards) */}
-      <div
-        data-testid="acp-auto-probe-bar"
-        className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--edge-whisper)] pb-4"
-      >
-        <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-medium text-[var(--ink-primary)]">
-            {m.settings.autoProbeOnBootLabel}
-          </div>
-          <p className="mt-0.5 text-[12px] text-[var(--ink-muted)]">
-            {m.settings.autoProbeOnBootDesc}
-          </p>
+      {onScanLocalAcpAgents && !hideInlineScanButton && (
+        <div className="flex items-center justify-end border-b border-[var(--edge-whisper)] pb-3.5">
+          <button
+            type="button"
+            data-testid="settings-scan-local-agents-btn"
+            disabled={acpScanning}
+            onClick={() => runSafe(() => onScanLocalAcpAgents())}
+            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-elevated)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[0_1px_2px_var(--shadow-composer-key)] hover:bg-[var(--surface-field)] disabled:opacity-50 transition-colors duration-150 cursor-pointer"
+          >
+            <ArrowsClockwise size={13} weight="regular" className={acpScanning ? 'animate-spin' : ''} aria-hidden="true" />
+            <span>{acpScanning ? m.settings.detecting : m.settings.scanLocalAgentsNow}</span>
+          </button>
         </div>
-        <div className="flex shrink-0 items-center gap-3">
-          {onScanLocalAcpAgents && (
-            <button
-              type="button"
-              data-testid="settings-scan-local-agents-btn"
-              disabled={acpScanning}
-              onClick={() => runSafe(() => onScanLocalAcpAgents())}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              <ArrowsClockwise size={13} weight="regular" className={acpScanning ? 'animate-spin' : ''} aria-hidden="true" />
-              <span>{acpScanning ? m.settings.detecting : m.settings.scanLocalAgentsNow}</span>
-            </button>
-          )}
-          <Switch
-            testId="toggle-auto-probe-acp-boot"
-            checked={autoProbeOnBoot}
-            disabled={!onUpdateGeneralPreferences}
-            onCheckedChange={(checked) =>
-              runSafe(() => onUpdateGeneralPreferences?.({ autoProbeLocalAcpOnBoot: checked }))
-            }
-            ariaLabel={m.settings.autoProbeOnBootLabel}
-          />
-        </div>
-      </div>
+      )}
 
-      <div className="grid grid-cols-[192px_minmax(0,1fr)] items-start gap-6">
+      <div className="grid grid-cols-[224px_minmax(0,1fr)] items-start gap-7">
         <ProviderListSidebar
           locale={locale}
           selectedProvider={normalizedSelected}
@@ -263,7 +242,7 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
           onSelectProvider={selectProviderTab}
         />
 
-        <div className="flex min-w-0 flex-col gap-9">
+        <div className="flex min-w-0 flex-col gap-7 border-l border-[var(--edge-whisper)] pl-7">
           {activePreset && (
             <ApiProviderDetail
               locale={locale}
@@ -391,6 +370,52 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
               onConfigure={acpCtrl.handleConfigureBridge}
             />
           )}
+
+          {/* Clean Hairline-Separated Local Agent Preferences (replicates Warm Atelier Settings) */}
+          <div
+            data-testid="acp-auto-probe-bar"
+            className="flex flex-col divide-y divide-[var(--edge-whisper)] border-t border-[var(--edge-whisper)]"
+          >
+            <div className="flex items-center justify-between gap-4 py-4">
+              <div className="min-w-0 flex-1">
+                <div className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                  {m.settings.autoProbeOnBootLabel}
+                </div>
+                <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                  {m.settings.autoProbeOnBootDesc}
+                </p>
+              </div>
+              <Switch
+                testId="toggle-auto-probe-acp-boot"
+                checked={autoProbeOnBoot}
+                disabled={!onUpdateGeneralPreferences}
+                onCheckedChange={(checked) =>
+                  runSafe(() => onUpdateGeneralPreferences?.({ autoProbeLocalAcpOnBoot: checked }))
+                }
+                ariaLabel={m.settings.autoProbeOnBootLabel}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-4 py-4">
+              <div className="min-w-0 flex-1">
+                <div className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+                  {m.settings.shareCrossEngineMemoryLabel}
+                </div>
+                <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                  {m.settings.shareCrossEngineMemoryDesc}
+                </p>
+              </div>
+              <Switch
+                testId="toggle-share-cross-engine-memory"
+                checked={shareCrossEngineMemory}
+                disabled={!onUpdateGeneralPreferences}
+                onCheckedChange={(checked) =>
+                  runSafe(() => onUpdateGeneralPreferences?.({ shareCrossEngineMemory: checked }))
+                }
+                ariaLabel={m.settings.shareCrossEngineMemoryLabel}
+              />
+            </div>
+          </div>
         </div>
       </div>
     </div>

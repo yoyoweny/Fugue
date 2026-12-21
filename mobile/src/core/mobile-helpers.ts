@@ -18,7 +18,7 @@ export function formatEngineBadgeLabel(engineType: AgentEngineType): string {
     case 'bridge:codex':
       return 'Codex';
     case 'acp:gemini':
-      return 'Gemini CLI';
+      return 'Gemini';
     case 'acp:dsh':
       return 'DSH';
     case 'acp:opencode':

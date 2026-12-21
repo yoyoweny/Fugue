@@ -14,12 +14,15 @@ export interface StudioPalette {
   field: string;
   userBubble: string;
   codeSurface: string;
+  inlineCodeBg: string;
+  inlineCodeInk: string;
   settingsBg: string;
   settingsCard: string;
   settingsCardBg: string;
   pressed: string;
   hairline: string;
   hairlineStrong: string;
+  specularTopEdge: string;
   inkPrimary: string;
   inkSecondary: string;
   inkMuted: string;
@@ -93,6 +96,18 @@ export const STUDIO_METRICS = {
     shadowRadius: 16,
     elevation: 3
   },
+  composerShadowDark: {
+    shadowColor: '#0A0908',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.34,
+    shadowRadius: 20,
+    elevation: 5
+  },
+  serifFont: Platform.select({
+    ios: 'Georgia',
+    android: 'serif',
+    default: 'serif'
+  }),
   drawerSpring: {
     damping: 26,
     stiffness: 280,
@@ -146,11 +161,11 @@ export function resolveTypographyScale(
     compactMode,
     scaleFactor,
     bodySize: isLarge ? 17 : 15.5,
-    bodyLineHeight: isLarge ? 27 : 24.5,
-    userBodyLineHeight: isLarge ? 24 : 22,
+    bodyLineHeight: isLarge ? 27.5 : 25.5,
+    userBodyLineHeight: isLarge ? 24.5 : 22.5,
     codeSize: isLarge ? 13.5 : 12.5,
     codeLineHeight: isLarge ? 21 : 19,
-    inlineCodeSize: isLarge ? 14.5 : 13.5,
+    inlineCodeSize: isLarge ? 13.8 : 12.6,
     h1Size: isLarge ? 22 : 20,
     h1LineHeight: isLarge ? 29 : 26,
     h2Size: isLarge ? 19 : 17.5,

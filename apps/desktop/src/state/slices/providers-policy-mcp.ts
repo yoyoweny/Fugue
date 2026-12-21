@@ -154,7 +154,7 @@ export async function exportRedactedDiagnosticsBundle(
   const enabled = state.generalPreferences.anonymousDiagnosticsEnabled ?? true;
 
   const built = buildRedactedDiagnosticBundle({
-    appVersion: state.updateState.currentVersion || '0.8.2',
+    appVersion: state.updateState.currentVersion || '0.8.3',
     runtime: 'desktop',
     platform: typeof navigator !== 'undefined' ? navigator.platform || 'unknown' : 'unknown',
     arch: 'unknown',

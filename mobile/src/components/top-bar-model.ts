@@ -9,6 +9,7 @@ import {
 
 export interface TopBarCenterViewModel {
   primaryTitle: string;
+  activeEngineType: MessageOriginEngineType | AgentEngineType;
   showChevron: boolean;
   statusLineText: string | null;
   statusDotColorKey: 'emerald' | 'amber' | 'muted' | 'accent';
@@ -40,7 +41,9 @@ export function formatTopBarEngineModelTitle(
       ? zh ? '随身直连' : 'Pocket Direct'
       : engineType === 'native'
         ? zh ? '电脑直连' : 'Fugue Native'
-        : getEngineDisplayName(engineType);
+        : engineType === 'acp:gemini'
+          ? 'Gemini'
+          : getEngineDisplayName(engineType).replace(/\s+CLI$/i, '');
   const rawModel = rawModelId?.trim() || fallbackDisplayName?.trim();
   if (engineType === 'direct' || engineType === 'native') {
     const short = shortModelForTopBar(rawModel || 'deepseek-reasoner');
@@ -103,6 +106,7 @@ export function resolveTopBarCenterViewModel(
     (isPocket && Boolean(activeStandalone?.boundHostId)) || (!isPocket && !isOnline && hasAnyDirectKey);
 
   let primaryTitle = 'Fugue';
+  let activeEngineType: MessageOriginEngineType | AgentEngineType = 'direct';
   let showChevron = !isUnconfigured;
   let statusLineText: string | null = null;
   let statusDotColorKey: TopBarCenterViewModel['statusDotColorKey'] = 'emerald';
@@ -121,9 +125,11 @@ export function resolveTopBarCenterViewModel(
 
   if (isUnconfigured) {
     primaryTitle = 'Fugue';
+    activeEngineType = 'direct';
     showChevron = false;
   } else if (!isPocket && isOnline) {
     const engineType = activeRemoteAgent?.engineType ?? 'native';
+    activeEngineType = engineType;
     const rawModelId = activeRemoteAgent?.modelId;
     const matchedDirect = engineType === 'native' ? snapshot.directModels.find((m) => m.modelId === rawModelId) : undefined;
     primaryTitle = formatTopBarEngineModelTitle(
@@ -152,6 +158,7 @@ export function resolveTopBarCenterViewModel(
     }
   } else if (isBoundFallbackPocket) {
     primaryTitle = directDisplayTitle;
+    activeEngineType = 'direct';
     const isReconnecting = !isPocket && !lanRecord && (snapshot.relayState === 'connecting' || snapshot.relayState === 'reconnecting');
     if (remoteGenerating) {
       statusDotColorKey = 'accent';
@@ -171,6 +178,7 @@ export function resolveTopBarCenterViewModel(
     }
   } else if (!isPocket) {
     const engineType = activeRemoteAgent?.engineType ?? 'native';
+    activeEngineType = engineType;
     const rawModelId = activeRemoteAgent?.modelId;
     const matchedDirect = engineType === 'native' ? snapshot.directModels.find((m) => m.modelId === rawModelId) : undefined;
     primaryTitle = formatTopBarEngineModelTitle(
@@ -194,6 +202,7 @@ export function resolveTopBarCenterViewModel(
     }
     const standaloneEngine: MessageOriginEngineType =
       lastAssistantOrigin ?? activeStandalone?.engineType ?? 'direct';
+    activeEngineType = standaloneEngine;
     primaryTitle = formatTopBarEngineModelTitle(
       standaloneEngine,
       activeStandalone?.modelId,
@@ -216,6 +225,7 @@ export function resolveTopBarCenterViewModel(
 
   return {
     primaryTitle,
+    activeEngineType,
     showChevron,
     statusLineText,
     statusDotColorKey,

@@ -23,7 +23,7 @@ export const DEFAULT_CLOUD_SERVER_URL: string =
     .trim()
     .replace(/\/+$/, '') || PLACEHOLDER_CLOUD_SERVER_URL;
 export const GENERAL_WORKSPACE_PROJECT_ID = 'proj-general';
-export const MOBILE_APP_VERSION = '0.8.2';
+export const MOBILE_APP_VERSION = '0.8.3';
 export const MAX_DIAGNOSTIC_LOG_ENTRIES = 100;
 
 export type ThemeTint = 'graphite' | 'mist' | 'paper' | 'oled';

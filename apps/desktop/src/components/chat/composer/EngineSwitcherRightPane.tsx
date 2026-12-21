@@ -1,6 +1,7 @@
 import type { KeyboardEvent, RefObject } from 'react';
 import { isGenericEngineModelAlias } from '@fugue/client-core';
 import { Check } from '@phosphor-icons/react';
+import { EngineBrandIcon } from '../../ui/EngineBrandIcon';
 import type { AgentEngineType, ReasoningEffortLevel } from '@fugue/protocol';
 import { formatEffortLabel, type EffectiveLocale, type Messages } from '../../../i18n';
 import { BUILT_IN_ACP_PRESETS } from '../../settings/shared';
@@ -81,6 +82,12 @@ export function EngineSwitcherRightPane({
   );
   const isThinkingOption = (opt: { id: string; category?: string }) =>
     opt.category === 'thought_level' || /thought|reason|effort/i.test(opt.id);
+  const formatCompactEffortPill = (level: ReasoningEffortLevel): string => {
+    if (level !== 'default') return formatEffortLabel(level, locale);
+    const def = thinkingCapability.defaultEffort;
+    if (!def) return zh ? '默认' : 'Auto';
+    return zh ? `默认(${formatEffortLabel(def, locale)})` : `Auto (${formatEffortLabel(def, locale)})`;
+  };
   const visibleConfigOptions = previewLocalAgent
     ? previewLocalAgent.configOptions.filter((opt) => !isThinkingOption(opt) || hasConcreteSelectedModel)
     : [];
@@ -91,16 +98,17 @@ export function EngineSwitcherRightPane({
       ref={paneRef}
       data-testid="engine-switcher-right-col"
       onKeyDown={onKeyDown}
-      className="flex max-h-[340px] flex-col overflow-y-auto p-1.5"
+      className="flex max-h-[348px] flex-col overflow-y-auto p-2"
     >
       {previewLocalAgent ? (
         <>
-          <div className="flex items-center justify-between gap-2 px-2 pt-1 pb-1.5">
-            <span className="truncate text-[11.5px] font-semibold text-[var(--ink-primary)]">
-              {previewLocalAgent.displayName}
+          <div className="flex items-center justify-between gap-2 px-2 pt-1 pb-2">
+            <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-[12px] font-semibold text-[var(--ink-primary)]">
+              <EngineBrandIcon engine={previewLocalAgent.key} size={14} className="shrink-0" />
+              <span className="truncate">{previewLocalAgent.displayName}</span>
             </span>
             <span
-              className={`shrink-0 text-[10.5px] font-medium ${
+              className={`inline-flex shrink-0 items-center gap-1 text-[11px] font-medium ${
                 previewLocalAgent.ready
                   ? 'text-[var(--tone-emerald)]'
                   : previewLocalAgent.status === 'auth_required'
@@ -108,13 +116,18 @@ export function EngineSwitcherRightPane({
                     : 'text-[var(--ink-muted)]'
               }`}
             >
-              {previewLocalAgent.ready
-                ? m.common.ready
-                : previewLocalAgent.status === 'auth_required'
-                  ? zh
-                    ? '需登录'
-                    : 'Sign in'
-                  : m.common.disabled}
+              {previewLocalAgent.ready && (
+                <span aria-hidden="true" className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--tone-emerald)]" />
+              )}
+              <span>
+                {previewLocalAgent.ready
+                  ? m.common.ready
+                  : previewLocalAgent.status === 'auth_required'
+                    ? zh
+                      ? '需登录'
+                      : 'Sign in'
+                    : m.common.disabled}
+              </span>
             </span>
           </div>
 
@@ -157,7 +170,7 @@ export function EngineSwitcherRightPane({
                           onSelectEngineModel(previewLocalAgent.key, modelItem.modelId);
                           onClose();
                         }}
-                        className={`flex h-7 w-full items-center justify-between gap-2 rounded-[7px] px-2 text-left text-[12px] transition-colors cursor-pointer ${
+                        className={`flex h-8 w-full items-center justify-between gap-2 rounded-[10px] px-2.5 text-left text-[12.5px] transition-colors duration-150 cursor-pointer ${
                           isCurrent
                             ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
                             : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
@@ -165,7 +178,7 @@ export function EngineSwitcherRightPane({
                       >
                         <span className="min-w-0 truncate">{modelItem.name}</span>
                         {isCurrent && (
-                          <Check size={12} weight="bold" className="shrink-0 text-[var(--ink-primary)]" aria-hidden="true" />
+                          <Check size={12.5} weight="bold" className="shrink-0 text-[var(--accent-ink)]" aria-hidden="true" />
                         )}
                       </button>
                     );
@@ -222,10 +235,10 @@ export function EngineSwitcherRightPane({
                                   data-testid={`switcher-config-${opt.id}-${choice.value}`}
                                   aria-pressed={active}
                                   onClick={() => onSelectAcpConfigOption?.(previewLocalAgent.key, opt.id, choice.value, opt.category, targetModelId)}
-                                  className={`rounded-md px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                                  className={`rounded-[8px] px-2.5 py-1 text-[11.5px] transition-colors duration-150 cursor-pointer ${
                                     active
-                                      ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
-                                      : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                                      ? 'bg-[var(--accent)] font-medium text-[var(--accent-contrast)]'
+                                      : 'bg-[var(--surface-field)] text-[var(--ink-secondary)] hover:bg-[var(--surface-field-nested)] hover:text-[var(--ink-primary)]'
                                   }`}
                                 >
                                   {choice.name}
@@ -258,13 +271,13 @@ export function EngineSwitcherRightPane({
                               data-testid={`switcher-effort-${level}`}
                               aria-pressed={active}
                               onClick={() => onEffortChange(level)}
-                              className={`rounded-md px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                              className={`rounded-[8px] px-2 py-1 text-[11px] whitespace-nowrap transition-colors duration-150 cursor-pointer ${
                                 active
-                                  ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
-                                  : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                                  ? 'bg-[var(--accent)] font-medium text-[var(--accent-contrast)]'
+                                  : 'bg-[var(--surface-field)] text-[var(--ink-secondary)] hover:bg-[var(--surface-field-nested)] hover:text-[var(--ink-primary)]'
                               }`}
                             >
-                              {formatEffortLabel(level, locale, level === 'default' ? thinkingCapability.defaultEffort : undefined)}
+                              {formatCompactEffortPill(level)}
                             </button>
                           );
                         })}
@@ -339,14 +352,14 @@ export function EngineSwitcherRightPane({
                           onSelectEngineModel('native', item.modelId);
                           onClose();
                         }}
-                        className={`flex h-7 w-full items-center justify-between gap-2 rounded-[7px] px-2 text-left text-[12px] transition-colors cursor-pointer ${
+                        className={`flex h-8 w-full items-center justify-between gap-2 rounded-[10px] px-2.5 text-left text-[12.5px] transition-colors duration-150 cursor-pointer ${
                           isCurrent
                             ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
                             : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                         }`}
                       >
                         <span className="min-w-0 truncate">{item.displayName}</span>
-                        {isCurrent && <Check size={12} weight="bold" className="shrink-0" aria-hidden="true" />}
+                        {isCurrent && <Check size={12.5} weight="bold" className="shrink-0 text-[var(--accent-ink)]" aria-hidden="true" />}
                       </button>
                     );
                   })}
@@ -375,13 +388,13 @@ export function EngineSwitcherRightPane({
                           data-testid={`switcher-effort-${level}`}
                           aria-pressed={active}
                           onClick={() => onEffortChange(level)}
-                          className={`rounded-md px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                          className={`rounded-[8px] px-2 py-1 text-[11px] whitespace-nowrap transition-colors duration-150 cursor-pointer ${
                             active
-                              ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
-                              : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                              ? 'bg-[var(--accent)] font-medium text-[var(--accent-contrast)]'
+                              : 'bg-[var(--surface-field)] text-[var(--ink-secondary)] hover:bg-[var(--surface-field-nested)] hover:text-[var(--ink-primary)]'
                           }`}
                         >
-                          {formatEffortLabel(level, locale, level === 'default' ? thinkingCapability.defaultEffort : undefined)}
+                          {formatCompactEffortPill(level)}
                         </button>
                       );
                     })}

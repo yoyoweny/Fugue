@@ -1,5 +1,7 @@
 import { CaretRight } from '@phosphor-icons/react';
+import type { ProviderModelConfigItem } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../../i18n';
+import { SelectMenu } from '../../ui/SelectMenu';
 import { INPUT_FIELD_CLASS } from '../shared';
 
 export interface AcpAdvancedCommandSectionProps {
@@ -12,6 +14,8 @@ export interface AcpAdvancedCommandSectionProps {
   commandValue: string;
   argsValue: string;
   modelValue: string;
+  fallbackValue?: string;
+  enabledNativeModels?: readonly ProviderModelConfigItem[];
   advancedOpen: boolean;
   busy: boolean;
   canConfigure: boolean;
@@ -19,11 +23,12 @@ export interface AcpAdvancedCommandSectionProps {
   onChangeCommand: (value: string) => void;
   onChangeArgs: (value: string) => void;
   onChangeModel: (value: string) => void;
+  onChangeFallback?: (value: string) => void;
   onToggleAdvanced: (open: boolean) => void;
   onConfigure: (
     nextEnabled: boolean,
     probeNow: boolean,
-    extra?: { fallbackModelOverride?: string; resetCommandDefaults?: boolean }
+    extra?: { defaultModelOverride?: string; fallbackModelOverride?: string; resetCommandDefaults?: boolean }
   ) => Promise<void>;
 }
 
@@ -37,6 +42,8 @@ export function AcpAdvancedCommandSection({
   commandValue,
   argsValue,
   modelValue,
+  fallbackValue = '',
+  enabledNativeModels = [],
   advancedOpen,
   busy,
   canConfigure,
@@ -44,6 +51,7 @@ export function AcpAdvancedCommandSection({
   onChangeCommand,
   onChangeArgs,
   onChangeModel,
+  onChangeFallback,
   onToggleAdvanced,
   onConfigure
 }: AcpAdvancedCommandSectionProps) {
@@ -118,10 +126,36 @@ export function AcpAdvancedCommandSection({
             autoComplete="off"
             value={modelValue}
             onChange={(e) => onChangeModel(e.target.value)}
-            placeholder={zh ? '留空使用引擎默认模型' : 'Leave blank for CLI default'}
+            placeholder={zh ? '留空使用引擎默认模型' : 'Leave blank for agent default'}
             className={`w-full px-3 py-2 font-mono text-[12.5px] ${INPUT_FIELD_CLASS}`}
           />
         </div>
+
+        {onChangeFallback && (
+          <div className="flex flex-col gap-1.5">
+            <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+              {m.settings.bridgeFallbackLabel}
+            </label>
+            <SelectMenu
+              ariaLabel={m.settings.bridgeFallbackLabel}
+              value={fallbackValue}
+              options={[
+                { value: '', label: m.settings.clearFallback },
+                ...enabledNativeModels.map((item) => ({
+                  value: item.modelId,
+                  label: item.displayName,
+                  description: item.modelId
+                }))
+              ]}
+              onChange={(nextBackup) => {
+                onChangeFallback(nextBackup);
+                if (enabled && canConfigure) {
+                  void onConfigure(true, false, { fallbackModelOverride: nextBackup });
+                }
+              }}
+            />
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           {!isCustom ? (

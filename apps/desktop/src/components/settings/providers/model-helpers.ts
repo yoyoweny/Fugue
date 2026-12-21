@@ -214,6 +214,7 @@ export function buildAcpConfigureParams(options: {
   drafts: AcpDraftValues;
   enabled: boolean;
   probeNow: boolean;
+  defaultModelOverride?: string;
   fallbackModelOverride?: string;
   resetCommandDefaults?: boolean;
 }): AcpConfigureAgentRpcParams {
@@ -227,6 +228,7 @@ export function buildAcpConfigureParams(options: {
     drafts,
     enabled,
     probeNow,
+    defaultModelOverride,
     fallbackModelOverride,
     resetCommandDefaults
   } = options;
@@ -240,8 +242,13 @@ export function buildAcpConfigureParams(options: {
       ? splitCommandArgs(drafts.argsDraft)
       : [...(descriptor?.args ?? defaultArgs)];
   const nameVal = (drafts.nameDraft ?? descriptor?.displayName ?? fallbackDisplayName).trim();
-  const hasModelDraft = drafts.modelDraft !== undefined;
-  const modelVal = hasModelDraft ? drafts.modelDraft : descriptor?.defaultModel;
+  const hasModelDraft = defaultModelOverride !== undefined || drafts.modelDraft !== undefined;
+  const modelVal =
+    defaultModelOverride !== undefined
+      ? defaultModelOverride
+      : drafts.modelDraft !== undefined
+        ? drafts.modelDraft
+        : descriptor?.defaultModel;
   const fallbackVal =
     fallbackModelOverride !== undefined
       ? fallbackModelOverride

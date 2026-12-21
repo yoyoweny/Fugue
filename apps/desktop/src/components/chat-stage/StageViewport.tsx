@@ -162,7 +162,7 @@ export function StageViewport(props: StageViewportProps) {
             <div ref={scrollEndRef} data-chat-scroll-end="true" aria-hidden="true" className="h-px w-full" />
           </>
         ) : (
-          <div className="mx-auto max-w-[740px]">
+          <div className="mx-auto max-w-[680px]">
             <VirtualMessageList
               conversationKey={activeAgent?.agentId ?? composerKey}
               messages={messages}

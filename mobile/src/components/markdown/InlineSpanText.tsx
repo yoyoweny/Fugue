@@ -97,10 +97,11 @@ export function renderInlineSpanNodes(
             style={[
               styles.inlineCode,
               {
-                backgroundColor: palette.codeSurface,
-                color: palette.inkPrimary,
+                backgroundColor: palette.inlineCodeBg,
+                color: palette.inlineCodeInk,
                 fontFamily: STUDIO_METRICS.monoFont,
-                fontSize: typography.inlineCodeSize
+                fontSize: typography.inlineCodeSize,
+                lineHeight: typography.bodyLineHeight
               }
             ]}
           >
@@ -136,10 +137,11 @@ export function renderInlineSpanNodes(
             style={[
               styles.inlineMath,
               {
-                backgroundColor: palette.codeSurface,
-                color: palette.inkPrimary,
+                backgroundColor: palette.inlineCodeBg,
+                color: palette.inlineCodeInk,
                 fontFamily: STUDIO_METRICS.monoFont,
-                fontSize: typography.inlineCodeSize
+                fontSize: typography.inlineCodeSize,
+                lineHeight: typography.bodyLineHeight
               }
             ]}
           >

@@ -90,7 +90,7 @@ export function UserMessageRow({
           data-testid="user-message-bubble"
           className={`${
             richUserContent ? 'max-w-[85%]' : 'max-w-[80%]'
-          } rounded-[16px] border-0 bg-[var(--surface-user)] px-4 py-2.5 text-[14px] text-[var(--ink-primary)]`}
+          } rounded-[22px] rounded-br-[6px] border-0 bg-[var(--surface-user)] px-[18px] py-3 text-[15px] text-[var(--ink-primary)]`}
         >
           {richUserContent ? (
             <MarkdownContent
@@ -101,7 +101,7 @@ export function UserMessageRow({
               copiedLabel={m.common.copied}
             />
           ) : (
-            <div className="whitespace-pre-wrap break-words leading-relaxed">{msg.text}</div>
+            <div className="whitespace-pre-wrap break-words leading-[1.72]">{msg.text}</div>
           )}
         </article>
       )}

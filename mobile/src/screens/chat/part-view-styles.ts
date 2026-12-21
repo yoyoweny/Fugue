@@ -3,6 +3,17 @@ import { STUDIO_METRICS, STUDIO_SPACING } from '../../theme/monochrome-studio';
 
 export const partViewStyles = StyleSheet.create({
   assistantTurnBlock: { gap: STUDIO_SPACING.lg },
+  attributionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginBottom: -2
+  },
+  attributionLabel: {
+    fontSize: 12,
+    fontWeight: '500',
+    flexShrink: 1
+  },
   liveThinkingBlock: { gap: STUDIO_SPACING.sm },
   liveThinkingHeader: {
     flexDirection: 'row',

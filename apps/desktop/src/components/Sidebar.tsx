@@ -108,7 +108,7 @@ export function Sidebar(props: SidebarProps) {
       className="min-w-0 min-h-0 overflow-hidden bg-[var(--surface-rail)] select-none"
     >
       <div
-        className={`flex h-full w-[var(--sidebar-width,248px)] flex-col transition-opacity duration-200 ${
+        className={`flex h-full w-[var(--sidebar-width,240px)] flex-col transition-opacity duration-200 ${
           isOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       >
@@ -118,9 +118,9 @@ export function Sidebar(props: SidebarProps) {
             macOverlay ? 'pl-[112px]' : 'pl-[46px]'
           }`}
         >
-          <div className="pointer-events-none flex items-center gap-2 text-[var(--ink-secondary)]">
+          <div className="pointer-events-none flex items-center gap-2 text-[var(--ink-primary)]">
             <FugueMark size={15} />
-            <span className="text-[13px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+            <span className="text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)]">
               Fugue
             </span>
           </div>
@@ -133,12 +133,14 @@ export function Sidebar(props: SidebarProps) {
             aria-current={isStandaloneDraft ? 'page' : undefined}
             data-testid="sidebar-new-chat-btn"
             onClick={onNewStandaloneChat}
-            className={`flex h-[32px] min-w-0 flex-1 items-center justify-between rounded-lg px-2.5 text-[13px] font-medium text-[var(--ink-primary)] transition-colors cursor-pointer ${
-              isStandaloneDraft ? 'bg-[var(--surface-active)]' : 'hover:bg-[var(--surface-hover)]'
+            className={`flex h-[34px] min-w-0 flex-1 items-center justify-between rounded-[10px] px-3 text-[13px] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)] transition-colors duration-150 cursor-pointer ${
+              isStandaloneDraft
+                ? 'bg-[var(--surface-active)] ring-[var(--accent-focus-ring)]'
+                : 'bg-[var(--surface-elevated)]/75 hover:bg-[var(--surface-elevated)]'
             }`}
           >
             <span className="inline-flex min-w-0 items-center gap-2">
-              <NotePencil size={15} weight="regular" className="shrink-0" aria-hidden="true" />
+              <NotePencil size={14.5} weight="regular" className="shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />
               <span className="truncate">{m.sidebar.newChat}</span>
             </span>
             <span className="shrink-0 font-mono text-[11px] text-[var(--ink-muted)]">{mod}N</span>
@@ -150,10 +152,9 @@ export function Sidebar(props: SidebarProps) {
             aria-label={zh ? `搜索 (${mod}K)` : `Search (${mod}K)`}
             title={zh ? `搜索 (${mod}K)` : `Search (${mod}K)`}
             data-testid="sidebar-cmdk-trigger"
-            className="inline-flex h-[32px] shrink-0 items-center gap-1 rounded-lg px-2 text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+            className="inline-flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-[10px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors duration-150 cursor-pointer"
           >
-            <MagnifyingGlass size={14} weight="regular" aria-hidden="true" />
-            <span className="font-mono text-[11px] text-[var(--ink-muted)]">{mod}K</span>
+            <MagnifyingGlass size={15} weight="regular" aria-hidden="true" />
           </button>
         </div>
 

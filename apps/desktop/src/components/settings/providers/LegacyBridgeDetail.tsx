@@ -1,4 +1,3 @@
-import { Terminal } from '@phosphor-icons/react';
 import {
   normalizeReasoningEffort,
   type BridgeStatusSummary,
@@ -6,6 +5,7 @@ import {
   type ReasoningEffortLevel
 } from '@fugue/protocol';
 import { formatEffortLabel, getMessages, type EffectiveLocale } from '../../../i18n';
+import { EngineBrandIcon } from '../../ui/EngineBrandIcon';
 import { SelectMenu } from '../../ui/SelectMenu';
 import { EFFORT_LEVELS, INPUT_FIELD_CLASS } from '../shared';
 
@@ -52,9 +52,11 @@ export function LegacyBridgeDetail({
   return (
     <section className="flex flex-col gap-4">
       <div className="flex items-center justify-between gap-3 border-b border-[var(--edge-whisper)] pb-2.5">
-        <div className="flex items-center gap-2">
-          <Terminal size={15} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
-          <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+        <div className="flex items-center gap-2.5">
+          <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[var(--surface-elevated)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)]">
+            <EngineBrandIcon engine={bridgeType} size={16} />
+          </span>
+          <h3 className="text-[15px] font-semibold text-[var(--ink-primary)]">
             {bridgeType === 'bridge:codex' ? 'Codex' : 'OpenCode'}
           </h3>
         </div>
@@ -104,7 +106,7 @@ export function LegacyBridgeDetail({
           {bridgeType === 'bridge:codex' ? (
             <div className="flex flex-col gap-1.5">
               <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
-                {zh ? 'CLI 路径' : 'CLI Binary Path'}
+                {zh ? '启动命令路径' : 'Executable Path'}
               </label>
               <input
                 type="text"

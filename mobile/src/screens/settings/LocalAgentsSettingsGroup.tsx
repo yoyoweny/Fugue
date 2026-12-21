@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import { TerminalIcon } from '../../components/MobileIcons';
+import { EngineBrandIcon } from '../../components/MobileIcons';
 import { buildMobileAcpEngineItems } from '../../components/model-engine/acp-switcher-model';
 import type { AcpAgentDescriptor, MobileStore, MobileStoreSnapshot } from '../../core';
 import type { MobileStrings, ResolvedMobileLocale } from '../../i18n/mobile-i18n';
@@ -17,7 +17,7 @@ export interface LocalAgentsSettingsGroupProps {
 }
 
 /**
- * Settings -> Models top group: Computer Local Agents (`DSH -> Claude Code -> Codex -> Gemini CLI -> OpenCode`).
+ * Settings -> Models top group: Computer Local Agents (`DSH -> Claude Code -> Codex -> Gemini -> OpenCode`).
  */
 export function LocalAgentsSettingsGroup({
   store,
@@ -79,16 +79,6 @@ export function LocalAgentsSettingsGroup({
                 ? primaryOnlineHost.name
                 : t.settingsLocalAgentUnavailable;
 
-          const badgeBg = agent.ready
-            ? palette.emeraldSoft
-            : agent.authRequired
-              ? palette.amberSoft
-              : palette.field;
-          const badgeFg = agent.ready
-            ? palette.emerald
-            : agent.authRequired
-              ? palette.amber
-              : palette.inkMuted;
           const badgeText = agent.ready
             ? t.settingsLocalAgentConfigured
             : agent.authRequired
@@ -111,7 +101,7 @@ export function LocalAgentsSettingsGroup({
                 ]}
               >
                 <View style={[styles.iconTile, { backgroundColor: agent.ready ? palette.accentSoft : palette.field }]}>
-                  <TerminalIcon size={16} color={agent.ready ? palette.accentTint : palette.inkSecondary} />
+                  <EngineBrandIcon engineType={agent.engineType} size={17} color={agent.ready ? palette.accentTint : palette.inkSecondary} />
                 </View>
 
                 <View style={styles.mainCol}>
@@ -130,14 +120,33 @@ export function LocalAgentsSettingsGroup({
                   </Text>
                 </View>
 
-                <View style={[styles.statusBadge, { backgroundColor: badgeBg }]}>
+                {agent.ready ? (
+                  <View style={styles.statusInlineRow}>
+                    <View style={[styles.statusDot, { backgroundColor: palette.emerald }]} />
+                    <Text
+                      maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                      style={[styles.statusInlineText, { color: palette.emerald }]}
+                    >
+                      {badgeText}
+                    </Text>
+                  </View>
+                ) : agent.authRequired ? (
+                  <View style={[styles.statusBadge, { backgroundColor: palette.amberSoft }]}>
+                    <Text
+                      maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                      style={[styles.statusBadgeText, { color: palette.amber }]}
+                    >
+                      {badgeText}
+                    </Text>
+                  </View>
+                ) : (
                   <Text
                     maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                    style={[styles.statusBadgeText, { color: badgeFg }]}
+                    style={[styles.statusInlineText, { color: palette.inkMuted }]}
                   >
                     {badgeText}
                   </Text>
-                </View>
+                )}
               </Pressable>
             </React.Fragment>
           );
@@ -166,9 +175,20 @@ const styles = StyleSheet.create({
   mainCol: { flex: 1, minWidth: 0, gap: 2 },
   title: { fontSize: 15, fontWeight: '500' },
   subtitle: { fontSize: 12.5, lineHeight: 17 },
+  statusInlineRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5
+  },
+  statusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3
+  },
+  statusInlineText: { fontSize: 12.5, fontWeight: '500' },
   statusBadge: {
     minHeight: 26,
-    paddingHorizontal: 9,
+    paddingHorizontal: 10,
     borderRadius: STUDIO_METRICS.radiusPill,
     alignItems: 'center',
     justifyContent: 'center'

@@ -53,7 +53,8 @@ export function GlobalMemoryEditor({
           <Switch
             value={shareCrossEngineMemory}
             onValueChange={onToggleShareCrossEngineMemory}
-            trackColor={{ false: palette.field, true: palette.accentTint }}
+            trackColor={{ false: palette.settingsCard, true: palette.ctaBg }}
+            thumbColor="#FFFFFF"
           />
         </View>
       </SettingsGroupSurface>

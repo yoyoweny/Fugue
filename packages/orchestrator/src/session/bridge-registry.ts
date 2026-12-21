@@ -178,7 +178,7 @@ export class SessionBridgeRegistry {
     bridge: SessionBridge | undefined,
     signal: AbortSignal
   ): Promise<BridgeFailure | undefined> {
-    if (!bridge) return { reason: 'unavailable', detail: 'Local CLI agent is not enabled.' };
+    if (!bridge) return { reason: 'unavailable', detail: 'Local agent is not enabled.' };
     if (this.isQuotaExhausted(engine, bridge)) {
       return { reason: 'quota_exhausted', detail: 'Quota reached or cooling down.' };
     }
@@ -200,7 +200,7 @@ export class SessionBridgeRegistry {
     } finally {
       signal.removeEventListener('abort', onAbort);
     }
-    return { reason: 'unavailable', detail: 'Local CLI agent availability check failed.' };
+    return { reason: 'unavailable', detail: 'Local agent availability check failed.' };
   }
 
   async probeBridgeStatus(
@@ -243,15 +243,15 @@ export class SessionBridgeRegistry {
         this.lastKnownBridgeAvailability.set(engineType, isAvailable);
         status.available = isAvailable;
         if (status.quotaExhausted) status.detail = 'Quota reached.';
-        else if (!status.available) status.detail = 'Local CLI agent unavailable.';
+        else if (!status.available) status.detail = 'Local agent unavailable.';
       } else {
         const cachedAvailability = this.lastKnownBridgeAvailability.get(engineType);
         status.available = cachedAvailability ?? true;
         if (status.quotaExhausted) status.detail = 'Quota reached.';
-        else if (cachedAvailability === false) status.detail = 'Local CLI agent unavailable.';
+        else if (cachedAvailability === false) status.detail = 'Local agent unavailable.';
       }
     } catch {
-      status.detail = 'Local CLI agent check failed.';
+      status.detail = 'Local agent check failed.';
     }
 
     return status;

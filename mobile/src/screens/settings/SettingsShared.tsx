@@ -254,7 +254,7 @@ export function SettingsSegmentedControl<T extends string>({
       style={[
         styles.segmentedTrack,
         {
-          backgroundColor: 'transparent',
+          backgroundColor: palette.field,
           borderWidth: STUDIO_METRICS.hairlineWidth,
           borderColor: palette.hairline
         }
@@ -268,12 +268,20 @@ export function SettingsSegmentedControl<T extends string>({
             onPress={() => onChange(opt.id)}
             style={({ pressed }) => [
               styles.segmentBtn,
+              active && !palette.isDark ? STUDIO_METRICS.cardShadowLight : null,
               {
                 backgroundColor: active
-                  ? palette.ctaBg
+                  ? palette.elevated
                   : pressed
                     ? palette.pressed
-                    : 'transparent'
+                    : 'transparent',
+                ...(active
+                  ? {
+                      borderWidth: STUDIO_METRICS.hairlineWidth,
+                      borderColor: palette.hairline,
+                      borderTopColor: palette.specularTopEdge
+                    }
+                  : {})
               }
             ]}
           >
@@ -283,7 +291,7 @@ export function SettingsSegmentedControl<T extends string>({
               style={[
                 styles.segmentLabel,
                 {
-                  color: active ? palette.ctaFg : palette.inkSecondary,
+                  color: active ? palette.inkPrimary : palette.inkSecondary,
                   fontWeight: active ? '600' : '500'
                 }
               ]}

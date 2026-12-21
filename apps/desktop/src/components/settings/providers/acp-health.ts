@@ -154,7 +154,7 @@ export function getActionableAcpHint(
         case 'dsh':
           return '安装提示：安装 `dsh` 命令行工具并确认已加入 PATH，或在下方高级命令中指定绝对路径。';
         case 'opencode':
-          return '安装提示：安装 OpenCode CLI 并确认 `opencode` 在 PATH 中，然后点击重新检测。';
+          return '安装提示：安装 OpenCode 并确认 `opencode` 在 PATH 中，然后点击重新检测。';
         default:
           return `安装提示：请确认命令「${health.command}」已安装并加入 PATH，或在下方指定绝对路径。`;
       }

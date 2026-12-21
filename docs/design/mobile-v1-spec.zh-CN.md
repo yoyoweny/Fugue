@@ -2,6 +2,8 @@
 
 # Fugue Go Mobile v1.1 交互与视觉规范（Phase 4 / U5 冻结基线）
 
+> **2026 视觉语言覆盖说明**：色彩 Token（默认 `graphite` 升级为 Warm Atelier 焙炭黑/美术纸暖白 + 烧陶铜金）、光学材质、6 大定制品牌 SVG 徽标、居中轻量化接续胶囊及去 `CLI` 命名（严格使用 `Gemini`），一律以最高权威规范 [warm-atelier-2026.zh-CN.md](./warm-atelier-2026.zh-CN.md) 为准。
+>
 > **权威等级**：移动端（iOS / Android）Phase 4 与 **Phase U5（统一跨端线程与 ACP-First 远控）**唯一交互与视觉红线，由 `@ux-chief` 锁定，对齐 [BENCHMARK-SPEC.zh-CN.md](../BENCHMARK-SPEC.zh-CN.md) 中 **C13–C16 / C20**。未通过文末真机终审门禁不得发包。
 
 ---
@@ -22,7 +24,7 @@
 
 - **零全屏欢迎墙**：冷启直达主对话舞台——3 槽极简顶栏（左抽屉 / 中统一 `引擎 · 模型` 单胶囊 / 右新建）+ 居中 `32pt FugueMark` + `有什么可以帮你？` + 未配置时最多 2 枚 `40pt` 行动胶囊（`连接电脑` / `添加模型`）+ 底部常驻 `50pt` 输入胶囊。未配置发信时滑出 3 行轻量配置 Sheet 并**完整保留草稿**。
 - **设置首页严控「1 卡 + 5 项」**：顶部 1 张「账号与设备」卡 + 严格 5 个一级入口：
-  - **`模型`**（`电脑本机智能体（免 API 密钥）` 置顶第 1 组、按 **`DSH → Claude Code → Codex → Gemini CLI → OpenCode → 直连 API 模型`** 排序；`直连 API 模型` 居第 2 组；内含 `技能与记忆`，其中新增单行开关 **`跨引擎共享对话记忆（默认开）`**）、
+  - **`模型`**（`电脑本机智能体（免 API 密钥）` 置顶第 1 组、按 **`DSH → Claude Code → Codex → Gemini → OpenCode → 直连 API 模型`** 排序；`直连 API 模型` 居第 2 组；内含 `技能与记忆`，其中新增单行开关 **`跨引擎共享对话记忆（默认开）`**）、
   - **`电脑`**、**`外观与语言`**、**`语音与通知`**、**`关于 Fugue`**（含 Android 更新、诊断日志与脱敏诊断包）。
 - **彻底清零项**：严禁首页大号登录横幅、严禁登录/配对暴露「自定义服务器 / 局域网 IP / 手动 Token」（[ConnectHostSheet.tsx](../../mobile/src/components/ConnectHostSheet.tsx) 保持无 Tab 单视图）；禁用主按钮用实心 `field + inkMuted`（`opacity: 1`）；彻底保持重写后的 [VoiceHapticsScreen.tsx](../../mobile/src/screens/settings/VoiceHapticsScreen.tsx) 零空壳。
 - **术语清零表（主界面禁止左列工程词直出）**：
@@ -66,7 +68,7 @@
 
 - **顶栏唯一 `引擎 · 模型` 胶囊 + 360dp 单 Sheet 原地手风琴（零双下拉、零二级跳页）**：
   - 顶栏中央单胶囊直出 `DSH` / `Claude Code · Sonnet 4.5` / `DeepSeek R1`；
-  - 点击滑出单层 Bottom Sheet（`本机智能体` 置顶按 `DSH → Claude Code → Codex → Gemini CLI → OpenCode` 排列，`直连模型` 在下）；点选某智能体在行下**原地手风琴**展开紧凑子模型胶囊与思考深度；未登录 CLI 行尾提供单枚 `去登录` 引导。
+  - 点击滑出单层 Bottom Sheet（`本机智能体` 置顶按 `DSH → Claude Code → Codex → Gemini → OpenCode` 排列，`直连模型` 在下）；点选某智能体在行下**原地手风琴**展开紧凑子模型胶囊与思考深度；未登录 CLI 行尾提供单枚 `去登录` 引导。
 - **静谧跨引擎交接与诚实边界提示**：
   - 切换后于下轮前渲染居中 `1px` 细线微标（`已切换至 Codex · 已接续 12 轮对话` / `已切换模型至 Opus 4.6`），仅首轮或引擎变化轮显示回复头来源微标；
   - 触发摘要接力时于 Composer 上沿显示单行柔条 `已整理前 N 轮要点接续给 Codex（完整记录保留）`；

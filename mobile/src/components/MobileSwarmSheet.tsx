@@ -6,7 +6,7 @@ import type { SwarmSessionSnapshot } from '../core';
 import type { MobileStrings } from '../i18n/mobile-i18n';
 import { STUDIO_METRICS, type StudioPalette } from '../theme/monochrome-studio';
 import { triggerSelectionHaptic, triggerWarningHaptic } from '../utils/native-bridge';
-import { CloseIcon, StopSquareIcon, SwarmNodesIcon, TerminalIcon } from './MobileIcons';
+import { CloseIcon, FileDocIcon, StopSquareIcon, SwarmNodesIcon } from './MobileIcons';
 import { SwarmBoardMessagesList, SwarmWorkersList } from './swarm-sheet/SwarmLists';
 import { swarmSheetStyles as styles } from './swarm-sheet/swarm-styles';
 
@@ -119,7 +119,7 @@ export function MobileSwarmSheet({
                   tab === 'board' ? { backgroundColor: palette.field } : null
                 ]}
               >
-                <TerminalIcon
+                <FileDocIcon
                   size={14}
                   color={tab === 'board' ? palette.inkPrimary : palette.inkMuted}
                 />

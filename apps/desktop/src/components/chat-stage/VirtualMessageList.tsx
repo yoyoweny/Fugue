@@ -18,6 +18,7 @@ import type {
   ChatTurnMessage,
   ResolvedUserChoice
 } from '../../state/workbench-types';
+import { EngineBrandIcon } from '../ui/EngineBrandIcon';
 import { computeThreadHandoffDisplay } from './handoff-display';
 import { MessageBubbleRow } from './MessageBubbleRow';
 import { resolveAssistantDisplayName } from './model-selector-helpers';
@@ -292,8 +293,15 @@ export function VirtualMessageList({
                   className="mb-5 flex items-center gap-3 select-none"
                 >
                   <span aria-hidden="true" className="h-px flex-1 bg-[var(--edge-whisper)]" />
-                  <span className="shrink-0 text-[11.5px] text-[var(--ink-muted)]">
-                    {divider.label}
+                  <span className="inline-flex shrink-0 items-center gap-1.5 text-[11.5px] text-[var(--ink-muted)]">
+                    {handoffDisplay.dividerEngineByMsgId.get(msg.id) && (
+                      <EngineBrandIcon
+                        engine={handoffDisplay.dividerEngineByMsgId.get(msg.id)}
+                        size={12.5}
+                        className="shrink-0 text-[var(--ink-muted)]"
+                      />
+                    )}
+                    <span>{divider.label}</span>
                   </span>
                   <span aria-hidden="true" className="h-px flex-1 bg-[var(--edge-whisper)]" />
                 </div>
@@ -303,6 +311,7 @@ export function VirtualMessageList({
                 locale={locale}
                 userTurnIndex={userTurnIndexByMsgId.get(msg.id)}
                 assistantModelLabel={assistantModelLabel}
+                assistantEngineType={handoffDisplay.originEngineByMsgId.get(msg.id) ?? activeAgentEngineType}
                 showAttributionHeader={showAttributionHeader}
                 isLatestAssistant={msg.id === latestCompletedAssistantMsgId}
                 isActivelyThinking={Boolean(msg.streaming && isActivelyThinking)}

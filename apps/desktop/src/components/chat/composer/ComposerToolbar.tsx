@@ -63,6 +63,7 @@ export interface ComposerToolbarProps {
     targetModelId?: string
   ) => void;
   onOpenSettings: () => void;
+  onSwitcherOpenChange?: (open: boolean) => void;
   thinkingCapability: ResolvedThinkingCapability;
   validEffortValue: ReasoningEffortLevel;
   availableEffortOptions: readonly ReasoningEffortLevel[];
@@ -112,6 +113,7 @@ export function ComposerToolbar({
   onSelectEngineModel,
   onSelectAcpConfigOption,
   onOpenSettings,
+  onSwitcherOpenChange,
   thinkingCapability,
   validEffortValue,
   availableEffortOptions,
@@ -223,6 +225,7 @@ export function ComposerToolbar({
           onSelectAcpConfigOption={onSelectAcpConfigOption}
           onEffortChange={onEffortChange}
           onOpenSettings={onOpenSettings}
+          onOpenChange={onSwitcherOpenChange}
         />
 
         {/* 4. Reasoning effort (shown ONLY when active model supports reasoning) */}
@@ -354,7 +357,7 @@ export function ComposerToolbar({
                 data-testid="composer-submit-btn"
                 aria-label={pendingChoicesCount > 0 ? m.composer.send : m.composer.steer}
                 title={pendingChoicesCount > 0 ? m.composer.send : m.composer.steer}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] transition-colors cursor-pointer"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-contrast)] shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_8px_rgba(178,82,43,0.28)] hover:bg-[var(--accent-hover)] transition-colors duration-150 cursor-pointer"
               >
                 <ArrowUp size={15} weight="bold" aria-hidden="true" />
               </button>
@@ -385,7 +388,7 @@ export function ComposerToolbar({
                 ? m.composer.steer
                 : m.composer.send
             }
-            className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-contrast)] shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_8px_rgba(178,82,43,0.28)] hover:bg-[var(--accent-hover)] disabled:opacity-30 disabled:shadow-none disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer"
           >
             <ArrowUp size={15} weight="bold" aria-hidden="true" />
           </button>

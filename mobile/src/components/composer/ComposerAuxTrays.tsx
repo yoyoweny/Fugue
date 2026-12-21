@@ -7,13 +7,13 @@ import type { MobileStrings } from '../../i18n/mobile-i18n';
 import { STUDIO_METRICS, STUDIO_SPACING, type StudioPalette } from '../../theme/monochrome-studio';
 import { triggerLightImpactHaptic, triggerSelectionHaptic } from '../../utils/native-bridge';
 import {
+  BoltIcon,
   CameraIcon,
   ChevronRightIcon,
   FileDocIcon,
   PhotoIcon,
   SparkleEngineIcon,
-  SwarmNodesIcon,
-  TerminalIcon
+  SwarmNodesIcon
 } from '../MobileIcons';
 import { composerStyles as styles } from './composer-styles';
 import { formatVoiceElapsed } from './VoiceOverlayBar';
@@ -365,7 +365,7 @@ export function ComposerPlusSheet({
                 { backgroundColor: pressed ? palette.elevated : 'transparent' }
               ]}
             >
-              <TerminalIcon size={17} color={palette.inkPrimary} />
+              <BoltIcon size={17} color={palette.inkPrimary} />
               <Text
                 maxFontSizeMultiplier={maxMult}
                 style={[styles.slashRowText, { color: palette.inkPrimary }]}

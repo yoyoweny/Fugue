@@ -27,6 +27,7 @@ export interface DraftContextBarProps {
   summaryHandoffNotice?: { id: string; text: string } | null;
   onDismissSummaryHandoffNotice?: (id: string) => void;
   showProjectionHint: boolean;
+  dimmed?: boolean;
   submitError: string | null;
   onDraftProjectChange?: (projectId: string | null) => void;
   onDraftAddProject?: () => void;
@@ -50,6 +51,7 @@ export function DraftContextBar({
   summaryHandoffNotice,
   onDismissSummaryHandoffNotice,
   showProjectionHint,
+  dimmed = false,
   submitError,
   onDraftProjectChange,
   onDraftAddProject,
@@ -189,7 +191,10 @@ export function DraftContextBar({
         <div
           role="status"
           data-testid="summary-handoff-strip"
-          className="mb-2 flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-rail)] px-3 py-1.5 text-[12px] text-[var(--ink-secondary)]"
+          data-dimmed={dimmed ? 'true' : 'false'}
+          className={`mb-2 flex items-center justify-between gap-2 rounded-[14px] bg-[var(--surface-rail)] px-3.5 py-1.5 text-[12px] text-[var(--ink-secondary)] ring-1 ring-inset ring-[var(--edge-whisper)] transition-opacity duration-200 ${
+            dimmed ? 'opacity-20' : 'opacity-100'
+          }`}
         >
           <div className="flex min-w-0 items-center gap-2">
             <Sparkle size={13} weight="regular" className="shrink-0 text-[var(--accent-ink)]" aria-hidden="true" />
@@ -212,7 +217,9 @@ export function DraftContextBar({
       {!summaryHandoffNotice && showProjectionHint && !isDraftMode && hasAnyActiveModel && (
         <div
           role="status"
-          className="mb-2 flex items-center gap-2 rounded-xl bg-[var(--surface-rail)] px-3 py-1.5 text-[12px] text-[var(--ink-secondary)]"
+          className={`mb-2 flex items-center gap-2 rounded-[14px] bg-[var(--surface-rail)] px-3.5 py-1.5 text-[12px] text-[var(--ink-secondary)] ring-1 ring-inset ring-[var(--edge-whisper)] transition-opacity duration-200 ${
+            dimmed ? 'opacity-20' : 'opacity-100'
+          }`}
         >
           <Sparkle size={13} weight="regular" className="shrink-0 text-[var(--accent-ink)]" aria-hidden="true" />
           <span>{m.composer.projectionHint}</span>

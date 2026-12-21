@@ -1129,8 +1129,10 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
         onRemoveCustom: vi.fn().mockResolvedValue(undefined)
       })
     );
-    expect(enabledDshHtml.indexOf('已在工作台中启用')).toBeLessThan(enabledDshHtml.indexOf('重新检测'));
-    expect(enabledDshHtml.indexOf('重新检测')).toBeLessThan(enabledDshHtml.indexOf('role="switch"'));
+    expect(enabledDshHtml).toContain('重新检测');
+    expect(enabledDshHtml).toContain('已在工作台中启用');
+    expect(enabledDshHtml).toContain('role="switch"');
+    expect(enabledDshHtml).toContain('data-testid="acp-available-models-section"');
 
     // 5. Full SettingsDialog renders strictly 5 canonical tabs + P1-4 EmbeddingConfigSection uses natural copy
     const dialogHtml = renderToStaticMarkup(

@@ -29,7 +29,7 @@ const DEFAULT_FALLBACK_NAMES: Readonly<Record<string, string>> = {
   'acp:dsh': 'DSH',
   'acp:claude-code': 'Claude Code',
   'acp:codex': 'Codex',
-  'acp:gemini': 'Gemini CLI',
+  'acp:gemini': 'Gemini',
   'acp:opencode': 'OpenCode'
 };
 
@@ -65,7 +65,7 @@ function mergeSubModels(
 
 /**
  * Builds local ACP agent items for both the 360dp switcher accordion and Settings
- * strictly ordered `DSH -> Claude Code -> Codex -> Gemini CLI -> OpenCode`, with custom
+ * strictly ordered `DSH -> Claude Code -> Codex -> Gemini -> OpenCode`, with custom
  * ACP agents appended afterwards (`mobile-v1-spec.zh-CN.md` §2 & §5).
  */
 export function buildMobileAcpEngineItems(params: {
@@ -110,12 +110,14 @@ export function buildMobileAcpEngineItems(params: {
   return orderedEngines.map((engineType) => {
     const desc = byEngine.get(engineType);
     const cap = capByEngine.get(engineType);
-    const displayName =
+    const rawDisplayName =
       (engineType === 'acp:dsh' ? 'DSH' : undefined) ??
+      (engineType === 'acp:gemini' ? 'Gemini' : undefined) ??
       desc?.displayName?.trim() ??
       cap?.displayName?.trim() ??
       DEFAULT_FALLBACK_NAMES[engineType] ??
       getEngineDisplayName(engineType);
+    const displayName = rawDisplayName.replace(/\s+CLI$/i, '');
 
     const authRequired = desc?.healthStatus === 'auth_required';
     const quotaExhausted = Boolean(desc?.quotaExhausted);

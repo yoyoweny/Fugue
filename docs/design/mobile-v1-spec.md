@@ -2,6 +2,8 @@
 
 # Fugue Go Mobile v1.1 Interaction & Visual Spec (Phase 4 / U5 Frozen Baseline)
 
+> **2026 Visual Authority Override**: Color tokens (upgrading default `graphite` to Warm Atelier velvet roast / fine warm paper + terracotta), optical craft, the 6 custom brand SVG marks, centered quiet handoff capsules, and zero-`CLI` naming (strictly `Gemini`) are governed by [warm-atelier-2026.md](./warm-atelier-2026.md).
+>
 > **Authority**: Single UX/UI gate for Mobile (iOS / Android) Phase 4 and **Phase U5 (Unified Cross-Device Threads & ACP-First Remote)**, locked by `@ux-chief` and aligned with **C13–C16 / C20** in [BENCHMARK-SPEC.md](../BENCHMARK-SPEC.md). No IPA/APK release ships without clearing every real-device veto check at the bottom.
 
 ---
@@ -22,7 +24,7 @@
 
 - **Zero Welcome Wall**: Launch straight into the main chat stage—3-slot top bar (drawer / single unified `Engine · Model` pill / new chat), centered `32pt FugueMark`, *"What can I help with?"*, at most 2 airy `40pt` action pills (`Connect Computer` / `Add Model`) when unconfigured, and an always-present `50pt` composer pill. Sending while unconfigured opens a 3-row quick setup sheet while **preserving the typed draft**.
 - **Strict "1 Card + 5 Rows" Settings Home**: 1 top `Account & Devices` card + exactly 5 level-1 entries:
-  - **`Models`** (pins **`Computer Local CLI Agents (No API Key)`** in Group 1 ordered **`DSH → Claude Code → Codex → Gemini CLI → OpenCode → Direct API models`**; `Direct API Models` in Group 2; includes `Skills & Memory` with one flat toggle **`Share conversation memory across engines (On by default)`**),
+  - **`Models`** (pins **`Computer Local CLI Agents (No API Key)`** in Group 1 ordered **`DSH → Claude Code → Codex → Gemini → OpenCode → Direct API models`**; `Direct API Models` in Group 2; includes `Skills & Memory` with one flat toggle **`Share conversation memory across engines (On by default)`**),
   - **`Computers`**, **`Appearance & Language`**, **`Voice & Notifications`**, and **`About Fugue`** (Android updates, diagnostic logs & redacted bundle export).
 - **Mandatory Removals**: Zero home login banner; never expose `Custom Server`, `LAN IP`, or manual token tabs ([ConnectHostSheet.tsx](../../mobile/src/components/ConnectHostSheet.tsx) stays tab-free); disabled primary buttons use solid `field + inkMuted` (`opacity: 1`); keep [VoiceHapticsScreen.tsx](../../mobile/src/screens/settings/VoiceHapticsScreen.tsx) completely free of stubs.
 - **Jargon Replacement Table (Left column banned from primary UI)**:
@@ -66,7 +68,7 @@ Consume `@fugue/client-core`'s unified `Message + Part[]` stream with 100% parit
 
 - **Single Unified `Engine · Model` Pill + 360dp Inline-Accordion Sheet (Zero Dual Dropdowns, Zero Sub-Page Push)**:
   - Top-center pill displays `DSH` / `Claude Code · Sonnet 4.5` / `DeepSeek R1`.
-  - Tapping opens one flat Bottom Sheet pinning **`Local CLI Agents`** (`DSH → Claude Code → Codex → Gemini CLI → OpenCode`) above **`Direct API Models`**; selecting an agent smoothly expands its sub-models & reasoning effort **inline via accordion**; unauthenticated CLIs expose a single inline `Sign In` action.
+  - Tapping opens one flat Bottom Sheet pinning **`Local CLI Agents`** (`DSH → Claude Code → Codex → Gemini → OpenCode`) above **`Direct API Models`**; selecting an agent smoothly expands its sub-models & reasoning effort **inline via accordion**; unauthenticated CLIs expose a single inline `Sign In` action.
 - **Quiet Cross-Engine Handoff & Honest Boundary Notices**:
   - Mid-thread switches render one centered `1px` inline divider before the next turn (`Switched to Codex · Synced 12 turns` / `Switched model to Opus 4.6`); show source headers only on Turn 1 or when the engine changes.
   - Summary handoff displays one dismissible soft bar above the composer: `Summarized previous N turns for Codex (full history preserved)`.

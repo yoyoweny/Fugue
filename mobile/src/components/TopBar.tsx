@@ -22,6 +22,7 @@ import {
 import {
   ChevronDownIcon,
   DrawerMenuIcon,
+  EngineBrandIcon,
   NewChatIcon
 } from './MobileIcons';
 import { resolveTopBarCenterViewModel } from './top-bar-model';
@@ -161,6 +162,13 @@ export function TopBar({
           ]}
         >
           <View style={styles.primaryTitleRow}>
+            {!isUnconfigured ? (
+              <EngineBrandIcon
+                engineType={vm.activeEngineType}
+                size={14}
+                color={palette.inkPrimary}
+              />
+            ) : null}
             <Text
               numberOfLines={1}
               ellipsizeMode="tail"

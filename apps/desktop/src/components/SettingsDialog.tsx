@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowsClockwise,
   Cpu,
   ShieldCheck,
   SlidersHorizontal,
@@ -10,6 +11,7 @@ import {
 import type { ProviderModelConfigItem } from '@fugue/protocol';
 import { getMessages } from '../i18n';
 import { ModelConfigPanel } from './ModelConfigModal';
+import { FugueMark } from './ui/FugueMark';
 import { SettingsSectionContent } from './settings/dialog/SettingsSectionContent';
 import {
   normalizeSettingsSection,
@@ -131,7 +133,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
   const isInlineModelDetail = section === 'models' && editingModel !== null;
   const contentMaxWidth =
-    section === 'models' || section === 'skills-kb' ? 'max-w-[780px]' : 'max-w-[680px]';
+    section === 'models' ? 'max-w-[880px]' : section === 'skills-kb' ? 'max-w-[780px]' : 'max-w-[680px]';
 
   const sectionHeading =
     section === 'general'
@@ -167,18 +169,28 @@ export function SettingsDialog(props: SettingsDialogProps) {
       onKeyDown={(event) => event.stopPropagation()}
       className="fixed inset-0 z-40 grid h-[100dvh] grid-cols-[192px_minmax(0,1fr)] bg-[var(--surface-canvas)] text-[var(--ink-primary)] outline-none"
     >
-      {/* Left 192px Quiet Rail separated by a single 1px hairline */}
+      {/* Left 192px Quiet Warm Atelier Rail */}
       <aside className="flex min-h-0 flex-col border-r border-[var(--edge-whisper)] bg-[var(--surface-rail)] select-none">
         <div
-          className={`fg-drag-region flex h-[40px] shrink-0 items-center pr-3 ${macOverlay ? 'pl-[78px]' : 'pl-3'}`}
+          className={`fg-drag-region flex h-[40px] shrink-0 items-center justify-end pr-3.5 ${macOverlay ? 'pl-[76px]' : 'pl-3.5 justify-start'}`}
         >
+          <span className="pointer-events-none inline-flex items-center gap-1.5 text-[var(--ink-primary)]">
+            <FugueMark size={14} />
+            <span className="text-[13px] font-semibold tracking-[-0.015em]">Fugue</span>
+          </span>
+        </div>
+
+        <div className="px-3 pt-1 pb-2">
           <button
             type="button"
             onClick={onClose}
-            className="fg-no-drag inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[12.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+            className="fg-no-drag inline-flex h-8 w-full items-center justify-between gap-2 whitespace-nowrap rounded-[10px] bg-[var(--surface-elevated)]/90 px-3 text-[12.5px] font-medium text-[var(--ink-secondary)] ring-1 ring-inset ring-[var(--edge-whisper)] shadow-[0_1px_2px_var(--shadow-composer-key)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] transition-colors duration-150 cursor-pointer"
           >
-            <ArrowLeft size={14} weight="regular" aria-hidden="true" />
-            <span>{m.settings.backToWorkbench}</span>
+            <span className="inline-flex items-center gap-1.5">
+              <ArrowLeft size={13} weight="regular" aria-hidden="true" />
+              <span>{m.settings.backToWorkbench}</span>
+            </span>
+            <span className="font-mono text-[10.5px] text-[var(--ink-muted)]">Esc</span>
           </button>
         </div>
 
@@ -186,10 +198,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
           role="tablist"
           aria-label={m.settings.title}
           data-testid="settings-nav"
-          className="fg-scroll-contain flex flex-1 min-h-0 flex-col gap-1 overflow-y-auto px-2.5 pt-4 pb-5"
+          className="fg-scroll-contain flex flex-1 min-h-0 flex-col gap-1 overflow-y-auto px-3 pt-2 pb-5"
         >
-          <div className="px-2.5 pb-1.5 text-[11.5px] font-medium text-[var(--ink-muted)]">
-            {m.settings.title}
+          <div className="px-2.5 pb-1.5 text-[11px] font-medium tracking-[0.02em] text-[var(--ink-muted)]">
+            {zh ? '偏好设置' : m.settings.title}
           </div>
           {navItems.map(({ id, label, icon: Icon }) => {
             const selected = section === id;
@@ -205,13 +217,18 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   setEditingModel(null);
                   setError(null);
                 }}
-                className={`flex h-8 items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] transition-colors cursor-pointer ${
+                className={`flex h-9 items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[13px] transition-colors duration-150 cursor-pointer ${
                   selected
                     ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
                     : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                 }`}
               >
-                <Icon size={15} weight={selected ? 'fill' : 'regular'} aria-hidden="true" />
+                <Icon
+                  size={15}
+                  weight={selected ? 'fill' : 'regular'}
+                  className={selected ? 'text-[var(--accent-ink)]' : 'text-[var(--ink-muted)]'}
+                  aria-hidden="true"
+                />
                 <span className="truncate">{label}</span>
               </button>
             );
@@ -221,9 +238,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
       {/* Right Airy Scrollable Canvas */}
       <div className="flex min-w-0 min-h-0 flex-col bg-[var(--surface-canvas)]">
-        <div className="fg-drag-region h-[40px] shrink-0" />
+        <div className="fg-drag-region h-[36px] shrink-0" />
 
-        <div className="fg-scroll-contain flex-1 min-h-0 overflow-y-auto px-8 pt-4 pb-16">
+        <div className="fg-scroll-contain flex-1 min-h-0 overflow-y-auto px-8 pt-2 pb-16">
           {isInlineModelDetail && editingModel ? (
             <ModelConfigPanel
               locale={locale}
@@ -233,11 +250,46 @@ export function SettingsDialog(props: SettingsDialogProps) {
               onSave={onUpdateModelConfig}
             />
           ) : (
-            <div className={`mx-auto flex w-full flex-col gap-6 ${contentMaxWidth}`}>
-              <header className="flex flex-col gap-1">
-                <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
-                  {sectionHeading}
-                </h1>
+            <div className={`mx-auto flex w-full flex-col gap-5 ${contentMaxWidth}`}>
+              <header
+                className={`flex flex-col gap-1 ${
+                  section === 'models' ? 'border-b border-[var(--edge-whisper)] pb-3.5' : ''
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h1 className="font-editorial text-[22px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
+                      {sectionHeading}
+                    </h1>
+                    {section === 'models' && (
+                      <span className="rounded-full bg-[var(--surface-rail)] px-2.5 py-0.5 text-[11.5px] text-[var(--ink-secondary)] ring-1 ring-inset ring-[var(--edge-whisper)]">
+                        {zh ? '本机智能体优先 · 免 API 密钥' : 'Local Agents first · No API key'}
+                      </span>
+                    )}
+                  </div>
+                  {section === 'models' && props.onScanLocalAcpAgents && (
+                    <button
+                      type="button"
+                      data-testid="settings-scan-local-agents-btn"
+                      disabled={Boolean(props.acpScanning)}
+                      onClick={() => {
+                        setError(null);
+                        void Promise.resolve(props.onScanLocalAcpAgents?.()).catch((err) =>
+                          setError(err instanceof Error ? err.message : String(err))
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-elevated)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[0_1px_2px_var(--shadow-composer-key)] hover:bg-[var(--surface-field)] disabled:opacity-50 transition-colors duration-150 cursor-pointer"
+                    >
+                      <ArrowsClockwise
+                        size={13}
+                        weight="regular"
+                        className={props.acpScanning ? 'animate-spin' : ''}
+                        aria-hidden="true"
+                      />
+                      <span>{props.acpScanning ? m.settings.detecting : m.settings.scanLocalAgentsNow}</span>
+                    </button>
+                  )}
+                </div>
                 {sectionSubtitle && (
                   <p className="text-[13px] leading-relaxed text-[var(--ink-muted)]">
                     {sectionSubtitle}

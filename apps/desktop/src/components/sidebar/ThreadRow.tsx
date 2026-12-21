@@ -90,7 +90,7 @@ export function ThreadRow({
       data-sidebar-agent-id={agent.agentId}
       data-pinned={isPinned ? 'true' : 'false'}
       onContextMenu={handleRowContextMenu}
-      className={`group flex items-center gap-1 rounded-lg pr-1 transition-colors ${
+      className={`group flex items-center gap-1 rounded-[9px] pr-1 transition-colors duration-150 ${
         isActive || isMenuOpen
           ? 'bg-[var(--surface-active)] text-[var(--ink-primary)]'
           : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
@@ -116,7 +116,19 @@ export function ThreadRow({
             title={`${agent.displayName} · ${formatLifecycleState(visualState, locale)}`}
             className="flex flex-1 min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-[13px] cursor-pointer"
           >
-            <span className="fg-dot" data-state={visualState} aria-hidden="true" />
+            {visualState === 'WORKING' ? (
+              <span className="fg-dot-pulse" data-tone="emerald" data-state="WORKING" aria-hidden="true" />
+            ) : visualState === 'AWAITING_APPROVAL' || visualState === 'PAUSED' ? (
+              <span className="fg-dot" data-state={visualState} aria-hidden="true" />
+            ) : isActive ? (
+              <span
+                className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-ink)]"
+                data-state={visualState}
+                aria-hidden="true"
+              />
+            ) : (
+              <span className="fg-dot opacity-0 group-hover:opacity-35 transition-opacity" data-state={visualState} aria-hidden="true" />
+            )}
             <span
               className={`flex-1 truncate ${
                 isActive || isUnread ? 'font-medium text-[var(--ink-primary)]' : 'font-normal'

@@ -87,7 +87,7 @@ export function ModelEngineSheet({
             styles.sheet,
             {
               backgroundColor: palette.rail,
-              borderTopColor: palette.hairline,
+              borderTopColor: palette.specularTopEdge,
               paddingBottom: ctrl.keyboardVisible
                 ? STUDIO_SPACING.lg
                 : Math.max(STUDIO_SPACING.xl, insets.bottom + STUDIO_SPACING.md)
@@ -123,7 +123,12 @@ export function ModelEngineSheet({
           </View>
 
           <View style={styles.topSegmentWrap}>
-            <View style={[styles.segmentedTrack, { backgroundColor: palette.field }]}>
+            <View
+              style={[
+                styles.segmentedTrack,
+                { backgroundColor: palette.field, borderColor: palette.hairline }
+              ]}
+            >
               {(
                 [
                   { id: 'models', label: ctrl.modelsTabLabel },
@@ -140,7 +145,17 @@ export function ModelEngineSheet({
                     }}
                     style={[
                       styles.segmentBtn,
-                      { backgroundColor: selected ? palette.ctaBg : 'transparent' }
+                      selected && !palette.isDark ? STUDIO_METRICS.cardShadowLight : null,
+                      {
+                        backgroundColor: selected ? palette.elevated : 'transparent',
+                        ...(selected
+                          ? {
+                              borderWidth: STUDIO_METRICS.hairlineWidth,
+                              borderColor: palette.hairline,
+                              borderTopColor: palette.specularTopEdge
+                            }
+                          : {})
+                      }
                     ]}
                   >
                     <Text
@@ -148,7 +163,7 @@ export function ModelEngineSheet({
                       maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
                       style={[
                         styles.segmentText,
-                        { color: selected ? palette.ctaFg : palette.inkSecondary }
+                        { color: selected ? palette.inkPrimary : palette.inkSecondary }
                       ]}
                     >
                       {seg.label}

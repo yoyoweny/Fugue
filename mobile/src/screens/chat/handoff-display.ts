@@ -44,7 +44,8 @@ function resolveMessageOrigin(
 function formatLocalizedEngineName(engineType: MessageOriginEngineType, zh: boolean): string {
   if (engineType === 'direct') return zh ? '随身直连' : 'Pocket Direct';
   if (engineType === 'native') return zh ? '电脑直连' : 'Fugue Native';
-  return getEngineDisplayName(engineType);
+  if (engineType === 'acp:gemini') return 'Gemini';
+  return getEngineDisplayName(engineType).replace(/\s+CLI$/i, '');
 }
 
 /**
@@ -79,7 +80,7 @@ export function computeMobileHandoffDisplay(
     const compactModel = formatReadableModel(modelId);
     const attributionModel = compactModel || modelId;
     const attributionLabel =
-      engineType === 'direct' || engineType === 'native'
+      engineType === 'direct' || engineType === 'native' || engineType === 'acp:gemini'
         ? attributionModel
           ? `${formatLocalizedEngineName(engineType, zh)} · ${attributionModel}`
           : formatLocalizedEngineName(engineType, zh)

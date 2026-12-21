@@ -119,9 +119,9 @@ export function ProjectTreeSection({
                 className="flex flex-col gap-0.5"
               >
                 <div
-                  className={`group flex items-center gap-0.5 rounded-lg pr-1 transition-colors ${
+                  className={`group flex items-center gap-0.5 rounded-[9px] pr-1 transition-colors duration-150 ${
                     isActiveProject
-                      ? 'bg-[var(--surface-hover)] text-[var(--ink-primary)] hover:bg-[var(--surface-active)]'
+                      ? 'text-[var(--ink-primary)] hover:bg-[var(--surface-hover)]'
                       : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                   }`}
                 >

@@ -276,7 +276,7 @@ export function MobileComposer({
           onTouchEnd={isVoiceActive ? voice.handleMicPressOut : undefined}
           style={[
             styles.capsule,
-            !palette.isDark ? STUDIO_METRICS.composerShadowLight : null,
+            palette.isDark ? STUDIO_METRICS.composerShadowDark : STUDIO_METRICS.composerShadowLight,
             {
               backgroundColor:
                 isVoiceActive && voice.slideCancelling ? palette.roseSoft : palette.elevated,
@@ -284,7 +284,8 @@ export function MobileComposer({
                 ? voice.slideCancelling
                   ? palette.rose
                   : palette.accentTint
-                : palette.hairline,
+                : palette.hairlineStrong,
+              borderTopColor: !isVoiceActive ? palette.specularTopEdge : undefined,
               borderRadius: isMultilineOrAttached ? 22 : STUDIO_METRICS.ctaPillRadius
             }
           ]}

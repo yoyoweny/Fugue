@@ -305,6 +305,12 @@ export function MessageList({
         }
       />
 
+      <View pointerEvents="none" style={styles.bottomFadeOverlay}>
+        {[0.18, 0.52, 0.85, 1].map((opacity, fadeIdx) => (
+          <View key={fadeIdx} style={[styles.bottomFadeStop, { backgroundColor: palette.canvas, opacity }]} />
+        ))}
+      </View>
+
       {showScrollToBottomPill ? (
         <Pressable
           onPress={() => {
@@ -315,13 +321,15 @@ export function MessageList({
               animated: true
             });
           }}
-          hitSlop={6}
+          hitSlop={8}
           accessibilityRole="button"
           style={({ pressed }) => [
             styles.scrollToBottomPill,
+            !palette.isDark ? STUDIO_METRICS.cardShadowLight : STUDIO_METRICS.composerShadowDark,
             {
               backgroundColor: pressed ? palette.field : palette.elevated,
-              borderColor: palette.hairlineStrong
+              borderColor: palette.hairlineStrong,
+              borderTopColor: palette.specularTopEdge
             }
           ]}
         >
@@ -334,7 +342,9 @@ export function MessageList({
 
 const styles = StyleSheet.create({
   streamContainer: { flex: 1 },
-  listContentContainer: { paddingTop: STUDIO_SPACING.lg, paddingBottom: STUDIO_SPACING.section },
+  listContentContainer: { paddingTop: STUDIO_SPACING.lg, paddingBottom: 88 },
+  bottomFadeOverlay: { position: 'absolute', left: 0, right: 0, bottom: 0 },
+  bottomFadeStop: { height: 6 },
   readingColumn: {
     width: '100%',
     maxWidth: STUDIO_METRICS.maxReadingWidth,
@@ -354,7 +364,10 @@ const styles = StyleSheet.create({
   userTurnRow: { alignItems: 'flex-end' },
   userBubble: {
     maxWidth: '82%',
-    borderRadius: 18,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    borderBottomLeftRadius: 20,
+    borderBottomRightRadius: 6,
     paddingHorizontal: STUDIO_SPACING.xl,
     paddingVertical: STUDIO_SPACING.lg,
     gap: STUDIO_SPACING.md
@@ -378,11 +391,11 @@ const styles = StyleSheet.create({
   remoteGenText: { fontSize: 13 },
   scrollToBottomPill: {
     position: 'absolute',
-    alignSelf: 'center',
-    bottom: 10,
-    width: STUDIO_METRICS.minTouchTarget,
-    height: STUDIO_METRICS.minTouchTarget,
-    borderRadius: STUDIO_METRICS.minTouchTarget / 2,
+    right: STUDIO_SPACING.xl,
+    bottom: 22,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     borderWidth: STUDIO_METRICS.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center'

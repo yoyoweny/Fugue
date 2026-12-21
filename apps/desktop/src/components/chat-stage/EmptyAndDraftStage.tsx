@@ -2,6 +2,7 @@ import { ArrowsClockwise, Key, MagnifyingGlass } from '@phosphor-icons/react';
 import type { ProjectInspectGitRpcResult, ProjectWorkspace } from '@fugue/protocol';
 import type { Messages } from '../../i18n';
 import type { AcpScanSummary } from '../../state/workbench-store';
+import { ColdEmptyBrandMatrix } from '../ui/ColdEmptyBrandMatrix';
 import { FugueMark } from '../ui/FugueMark';
 import { ChatStageHeader } from './ChatStageHeader';
 import type { StageViewState } from './types';
@@ -47,29 +48,36 @@ export function EmptyAndDraftStage({
   if (stageState === 'cold-empty') {
     const showEmptyScanResult = Boolean(!acpScanning && acpScanSummary && acpScanSummary.readyCount === 0);
     const authNeededNames = acpScanSummary?.authRequiredAgents.map((a) => a.displayName).join(' / ');
+    const isZh = m.stage.scanLocalAgents.includes('扫描');
     return (
       <section
         data-testid="cold-empty-stage"
         data-stage-state="cold-empty"
-        className="flex h-full min-h-[300px] flex-col items-center justify-center px-6 pb-10 text-center"
+        className="flex h-full min-h-[320px] flex-col items-center justify-center px-6 pb-10 text-center"
       >
-        <div className="flex max-w-[460px] flex-col items-center">
-          <div className="text-[var(--ink-primary)]">
-            <FugueMark size={40} />
+        <div className="flex w-full max-w-[600px] flex-col items-center">
+          <div className="inline-flex h-12 w-12 items-center justify-center rounded-[14px] bg-[var(--surface-elevated)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)] shadow-[var(--shadow-composer)]">
+            <FugueMark size={24} />
           </div>
-          <h1 className="mt-4 text-balance text-[20px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
-            {m.stage.connectModelToStart}
+          <h1 className="font-editorial mt-5 text-balance text-[26px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
+            {isZh ? '今天想推进什么？' : 'What would you like to build today?'}
           </h1>
+          <p className="mt-2 max-w-[440px] text-[13.5px] leading-relaxed text-[var(--ink-secondary)]">
+            {m.stage.connectModelToStart}
+          </p>
+
+          <ColdEmptyBrandMatrix isZh={isZh} />
+
           <div
             data-testid="cold-empty-actions"
-            className="mt-6 flex flex-wrap items-center justify-center gap-2.5"
+            className="mt-6 flex flex-wrap items-center justify-center gap-3"
           >
             <button
               type="button"
               data-testid="cold-empty-scan-btn"
               disabled={acpScanning}
               onClick={onScanLocalAgents ?? onOpenSettings}
-              className="inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2 text-[13px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-2 rounded-full bg-[var(--accent)] px-5 py-2.5 text-[13px] font-medium text-[var(--accent-contrast)] shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_4px_14px_rgba(178,82,43,0.24)] hover:bg-[var(--accent-hover)] disabled:opacity-60 transition-colors duration-150 cursor-pointer"
             >
               {acpScanning ? (
                 <ArrowsClockwise size={14} weight="regular" className="animate-spin" aria-hidden="true" />
@@ -82,7 +90,7 @@ export function EmptyAndDraftStage({
               type="button"
               data-testid="cold-empty-configure-btn"
               onClick={onOpenSettings}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--surface-field)] px-4 py-2 text-[13px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-elevated)] px-5 py-2.5 text-[13px] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] hover:bg-[var(--surface-field)] transition-colors duration-150 cursor-pointer"
             >
               <Key size={14} weight="regular" aria-hidden="true" />
               <span>{m.stage.addApiKeyOrSignIn}</span>
@@ -172,11 +180,11 @@ export function EmptyAndDraftStage({
           m={m}
         />
 
-        <div className="text-[var(--ink-primary)]">
-          <FugueMark size={32} />
+        <div className="inline-flex h-11 w-11 items-center justify-center rounded-[13px] bg-[var(--surface-elevated)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)] shadow-[var(--shadow-composer)]">
+          <FugueMark size={22} />
         </div>
 
-        <h1 className="mt-3.5 text-balance text-[22px] font-semibold tracking-[-0.025em] text-[var(--ink-primary)]">
+        <h1 className="font-editorial mt-4 text-balance text-[24px] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
           {m.stage.howCanIHelp}
         </h1>
 
@@ -194,7 +202,7 @@ export function EmptyAndDraftStage({
                   onPrefillStarter(item.prompt);
                 }
               }}
-              className="inline-flex items-center rounded-full bg-[var(--surface-rail)] px-3.5 py-1.5 text-[12.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-field)] hover:text-[var(--ink-primary)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              className="inline-flex items-center rounded-full bg-[var(--surface-elevated)] px-3.5 py-1.5 text-[12.5px] text-[var(--ink-secondary)] ring-1 ring-inset ring-[var(--edge-whisper)] hover:bg-[var(--surface-field)] hover:text-[var(--ink-primary)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors duration-150 cursor-pointer"
             >
               <span>{item.title}</span>
             </button>

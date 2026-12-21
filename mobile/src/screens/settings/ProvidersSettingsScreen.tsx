@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
-import { FileDocIcon, LockShieldIcon } from '../../components/MobileIcons';
+import { EngineBrandIcon, FileDocIcon, LockShieldIcon } from '../../components/MobileIcons';
 import type { DirectVendorSlotId } from '../../core';
 import { STUDIO_METRICS, STUDIO_SPACING } from '../../theme/monochrome-studio';
 import { triggerSelectionHaptic } from '../../utils/native-bridge';
@@ -14,12 +14,12 @@ import {
   type SettingsSubScreenCommonProps
 } from './SettingsShared';
 
-const VENDOR_MONOGRAM: Record<DirectVendorSlotId, string> = {
-  deepseek: 'DS',
-  anthropic: 'A',
-  openai: 'O',
-  gemini: 'G',
-  custom: 'API'
+const VENDOR_ENGINE_ICON: Record<DirectVendorSlotId, string> = {
+  deepseek: 'direct',
+  anthropic: 'acp:claude-code',
+  openai: 'acp:codex',
+  gemini: 'acp:gemini',
+  custom: 'direct'
 };
 
 export interface ProvidersSettingsScreenProps
@@ -56,11 +56,11 @@ export function ProvidersSettingsScreen({
         <View
           style={[
             styles.syncNoteStrip,
-            { backgroundColor: palette.emeraldSoft }
+            { backgroundColor: palette.settingsCardBg }
           ]}
         >
-          <LockShieldIcon size={16} color={palette.emerald} />
-          <Text style={[styles.syncNoteText, { color: palette.emerald }]}>
+          <LockShieldIcon size={15} color={palette.emerald} />
+          <Text style={[styles.syncNoteText, { color: palette.inkSecondary }]}>
             {t.providerSyncRealtimeNote}
           </Text>
         </View>
@@ -112,24 +112,11 @@ export function ProvidersSettingsScreen({
                         }
                       ]}
                     >
-                      <Text
-                        maxFontSizeMultiplier={
-                          STUDIO_METRICS.maxChromeFontMultiplier
-                        }
-                        style={[
-                          styles.vendorBadgeText,
-                          vendor.slotId === 'custom'
-                            ? styles.vendorBadgeApiText
-                            : null,
-                          {
-                            color: configured
-                              ? palette.accentTint
-                              : palette.inkSecondary
-                          }
-                        ]}
-                      >
-                        {VENDOR_MONOGRAM[vendor.slotId]}
-                      </Text>
+                      <EngineBrandIcon
+                        engineType={VENDOR_ENGINE_ICON[vendor.slotId]}
+                        size={17}
+                        color={configured ? palette.accentTint : palette.inkSecondary}
+                      />
                     </View>
                   }
                   title={title}
@@ -177,7 +164,7 @@ export function ProvidersSettingsScreen({
                 triggerSelectionHaptic(snapshot.hapticsEnabled);
                 store.setPreferences({ shareCrossEngineMemory: next });
               }}
-              trackColor={{ false: palette.field, true: palette.emerald }}
+              trackColor={{ false: palette.settingsCard, true: palette.ctaBg }}
               thumbColor="#FFFFFF"
             />
           </View>

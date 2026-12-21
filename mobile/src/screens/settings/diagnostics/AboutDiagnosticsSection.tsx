@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { StyleSheet, Switch, Text, View } from 'react-native';
-import { FileDocIcon, LockShieldIcon, TerminalIcon } from '../../../components/MobileIcons';
+import { FileDocIcon, LockShieldIcon } from '../../../components/MobileIcons';
 import { hasExternalRuntimeObserver } from '../../../core';
 import { triggerSelectionHaptic } from '../../../utils/native-bridge';
 import {
@@ -31,7 +31,7 @@ export function AboutDiagnosticsSection({
         {onOpenDiagnosticLogs ? (
           <>
             <SettingsNavRow
-              icon={<TerminalIcon size={18} color={palette.inkSecondary} />}
+              icon={<FileDocIcon size={18} color={palette.inkSecondary} />}
               title={t.settingsRowDiagnosticLogs}
               summary={
                 snapshot.diagnosticLogs.length > 0 ? `${snapshot.diagnosticLogs.length}` : undefined
@@ -72,7 +72,7 @@ export function AboutDiagnosticsSection({
                   triggerSelectionHaptic(snapshot.hapticsEnabled);
                   store.setPreferences({ anonymousDiagnosticsEnabled: nextEnabled });
                 }}
-                trackColor={{ false: palette.hairlineStrong, true: palette.emerald }}
+                trackColor={{ false: palette.settingsCard, true: palette.ctaBg }}
                 thumbColor="#FFFFFF"
               />
             </View>

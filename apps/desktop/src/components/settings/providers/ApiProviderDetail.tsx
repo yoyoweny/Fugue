@@ -1,4 +1,5 @@
-import { ArrowClockwise, Key, Trash } from '@phosphor-icons/react';
+import { ArrowClockwise, Trash } from '@phosphor-icons/react';
+import { EngineBrandIcon } from '../../ui/EngineBrandIcon';
 import type {
   ProviderCredentialStatus,
   ProviderModelConfigItem
@@ -84,9 +85,11 @@ export function ApiProviderDetail({
         <div className={FLAT_SECTION_HEADING_CLASS}>{m.settings.groupCredentials}</div>
         <section className="flex flex-col gap-4 pt-4">
           <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <Key size={15} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
-              <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+            <div className="flex items-center gap-2.5">
+              <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[var(--surface-elevated)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)]">
+                <EngineBrandIcon engine={activePreset.id} size={16} />
+              </span>
+              <h3 className="text-[15px] font-semibold text-[var(--ink-primary)]">
                 {activePreset.id === 'custom' ? m.settings.providerCustomName : activePreset.label}
               </h3>
             </div>

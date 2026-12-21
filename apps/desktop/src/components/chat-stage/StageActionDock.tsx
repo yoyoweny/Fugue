@@ -74,7 +74,7 @@ export function StageActionDock({
 
   return (
     <div data-testid="composer-action-dock" className="shrink-0 px-6 pt-1 pb-0">
-      <div className="mx-auto flex max-w-[740px] flex-col gap-2">
+      <div className="mx-auto flex max-w-[680px] flex-col gap-2">
         {showPlan && (
           <PlanActionBar
             locale={locale}

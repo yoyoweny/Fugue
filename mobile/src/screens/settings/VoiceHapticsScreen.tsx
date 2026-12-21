@@ -137,7 +137,7 @@ export function VoiceHapticsScreen({
             <Switch
               value={snapshot.hapticsEnabled}
               onValueChange={handleToggleHapticsMaster}
-              trackColor={{ false: palette.hairlineStrong, true: palette.emerald }}
+              trackColor={{ false: palette.settingsCard, true: palette.ctaBg }}
               thumbColor="#FFFFFF"
             />
           </View>
@@ -187,7 +187,7 @@ export function VoiceHapticsScreen({
               onValueChange={(val) =>
                 handleToggleNotification({ approvals: val }, val)
               }
-              trackColor={{ false: palette.hairlineStrong, true: palette.emerald }}
+              trackColor={{ false: palette.settingsCard, true: palette.ctaBg }}
               thumbColor="#FFFFFF"
             />
           </View>
@@ -211,7 +211,7 @@ export function VoiceHapticsScreen({
               onValueChange={(val) =>
                 handleToggleNotification({ runCompleted: val }, val)
               }
-              trackColor={{ false: palette.hairlineStrong, true: palette.emerald }}
+              trackColor={{ false: palette.settingsCard, true: palette.ctaBg }}
               thumbColor="#FFFFFF"
             />
           </View>
@@ -235,7 +235,7 @@ export function VoiceHapticsScreen({
               onValueChange={(val) =>
                 handleToggleNotification({ swarmAlerts: val }, val)
               }
-              trackColor={{ false: palette.hairlineStrong, true: palette.emerald }}
+              trackColor={{ false: palette.settingsCard, true: palette.ctaBg }}
               thumbColor="#FFFFFF"
             />
           </View>

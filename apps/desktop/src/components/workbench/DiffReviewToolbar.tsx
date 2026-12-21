@@ -7,6 +7,7 @@ import {
   X
 } from '@phosphor-icons/react';
 import { getMessages, type EffectiveLocale } from '../../i18n';
+import { SelectMenu } from '../ui/SelectMenu';
 import type { ParsedDiffFileEntry } from './useDiffReviewState';
 
 export interface DiffReviewToolbarProps {
@@ -61,22 +62,24 @@ export function DiffReviewToolbar({
     <div className="flex h-[40px] shrink-0 items-center justify-between gap-2 border-b border-[var(--edge-whisper)] px-3">
       <div className="flex min-w-0 flex-1 items-center gap-2">
         {entries.length > 0 ? (
-          <select
-            data-testid="diff-file-selector"
-            aria-label={zh ? '变更文件切换' : 'Switch changed file'}
-            value={selectedFileFilter}
-            onChange={(e) => onSelectFileFilter(e.target.value)}
-            className="h-7 min-w-0 max-w-[200px] truncate rounded-lg bg-[var(--surface-field)] px-2 text-[12px] text-[var(--ink-primary)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-focus-ring)] cursor-pointer"
-          >
-            <option value="__all__">
-              {zh ? `全部文件 (${entries.length})` : `All files (${entries.length})`}
-            </option>
-            {entries.map(({ file }) => (
-              <option key={file.path} value={file.path}>
-                {file.path} (+{file.additions} -{file.deletions})
-              </option>
-            ))}
-          </select>
+          <div data-testid="diff-file-selector" className="min-w-0 max-w-[210px]">
+            <SelectMenu
+              compact
+              ariaLabel={zh ? '变更文件切换' : 'Switch changed file'}
+              value={selectedFileFilter}
+              options={[
+                {
+                  value: '__all__',
+                  label: zh ? `全部文件 (${entries.length})` : `All files (${entries.length})`
+                },
+                ...entries.map(({ file }) => ({
+                  value: file.path,
+                  label: `${file.path} (+${file.additions} -${file.deletions})`
+                }))
+              ]}
+              onChange={onSelectFileFilter}
+            />
+          </div>
         ) : (
           <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--ink-muted)]">
             <GitBranch size={12} weight="regular" aria-hidden="true" />

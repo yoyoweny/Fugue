@@ -83,7 +83,7 @@ export function useAcpEnginesController({
   const handleConfigureAcp = async (
     nextEnabled: boolean,
     probeNow: boolean,
-    extra?: { fallbackModelOverride?: string; resetCommandDefaults?: boolean }
+    extra?: { defaultModelOverride?: string; fallbackModelOverride?: string; resetCommandDefaults?: boolean }
   ) => {
     if (!onConfigureAcpAgent) return;
     const engineKey = normalizedSelected;

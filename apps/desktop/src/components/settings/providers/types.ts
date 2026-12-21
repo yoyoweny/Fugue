@@ -33,6 +33,7 @@ export interface ProvidersSettingsPanelProps {
   acpAgents?: readonly AcpAgentDescriptor[];
   acpHealthById?: Readonly<Record<string, AcpPresetHealthView>>;
   acpScanning?: boolean;
+  hideInlineScanButton?: boolean;
   onScanLocalAcpAgents?: () => Promise<void> | void;
   generalPreferences?: GeneralUserPreferences;
   onUpdateGeneralPreferences?: (patch: PreferencesUpdateRpcParams) => Promise<void>;

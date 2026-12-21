@@ -160,7 +160,7 @@ export function MainContentRouter(props: MainContentRouterProps) {
 
       {showStickyApprovalDock && (
         <div data-testid="composer-action-dock" className="shrink-0 px-6 pt-1 pb-5">
-          <div className="mx-auto flex max-w-[740px] flex-col gap-2">
+          <div className="mx-auto flex max-w-[680px] flex-col gap-2">
             <ApprovalCardsList
               locale={locale}
               approvals={sortedPendingApprovals}
