@@ -47,6 +47,21 @@ export class SessionBridgeRegistry {
     return this.bridges.get(engineType)?.getDiscoveredMetadata?.();
   }
 
+  async probeBridgeMetadata(
+    engineType: BridgedAgentEngineType,
+    options?: { cwd?: string; timeoutMs?: number }
+  ): Promise<AcpBridgeDiscoveredMetadata | undefined> {
+    const bridge = this.bridges.get(engineType);
+    if (!bridge?.probeMetadata) {
+      return bridge?.getDiscoveredMetadata?.();
+    }
+    try {
+      return await bridge.probeMetadata(options);
+    } catch {
+      return bridge.getDiscoveredMetadata?.();
+    }
+  }
+
   async evictAgentSessions(agentId: string, engineType?: BridgedAgentEngineType): Promise<void> {
     const targets = engineType ? [this.bridges.get(engineType)] : [...this.bridges.values()];
     await Promise.all(

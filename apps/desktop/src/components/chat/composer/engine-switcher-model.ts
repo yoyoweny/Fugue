@@ -80,7 +80,13 @@ function mergeModelInfos(
     out.push({
       modelId: id,
       name: item.name?.trim() || formatCompactModelLabel(id) || id,
-      ...(item.description ? { description: item.description } : {})
+      ...(item.description ? { description: item.description } : {}),
+      ...(item.supportedReasoningEfforts && item.supportedReasoningEfforts.length > 0
+        ? { supportedReasoningEfforts: [...item.supportedReasoningEfforts] }
+        : {}),
+      ...(item.defaultReasoningEffort !== undefined
+        ? { defaultReasoningEffort: item.defaultReasoningEffort }
+        : {})
     });
   };
   for (const m of primary ?? []) push(m);

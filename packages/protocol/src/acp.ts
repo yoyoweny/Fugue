@@ -1,5 +1,6 @@
 import type { AcpPresetId, AgentEngineType } from './collaboration.js';
 import type { CrossEngineHandoffMode } from './messages.js';
+import type { ExplicitReasoningEffort } from './models.js';
 import type { BridgeRuntimeCapabilities } from './rpc.js';
 
 export type { CrossEngineHandoffMode };
@@ -85,6 +86,8 @@ export interface AcpSessionModelInfo {
   modelId: string;
   name?: string;
   description?: string;
+  supportedReasoningEfforts?: ExplicitReasoningEffort[];
+  defaultReasoningEffort?: ExplicitReasoningEffort;
 }
 
 export interface AcpSessionConfigSelectOption {
@@ -384,15 +387,6 @@ export interface AcpConfigureAgentRpcParams {
   probeNow?: boolean;
 }
 
-export interface AcpConfigureAgentRpcResult {
-  agent: AcpAgentDescriptor;
-}
-
-export interface AcpRemoveCustomAgentRpcParams {
-  id: string;
-}
-
-export interface AcpRemoveCustomAgentRpcResult {
-  ok: boolean;
-  id: string;
-}
+export interface AcpConfigureAgentRpcResult { agent: AcpAgentDescriptor; }
+export interface AcpRemoveCustomAgentRpcParams { id: string; }
+export interface AcpRemoveCustomAgentRpcResult { ok: boolean; id: string; }

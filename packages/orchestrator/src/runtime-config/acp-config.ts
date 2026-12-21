@@ -6,6 +6,12 @@ import {
   type AgentEngineType
 } from '@fugue/protocol';
 import { OrchestratorValidationError } from '../orchestrator.js';
+import {
+  cloneAcpSessionConfigOptions,
+  cloneAcpSessionModels,
+  sanitizeStoredAcpConfigOptions,
+  sanitizeStoredAcpModels
+} from './acp-metadata.js';
 import { sanitizeMcpHeaders } from './mcp-sanitizer.js';
 import type {
   StoredAcpAgentConfig,
@@ -21,6 +27,8 @@ const VALID_LAST_KNOWN_STATUS = new Set<StoredAcpLastKnownStatus>([
 ]);
 
 export function cloneAcpAgentConfig(item: StoredAcpAgentConfig): StoredAcpAgentConfig {
+  const discoveredModels = cloneAcpSessionModels(item.discoveredModels);
+  const discoveredConfigOptions = cloneAcpSessionConfigOptions(item.discoveredConfigOptions);
   return {
     id: item.id,
     presetId: item.presetId,
@@ -34,7 +42,9 @@ export function cloneAcpAgentConfig(item: StoredAcpAgentConfig): StoredAcpAgentC
     ...(item.defaultModel !== undefined ? { defaultModel: item.defaultModel } : {}),
     ...(item.fallbackModelId !== undefined ? { fallbackModelId: item.fallbackModelId } : {}),
     ...(item.lastKnownStatus !== undefined ? { lastKnownStatus: item.lastKnownStatus } : {}),
-    ...(item.lastKnownDetail !== undefined ? { lastKnownDetail: item.lastKnownDetail } : {})
+    ...(item.lastKnownDetail !== undefined ? { lastKnownDetail: item.lastKnownDetail } : {}),
+    ...(discoveredModels !== undefined ? { discoveredModels } : {}),
+    ...(discoveredConfigOptions !== undefined ? { discoveredConfigOptions } : {})
   };
 }
 
@@ -170,6 +180,8 @@ export function normalizeStoredAcpAgent(
     typeof obj.lastKnownDetail === 'string' && obj.lastKnownDetail.trim().length > 0
       ? obj.lastKnownDetail.trim().slice(0, 400)
       : undefined;
+  const discoveredModels = sanitizeStoredAcpModels(obj.discoveredModels);
+  const discoveredConfigOptions = sanitizeStoredAcpConfigOptions(obj.discoveredConfigOptions);
 
   return {
     id,
@@ -184,7 +196,9 @@ export function normalizeStoredAcpAgent(
     ...(defaultModel !== undefined ? { defaultModel } : {}),
     ...(fallbackModelId !== undefined ? { fallbackModelId } : {}),
     ...(lastKnownStatus !== undefined ? { lastKnownStatus } : {}),
-    ...(lastKnownDetail !== undefined ? { lastKnownDetail } : {})
+    ...(lastKnownDetail !== undefined ? { lastKnownDetail } : {}),
+    ...(discoveredModels !== undefined ? { discoveredModels } : {}),
+    ...(discoveredConfigOptions !== undefined ? { discoveredConfigOptions } : {})
   };
 }
 
@@ -306,6 +320,10 @@ export function buildUpsertedAcpAgent(
       JSON.stringify(existing.env ?? {}) !== JSON.stringify(env ?? {}));
   const preservedStatus = commandChanged ? undefined : existing?.lastKnownStatus;
   const preservedDetail = commandChanged ? undefined : existing?.lastKnownDetail;
+  const preservedModels = commandChanged ? undefined : cloneAcpSessionModels(existing?.discoveredModels);
+  const preservedConfigOptions = commandChanged
+    ? undefined
+    : cloneAcpSessionConfigOptions(existing?.discoveredConfigOptions);
 
   return {
     id,
@@ -320,7 +338,9 @@ export function buildUpsertedAcpAgent(
     ...(defaultModel !== undefined ? { defaultModel } : {}),
     ...(fallbackModelId !== undefined ? { fallbackModelId } : {}),
     ...(preservedStatus !== undefined ? { lastKnownStatus: preservedStatus } : {}),
-    ...(preservedDetail !== undefined ? { lastKnownDetail: preservedDetail } : {})
+    ...(preservedDetail !== undefined ? { lastKnownDetail: preservedDetail } : {}),
+    ...(preservedModels !== undefined ? { discoveredModels: preservedModels } : {}),
+    ...(preservedConfigOptions !== undefined ? { discoveredConfigOptions: preservedConfigOptions } : {})
   };
 }
 

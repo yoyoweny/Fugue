@@ -8,21 +8,13 @@ import { OrchestratorValidationError } from '../orchestrator.js';
 import { buildUpsertedAcpAgent, resolveCanonicalAcpAgentId, type RuntimeSettingsStore, type StoredAcpAgentConfig } from '../runtime-config.js';
 import type { AgentSessionHost } from '../session-host.js';
 import { toAcpBridgeMetadata } from './bridge-configurator.js';
+import {
+  discoverAcpMetadataOnHealthyProbe,
+  mergeProcessEnv,
+  resolveDescriptorMetadata,
+  withProbeAndDiscoveredState
+} from './acp-metadata-discovery.js';
 import type { DaemonAcpBridgeFactory } from './types.js';
-
-function mergeProcessEnv(overrides?: Record<string, string>): NodeJS.ProcessEnv {
-  const merged: NodeJS.ProcessEnv = { ...process.env };
-  if (!overrides) return merged;
-  for (const [k, v] of Object.entries(overrides)) {
-    if (k.toLowerCase() === 'path') {
-      for (const existingKey of Object.keys(merged)) {
-        if (existingKey.toLowerCase() === 'path' && existingKey !== k) delete merged[existingKey];
-      }
-    }
-    merged[k] = v;
-  }
-  return merged;
-}
 
 export function createDaemonAcpController(deps: {
   runtimeSettings: RuntimeSettingsStore;
@@ -68,7 +60,7 @@ export function createDaemonAcpController(deps: {
     const status = await deps.sessionHost.probeBridgeStatus(cfg.engineType, probeNow);
     const effectiveEnabled = cfg.enabled || status.enabled;
     const fallbackModelId = status.fallbackModelId ?? cfg.fallbackModelId;
-    const discovered = deps.sessionHost.getBridgeDiscoveredMetadata(cfg.engineType);
+    const discovered = resolveDescriptorMetadata(cfg, deps.sessionHost.getBridgeDiscoveredMetadata(cfg.engineType));
     const cachedDiag = cachedDiagnostics.get(cfg.engineType);
     const statusDetail = status.detail?.trim() || undefined;
     const diagDetail = cachedDiag?.detail?.trim() || undefined;
@@ -114,13 +106,13 @@ export function createDaemonAcpController(deps: {
       command: cfg.command,
       args: [...cfg.args],
       ...(cfg.env !== undefined ? { env: { ...cfg.env } } : {}),
-      ...(cfg.defaultModel !== undefined ? { defaultModel: cfg.defaultModel } : {}),
+      ...(discovered.defaultModel !== undefined ? { defaultModel: discovered.defaultModel } : {}),
       ...(fallbackModelId !== undefined ? { fallbackModelId } : {}),
-      ...(discovered?.models && discovered.models.length > 0
-        ? { discoveredModels: discovered.models }
+      ...(discovered.discoveredModels !== undefined
+        ? { discoveredModels: discovered.discoveredModels }
         : {}),
-      ...(discovered?.configOptions && discovered.configOptions.length > 0
-        ? { discoveredConfigOptions: discovered.configOptions }
+      ...(discovered.discoveredConfigOptions !== undefined
+        ? { discoveredConfigOptions: discovered.discoveredConfigOptions }
         : {}),
       ...(status.quotaExhausted !== undefined ? { quotaExhausted: status.quotaExhausted } : {}),
       ...(resolvedDetail !== undefined ? { detail: resolvedDetail } : {}),
@@ -130,11 +122,7 @@ export function createDaemonAcpController(deps: {
     };
   };
 
-  const withProbeState = (cfg: StoredAcpAgentConfig, status: StoredAcpAgentConfig['lastKnownStatus'], detail?: string): StoredAcpAgentConfig => {
-    const { lastKnownDetail: _staleDetail, ...rest } = cfg;
-    const cleanDetail = detail?.trim() || undefined;
-    return { ...rest, ...(status !== undefined ? { lastKnownStatus: status } : {}), ...(cleanDetail !== undefined ? { lastKnownDetail: cleanDetail } : {}) };
-  };
+  const withProbeState = withProbeAndDiscoveredState;
 
   const resolveStaleDescriptor = async (id: string): Promise<AcpAgentDescriptor | undefined> => {
     if (isRemovingAgent(id)) return undefined;
@@ -156,13 +144,15 @@ export function createDaemonAcpController(deps: {
     const persistedStatus = diag.status === 'available' ? 'ready' : diag.status;
     const isReady = diag.status === 'available';
     const cleanDetail = diag.detail?.trim() || undefined;
-    await deps.runtimeSettings.recordStoredAcpAgentProbe(cfg.id, persistedStatus, cleanDetail);
+    const discoveredMeta = isReady ? await discoverAcpMetadataOnHealthyProbe(cfg, deps.sessionHost) : undefined;
+    if (isProbeStale(cfg.id, gen)) return resolveStaleDescriptor(cfg.id);
+    await deps.runtimeSettings.recordStoredAcpAgentProbe(cfg.id, persistedStatus, cleanDetail, discoveredMeta);
     if (isProbeStale(cfg.id, gen)) {
       if (!deps.runtimeSettings.getStoredAcpAgent(cfg.id)) cachedDiagnostics.delete(cfg.engineType);
       return resolveStaleDescriptor(cfg.id);
     }
     deps.sessionHost.setBridgeKnownAvailability(cfg.engineType, isReady);
-    const descriptor = await toAcpAgentDescriptor(withProbeState(cfg, persistedStatus, cleanDetail), false);
+    const descriptor = await toAcpAgentDescriptor(withProbeState(cfg, persistedStatus, cleanDetail, discoveredMeta), false);
     if (isProbeStale(cfg.id, gen)) return resolveStaleDescriptor(cfg.id);
     return { ...descriptor, available: isReady, healthStatus: persistedStatus, ...(cleanDetail ? { detail: cleanDetail } : {}) };
   };
@@ -174,10 +164,12 @@ export function createDaemonAcpController(deps: {
     if (isProbeStale(cfg.id, gen)) return resolveStaleDescriptor(cfg.id);
     if (!liveBridge.available) return diagnoseAndPersist(cfg, gen);
     const cleanDetail = liveBridge.detail?.trim() || undefined;
-    await deps.runtimeSettings.recordStoredAcpAgentProbe(cfg.id, 'ready', cleanDetail);
+    const discoveredMeta = await discoverAcpMetadataOnHealthyProbe(cfg, deps.sessionHost);
+    if (isProbeStale(cfg.id, gen)) return resolveStaleDescriptor(cfg.id);
+    await deps.runtimeSettings.recordStoredAcpAgentProbe(cfg.id, 'ready', cleanDetail, discoveredMeta);
     if (isProbeStale(cfg.id, gen)) return resolveStaleDescriptor(cfg.id);
     deps.sessionHost.setBridgeKnownAvailability(cfg.engineType, true);
-    const descriptor = await toAcpAgentDescriptor(withProbeState(cfg, 'ready', cleanDetail), false);
+    const descriptor = await toAcpAgentDescriptor(withProbeState(cfg, 'ready', cleanDetail, discoveredMeta), false);
     if (isProbeStale(cfg.id, gen)) return resolveStaleDescriptor(cfg.id);
     return descriptor;
   };
@@ -246,8 +238,6 @@ export function createDaemonAcpController(deps: {
             });
             if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
           }
-          await deps.runtimeSettings.recordStoredAcpAgentProbe(activeCfg.id, 'ready', diag.detail);
-          if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
           const existingStatus = await deps.sessionHost.probeBridgeStatus(activeCfg.engineType, false);
           if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
           if (!existingStatus.enabled) {
@@ -255,9 +245,13 @@ export function createDaemonAcpController(deps: {
             deps.sessionHost.registerBridge(bridgeInstance, toAcpBridgeMetadata(activeCfg));
             deps.sessionHost.setBridgeFallbackModelId(activeCfg.engineType, activeCfg.fallbackModelId ?? null);
           }
+          const discoveredMeta = await discoverAcpMetadataOnHealthyProbe(activeCfg, deps.sessionHost);
+          if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
+          await deps.runtimeSettings.recordStoredAcpAgentProbe(activeCfg.id, 'ready', diag.detail, discoveredMeta);
+          if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
           deps.sessionHost.setBridgeKnownAvailability(activeCfg.engineType, true);
           const cleanDiagDetail = diag.detail?.trim() || undefined;
-          const desc = await toAcpAgentDescriptor(withProbeState(activeCfg, 'ready', cleanDiagDetail), false);
+          const desc = await toAcpAgentDescriptor(withProbeState(activeCfg, 'ready', cleanDiagDetail, discoveredMeta), false);
           if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
           descriptors.push({
             ...desc, available: true, healthStatus: 'ready',

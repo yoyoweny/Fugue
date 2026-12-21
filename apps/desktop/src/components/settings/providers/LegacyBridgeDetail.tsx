@@ -55,7 +55,7 @@ export function LegacyBridgeDetail({
         <div className="flex items-center gap-2">
           <Terminal size={15} weight="regular" className="text-[var(--ink-muted)]" aria-hidden="true" />
           <h3 className="text-[14px] font-semibold text-[var(--ink-primary)]">
-            {bridgeType === 'bridge:codex' ? 'Codex CLI' : 'OpenCode'}
+            {bridgeType === 'bridge:codex' ? 'Codex' : 'OpenCode'}
           </h3>
         </div>
         {bridge?.enabled ? (

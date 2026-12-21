@@ -20,6 +20,7 @@ export {
   AcpBridge,
   AcpProcessPool,
   DEFAULT_ACP_CANCEL_GRACE_MS,
+  DEFAULT_ACP_METADATA_PROBE_TIMEOUT_MS,
   DEFAULT_ACP_POOL_IDLE_TTL_MS,
   applyCrossEngineHandoffToPrompt,
   buildAcpPoolKey,
@@ -33,6 +34,7 @@ export {
   getAcpPresetSpec,
   getWellKnownAcpSearchDirs,
   listAcpPresetSpecs,
+  probeAcpSessionMetadata,
   resolveSandboxedAcpPath,
   type AcpBridgeOptions,
   type AcpDiagnosticTarget,
@@ -48,7 +50,8 @@ export {
   type BuildCrossEngineHandoffOptions,
   type DiagnoseAcpHealthOptions,
   type DiscoverAcpBinaryOptions,
-  type PooledAcpProcessEntry
+  type PooledAcpProcessEntry,
+  type ProbeAcpSessionMetadataOptions
 } from './acp-bridge.js';
 
 export {
@@ -66,15 +69,20 @@ export {
   CODEX_NON_INTERACTIVE_ENV,
   CodexBridge,
   DEFAULT_CODEX_MODEL,
+  isCodexGenericModelAlias,
   killBridgeProcessGroup,
   MACOS_CHATGPT_CODEX_BINARY_PATH,
+  readCodexLocalModelCatalog,
   resolveCodexBinaryPath,
+  resolveSafeCodexExecModel,
   selectDynamicReasoningEffort,
   type CodexApprovalPolicy,
   type CodexBridgeOptions,
+  type CodexLocalCatalogResult,
   type CodexReasoningEffort,
   type CodexSandboxMode,
   type ProcessGroupKiller,
+  type ReadCodexCatalogOptions,
   type ResolveCodexBinaryOptions,
   type SpawnLike
 } from './codex-bridge.js';

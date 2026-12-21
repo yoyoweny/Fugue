@@ -1,6 +1,8 @@
 import {
   buildScopedModelKey,
   type AcpPresetId,
+  type AcpSessionConfigOption,
+  type AcpSessionModelInfo,
   type AgentEngineType,
   type EmbeddingProviderConfig,
   type EmbeddingProviderMode,
@@ -35,6 +37,8 @@ export interface StoredAcpAgentConfig {
   fallbackModelId?: string;
   lastKnownStatus?: StoredAcpLastKnownStatus;
   lastKnownDetail?: string;
+  discoveredModels?: AcpSessionModelInfo[];
+  discoveredConfigOptions?: AcpSessionConfigOption[];
 }
 
 export interface ConfiguredModelLookupScope {

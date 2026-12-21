@@ -73,6 +73,19 @@ export function createDefaultAcpBridgeFactory(
   return (cfg) => {
     const preset = cfg.presetId !== 'custom' ? getAcpPresetSpec(cfg.presetId) : undefined;
     const isDefaultCommand = preset !== undefined && cfg.command === preset.command;
+    const initialDiscoveredMetadata =
+      (cfg.discoveredModels && cfg.discoveredModels.length > 0) ||
+      (cfg.discoveredConfigOptions && cfg.discoveredConfigOptions.length > 0)
+        ? {
+            ...(cfg.discoveredModels && cfg.discoveredModels.length > 0
+              ? { models: cfg.discoveredModels }
+              : {}),
+            ...(cfg.discoveredConfigOptions && cfg.discoveredConfigOptions.length > 0
+              ? { configOptions: cfg.discoveredConfigOptions }
+              : {}),
+            ...(cfg.defaultModel !== undefined ? { defaultModel: cfg.defaultModel } : {})
+          }
+        : undefined;
     return new AcpBridge({
       engineType: cfg.engineType,
       presetId: cfg.presetId,
@@ -86,6 +99,7 @@ export function createDefaultAcpBridgeFactory(
         : {}),
       ...(cfg.env !== undefined ? { env: cfg.env } : {}),
       ...(cfg.defaultModel !== undefined ? { model: cfg.defaultModel } : {}),
+      ...(initialDiscoveredMetadata !== undefined ? { initialDiscoveredMetadata } : {}),
       ...(processPool !== undefined ? { processPool } : {})
     });
   };

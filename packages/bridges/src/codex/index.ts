@@ -1,5 +1,12 @@
 export { CodexBridge } from './bridge.js';
 export {
+  isCodexGenericModelAlias,
+  readCodexLocalModelCatalog,
+  resolveSafeCodexExecModel,
+  type CodexLocalCatalogResult,
+  type ReadCodexCatalogOptions
+} from './model-catalog.js';
+export {
   killBridgeProcessGroup,
   resolveCodexBinaryPath,
   selectDynamicReasoningEffort

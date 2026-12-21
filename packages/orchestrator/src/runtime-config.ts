@@ -9,6 +9,7 @@ export {
   type PersistedRuntimeSettings,
   type RuntimeSettingsStoreOptions,
   type StoredAcpAgentConfig,
+  type StoredAcpProbeMetadataPatch,
   type StoredBridgeConfig,
   type StoredBridgeConfigInput,
   type StoredBridgeEngineType

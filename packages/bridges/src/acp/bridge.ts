@@ -15,6 +15,7 @@ import {
   CODEX_NON_INTERACTIVE_ENV,
   CodexBridge,
   killBridgeProcessGroup,
+  readCodexLocalModelCatalog,
   resolveCodexBinaryPath,
   type ProcessGroupKiller,
   type SpawnLike
@@ -39,6 +40,7 @@ import {
   type AcpLauncherCommand
 } from './presets-registry.js';
 import { AcpProcessPool, DEFAULT_ACP_CANCEL_GRACE_MS } from './process-pool.js';
+import { probeAcpSessionMetadata } from './metadata-probe.js';
 import { streamAcpInitializedSession } from './session-adapter.js';
 import { acquireOrSpawnPooledAcpEntry, streamCodexExecFallback } from './session-launcher.js';
 
@@ -78,6 +80,8 @@ export interface AcpBridgeOptions {
   processPool?: AcpProcessPool;
   /** Graceful `session/cancel` convergence wait window in ms (default: 2,000ms). */
   cancelGraceMs?: number;
+  /** Optional persisted models/configOptions restored on startup without cold-probing CLIs. */
+  initialDiscoveredMetadata?: AcpBridgeDiscoveredMetadata;
 }
 
 /**
@@ -145,55 +149,64 @@ export class AcpBridge implements ExternalRuntimeBridge {
     this.cancelGraceMs = options.cancelGraceMs ?? options.processPool?.cancelGraceMs ?? DEFAULT_ACP_CANCEL_GRACE_MS;
     this.processPool =
       options.processPool ??
-      new AcpProcessPool({
-        cancelGraceMs: this.cancelGraceMs
-      });
-  }
-
-  hasWarmSession(agentId: string, cwd?: string): boolean {
-    return this.processPool.hasWarm(agentId, this.engineType, cwd);
-  }
-
-  async evictSession(agentId: string): Promise<void> {
-    await this.processPool.evict(agentId, this.engineType);
-  }
-
-  getDiscoveredMetadata(): AcpBridgeDiscoveredMetadata | undefined {
-    return this.discoveredMetadata;
-  }
-
-  async dispose(): Promise<void> {
-    if (this.ownsProcessPool) {
-      await this.processPool.dispose();
+      new AcpProcessPool({ cancelGraceMs: this.cancelGraceMs });
+    if (options.initialDiscoveredMetadata !== undefined) {
+      this.discoveredMetadata = { ...options.initialDiscoveredMetadata };
     }
   }
 
-  isQuotaExhausted(): boolean {
-    return this.quotaExhausted;
+  hasWarmSession(agentId: string, cwd?: string): boolean { return this.processPool.hasWarm(agentId, this.engineType, cwd); }
+  async evictSession(agentId: string): Promise<void> { await this.processPool.evict(agentId, this.engineType); }
+
+  getDiscoveredMetadata(): AcpBridgeDiscoveredMetadata | undefined {
+    if (this.discoveredMetadata?.models && this.discoveredMetadata.models.length > 0) {
+      return this.discoveredMetadata;
+    }
+    if (this.presetId === 'codex') {
+      const catalog = readCodexLocalModelCatalog({ env: this.buildChildEnv() });
+      if (catalog.models.length > 0 || catalog.defaultModel !== undefined) {
+        this.discoveredMetadata = {
+          ...(this.discoveredMetadata ?? {}),
+          ...(catalog.models.length > 0 ? { models: catalog.models } : {}),
+          ...(catalog.defaultModel !== undefined ? { defaultModel: catalog.defaultModel } : {})
+        };
+        return this.discoveredMetadata;
+      }
+    }
+    return this.discoveredMetadata;
   }
 
-  getLastFailureReason(): BridgeFailureReason | undefined {
-    return this.lastFailureReason;
+  async probeMetadata(options?: { cwd?: string; timeoutMs?: number }): Promise<AcpBridgeDiscoveredMetadata | undefined> {
+    if (this.presetId === 'codex') {
+      const local = this.getDiscoveredMetadata();
+      if (local?.models && local.models.length > 0) return local;
+    }
+    const probed = await probeAcpSessionMetadata({
+      launchers: this.resolveLaunchers(),
+      env: this.buildChildEnv(),
+      ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      spawnImpl: this.spawnImpl,
+      killProcessGroupImpl: this.killProcessGroupImpl
+    });
+    if (probed) {
+      this.discoveredMetadata = { ...(this.discoveredMetadata ?? {}), ...probed };
+    }
+    return this.getDiscoveredMetadata();
   }
 
-  resetQuotaStatus(): void {
-    this.quotaExhausted = false;
-    this.lastFailureReason = undefined;
-  }
+  async dispose(): Promise<void> { if (this.ownsProcessPool) await this.processPool.dispose(); }
+  isQuotaExhausted(): boolean { return this.quotaExhausted; }
+  getLastFailureReason(): BridgeFailureReason | undefined { return this.lastFailureReason; }
+  resetQuotaStatus(): void { this.quotaExhausted = false; this.lastFailureReason = undefined; }
 
   private buildChildEnv(): NodeJS.ProcessEnv {
-    const merged: NodeJS.ProcessEnv = {
-      ...sanitizeBridgeChildEnv(process.env),
-      ...CODEX_NON_INTERACTIVE_ENV
-    };
+    const merged: NodeJS.ProcessEnv = { ...sanitizeBridgeChildEnv(process.env), ...CODEX_NON_INTERACTIVE_ENV };
     if (this.extraEnv !== undefined) {
-      const sanitizedExtra = sanitizeBridgeChildEnv(this.extraEnv);
-      for (const [k, v] of Object.entries(sanitizedExtra)) {
+      for (const [k, v] of Object.entries(sanitizeBridgeChildEnv(this.extraEnv))) {
         if (k.toLowerCase() === 'path') {
           for (const existingKey of Object.keys(merged)) {
-            if (existingKey.toLowerCase() === 'path' && existingKey !== k) {
-              delete merged[existingKey];
-            }
+            if (existingKey.toLowerCase() === 'path' && existingKey !== k) delete merged[existingKey];
           }
         }
         merged[k] = v;
@@ -205,21 +218,14 @@ export class AcpBridge implements ExternalRuntimeBridge {
   private resolveLaunchers(): AcpLauncherCommand[] {
     const list: AcpLauncherCommand[] = [];
     if (this.command.length > 0) {
-      let effectiveCmd =
-        this.presetId === 'codex' && this.command === 'codex'
-          ? resolveCodexBinaryPath()
-          : this.command;
-      if (!this.hasCustomSpawnImpl) {
-        effectiveCmd = discoverAcpBinary(effectiveCmd, { env: this.buildChildEnv() }) ?? effectiveCmd;
-      }
+      let effectiveCmd = this.presetId === 'codex' && this.command === 'codex' ? resolveCodexBinaryPath() : this.command;
+      if (!this.hasCustomSpawnImpl) effectiveCmd = discoverAcpBinary(effectiveCmd, { env: this.buildChildEnv() }) ?? effectiveCmd;
       list.push({ command: effectiveCmd, args: this.args });
     }
     for (const fb of this.fallbackLaunchers) {
       const trimmed = fb.command.trim();
       if (trimmed.length > 0) {
-        const resolvedFb = this.hasCustomSpawnImpl
-          ? trimmed
-          : (discoverAcpBinary(trimmed, { env: this.buildChildEnv() }) ?? trimmed);
+        const resolvedFb = this.hasCustomSpawnImpl ? trimmed : (discoverAcpBinary(trimmed, { env: this.buildChildEnv() }) ?? trimmed);
         list.push({ command: resolvedFb, args: fb.args });
       }
     }
@@ -227,64 +233,37 @@ export class AcpBridge implements ExternalRuntimeBridge {
   }
 
   private createCodexFallbackBridge(): ExternalRuntimeBridge {
-    return (
-      this.codexFallbackBridge ??
-      new CodexBridge({
-        ...(this.command && this.command !== 'codex' ? { binaryPath: this.command } : {}),
-        ...(this.defaultModel !== undefined ? { model: this.defaultModel } : {}),
-        ...(this.extraEnv !== undefined ? { env: this.extraEnv } : {}),
-        timeoutMs: this.timeoutMs,
-        spawnImpl: this.spawnImpl,
-        killProcessGroupImpl: this.killProcessGroupImpl
-      })
-    );
+    return this.codexFallbackBridge ?? new CodexBridge({
+      ...(this.command && this.command !== 'codex' ? { binaryPath: this.command } : {}),
+      ...(this.defaultModel !== undefined ? { model: this.defaultModel } : {}),
+      ...(this.extraEnv !== undefined ? { env: this.extraEnv } : {}),
+      timeoutMs: this.timeoutMs,
+      spawnImpl: this.spawnImpl,
+      killProcessGroupImpl: this.killProcessGroupImpl
+    });
   }
 
   async isAvailable(): Promise<boolean> {
     if (this.availabilityCheck !== undefined) {
-      try {
-        return await this.availabilityCheck();
-      } catch {
-        return false;
-      }
+      try { return await this.availabilityCheck(); } catch { return false; }
     }
     const env = this.buildChildEnv();
-    const launchers = this.resolveLaunchers();
-    for (const launcher of launchers) {
+    for (const launcher of this.resolveLaunchers()) {
       const ok = await probeAcpBinaryVersion({
-        command: launcher.command,
-        env,
-        timeoutMs: this.availabilityTimeoutMs,
-        spawnImpl: this.spawnImpl,
-        killProcessGroupImpl: this.killProcessGroupImpl
+        command: launcher.command, env, timeoutMs: this.availabilityTimeoutMs,
+        spawnImpl: this.spawnImpl, killProcessGroupImpl: this.killProcessGroupImpl
       });
-      if (ok) {
-        return true;
-      }
+      if (ok) return true;
     }
-    if (this.fallbackToCodexExec) {
-      return this.createCodexFallbackBridge().isAvailable();
-    }
-    return false;
+    return this.fallbackToCodexExec ? this.createCodexFallbackBridge().isAvailable() : false;
   }
 
-  private classifyAndTrackFailure(
-    primaryDetail: string,
-    stderrDetail?: string
-  ): { reason: BridgeFailureReason; formattedError: string } {
-    const combined =
-      stderrDetail && stderrDetail.trim().length > 0
-        ? `${primaryDetail}\n${stderrDetail.trim()}`
-        : primaryDetail;
+  private classifyAndTrackFailure(primaryDetail: string, stderrDetail?: string): { reason: BridgeFailureReason; formattedError: string } {
+    const combined = stderrDetail?.trim() ? `${primaryDetail}\n${stderrDetail.trim()}` : primaryDetail;
     const reason = classifyBridgeFailureReason(combined);
     this.lastFailureReason = reason;
-    if (reason === 'quota_exhausted') {
-      this.quotaExhausted = true;
-    }
-    return {
-      reason,
-      formattedError: formatBridgeErrorWithFallbackTag(primaryDetail, reason)
-    };
+    if (reason === 'quota_exhausted') this.quotaExhausted = true;
+    return { reason, formattedError: formatBridgeErrorWithFallbackTag(primaryDetail, reason) };
   }
 
   async *dispatchPrompt(params: BridgeDispatchParams): AsyncIterable<EventEnvelope> {

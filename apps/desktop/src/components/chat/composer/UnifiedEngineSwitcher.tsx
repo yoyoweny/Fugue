@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { isGenericEngineModelAlias } from '@fugue/client-core';
 import { CaretDown, CaretRight, Laptop } from '@phosphor-icons/react';
 import type {
   AcpAgentDescriptor,
@@ -265,17 +266,22 @@ export function UnifiedEngineSwitcher({
                   onMouseEnter={() => setHoveredKey(agent.key)}
                   onFocus={() => setHoveredKey(agent.key)}
                   onClick={() => {
-                    if (agent.ready) {
-                      const nextModel =
-                        (effectiveEngineType === agent.key && effectiveModelId) ||
-                        agent.defaultModel ||
-                        agent.models[0]?.modelId ||
-                        agent.key;
-                      onSelectEngineModel(agent.key, nextModel);
-                      setOpen(false);
-                    } else {
-                      setHoveredKey(agent.key);
+                    setHoveredKey(agent.key);
+                    if (!agent.ready) return;
+                    const preserved =
+                      effectiveEngineType === agent.key &&
+                      effectiveModelId.trim().length > 0 &&
+                      !isGenericEngineModelAlias(agent.key, effectiveModelId)
+                        ? effectiveModelId.trim()
+                        : undefined;
+                    if (agent.models.length > 0) {
+                      if (activeRemoteTarget || effectiveEngineType !== agent.key) {
+                        onSelectEngineModel(agent.key, preserved || agent.defaultModel || agent.models[0]!.modelId);
+                      }
+                      return;
                     }
+                    onSelectEngineModel(agent.key, preserved || agent.defaultModel || agent.key);
+                    setOpen(false);
                   }}
                   className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[7px] px-2 text-left text-[12px] transition-colors cursor-pointer ${
                     isPreviewed || isSelected
@@ -320,7 +326,6 @@ export function UnifiedEngineSwitcher({
                 const targetDirect = enabledModels.find((item) => item.modelId === effectiveModelId) ?? enabledModels[0];
                 if (targetDirect && (effectiveEngineType !== 'native' || activeRemoteTarget)) {
                   onSelectEngineModel('native', targetDirect.modelId);
-                  setOpen(false);
                 }
               }}
               className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[7px] px-2 text-left text-[12px] transition-colors cursor-pointer ${

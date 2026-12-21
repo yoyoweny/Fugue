@@ -471,11 +471,34 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
         onClose: vi.fn()
       })
     );
-    // For hovered acp:claude-code while active is acp:dsh, activeAcpConfigOptions ('low') must NOT override claude-code's 'high'
-    expect(rightPaneHtml).toContain(
+    // For hovered acp:claude-code while active is acp:dsh (not selected yet), thought_level options stay hidden until a concrete model is selected on that engine
+    expect(rightPaneHtml).not.toContain('data-testid="switcher-config-thought_level-high"');
+    const selectedClaudePaneHtml = renderToStaticMarkup(
+      createElement(EngineSwitcherRightPane, {
+        paneRef: { current: null },
+        locale: 'zh-CN',
+        m: getMessages('zh-CN'),
+        hoveredKey: 'acp:claude-code',
+        effectiveEngineType: 'acp:claude-code',
+        effectiveModelId: 'claude-sonnet-4-6',
+        previewLocalAgent: claudePreview,
+        activeAcpConfigOptions: { thought_level: 'high' },
+        directGroups: groups,
+        remoteItems: [],
+        thinkingCapability: { mode: 'none', efforts: [] },
+        validEffortValue: 'default',
+        availableEffortOptions: [],
+        onKeyDown: vi.fn(),
+        onSelectEngineModel: vi.fn(),
+        onSelectAcpConfigOption: vi.fn(),
+        onOpenSettings: vi.fn(),
+        onClose: vi.fn()
+      })
+    );
+    expect(selectedClaudePaneHtml).toContain(
       'data-testid="switcher-config-thought_level-high" aria-pressed="true"'
     );
-    expect(rightPaneHtml).toContain(
+    expect(selectedClaudePaneHtml).toContain(
       'data-testid="switcher-config-thought_level-low" aria-pressed="false"'
     );
 
@@ -2419,7 +2442,8 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     (nativeBtnA!.props.onClick as () => void)();
     expect(onSelectRemoteReturn).toHaveBeenCalledTimes(1);
     expect(onSelectRemoteReturn).toHaveBeenCalledWith('native', 'claude-sonnet-4-5');
-    expect(findByTestId(remoteSwitcher.renderTree(), 'switcher-engine-native')).toBeUndefined();
+    // Left-column Direct API click keeps popover open so user can pick a specific model on the right
+    expect(findByTestId(remoteSwitcher.renderTree(), 'switcher-engine-native')).toBeDefined();
 
     // Case B: Switching from local ACP agent whose model is NOT in `enabledModels` falls back to `enabledModels[0]` (`gpt-5`)
     const onSelectFromAcp = vi.fn();
@@ -2879,7 +2903,7 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     expect(fallbackDesc.engineType).toBe('acp:custom:dup-check');
     r16Store.dispose();
 
-    // 13d. P2-4: `UnifiedEngineSwitcher` left-column click & `EngineSwitcherRightPane` config-option click prioritize `defaultModel` over `models[0]`
+    // 13d. P2-4 + model-first thinking gate: left-column click prioritizes `defaultModel` over `models[0]` while keeping popover open; `thought_level` configOptions render ONLY once a concrete model is selected on that engine
     const onSelectLocalDefault = vi.fn();
     const defaultModelAgents = makeAcpAgents({
       'claude-code': {
@@ -2913,41 +2937,68 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     (findByTestId(localDefaultSwitcher.renderTree(), 'switcher-engine-claude-code')!.props.onClick as () => void)();
     expect(onSelectLocalDefault).toHaveBeenCalledTimes(1);
     expect(onSelectLocalDefault).toHaveBeenCalledWith('acp:claude-code', 'claude-opus-4-1');
+    expect(findByTestId(localDefaultSwitcher.renderTree(), 'unified-engine-switcher-popover')).toBeDefined();
 
-    const onSelectConfigDefault = vi.fn();
-    const rightPaneTree = EngineSwitcherRightPane({
+    const previewClaudeAgent = {
+      key: 'acp:claude-code' as const,
+      id: 'claude-code',
+      displayName: 'Claude Code',
+      command: 'claude',
+      ready: true,
+      status: 'available' as const,
+      quotaExhausted: false,
+      defaultModel: 'claude-opus-4-1',
+      models: [
+        { modelId: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' },
+        { modelId: 'claude-opus-4-1', name: 'Claude Opus 4.1' }
+      ],
+      configOptions: [
+        {
+          id: 'reasoning_effort',
+          name: 'Reasoning',
+          category: 'thought_level',
+          currentValue: 'medium',
+          options: [
+            { value: 'medium', name: 'Medium' },
+            { value: 'high', name: 'High' }
+          ]
+        }
+      ]
+    };
+
+    // Before selecting a concrete model on `acp:claude-code`, `thought_level` options stay hidden
+    const hiddenThinkingPane = EngineSwitcherRightPane({
       paneRef: { current: null },
       locale: 'en',
       m: getMessages('en'),
       hoveredKey: 'acp:claude-code',
       effectiveEngineType: 'native',
       effectiveModelId: 'gpt-5',
-      previewLocalAgent: {
-        key: 'acp:claude-code',
-        id: 'claude-code',
-        displayName: 'Claude Code',
-        command: 'claude',
-        ready: true,
-        status: 'available',
-        quotaExhausted: false,
-        defaultModel: 'claude-opus-4-1',
-        models: [
-          { modelId: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' },
-          { modelId: 'claude-opus-4-1', name: 'Claude Opus 4.1' }
-        ],
-        configOptions: [
-          {
-            id: 'reasoning_effort',
-            name: 'Reasoning',
-            category: 'thought_level',
-            currentValue: 'medium',
-            options: [
-              { value: 'medium', name: 'Medium' },
-              { value: 'high', name: 'High' }
-            ]
-          }
-        ]
-      },
+      previewLocalAgent: previewClaudeAgent,
+      directGroups: [],
+      remoteItems: [],
+      activeRemoteTarget: null,
+      thinkingCapability: { mode: 'none', efforts: [] },
+      validEffortValue: 'default',
+      availableEffortOptions: [],
+      onSelectEngineModel: vi.fn(),
+      onSelectAcpConfigOption: vi.fn(),
+      onOpenSettings: vi.fn(),
+      onClose: vi.fn(),
+      onKeyDown: vi.fn()
+    });
+    expect(findByTestId(hiddenThinkingPane, 'switcher-config-reasoning_effort-high')).toBeUndefined();
+
+    // Once a concrete model (`claude-opus-4-1`) is selected on `acp:claude-code`, `thought_level` renders and dispatches
+    const onSelectConfigDefault = vi.fn();
+    const rightPaneTree = EngineSwitcherRightPane({
+      paneRef: { current: null },
+      locale: 'en',
+      m: getMessages('en'),
+      hoveredKey: 'acp:claude-code',
+      effectiveEngineType: 'acp:claude-code',
+      effectiveModelId: 'claude-opus-4-1',
+      previewLocalAgent: previewClaudeAgent,
       directGroups: [],
       remoteItems: [],
       activeRemoteTarget: null,

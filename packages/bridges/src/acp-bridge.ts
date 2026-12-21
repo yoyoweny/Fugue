@@ -5,6 +5,7 @@ export {
   AcpBridge,
   AcpProcessPool,
   DEFAULT_ACP_CANCEL_GRACE_MS,
+  DEFAULT_ACP_METADATA_PROBE_TIMEOUT_MS,
   DEFAULT_ACP_POOL_IDLE_TTL_MS,
   applyCrossEngineHandoffToPrompt,
   buildAcpPoolKey,
@@ -18,6 +19,7 @@ export {
   getAcpPresetSpec,
   getWellKnownAcpSearchDirs,
   listAcpPresetSpecs,
+  probeAcpSessionMetadata,
   resolveSandboxedAcpPath,
   type AcpBridgeOptions,
   type AcpDiagnosticTarget,
@@ -33,5 +35,6 @@ export {
   type BuildCrossEngineHandoffOptions,
   type DiagnoseAcpHealthOptions,
   type DiscoverAcpBinaryOptions,
-  type PooledAcpProcessEntry
+  type PooledAcpProcessEntry,
+  type ProbeAcpSessionMetadataOptions
 } from './acp/index.js';

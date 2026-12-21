@@ -976,7 +976,7 @@ describe('Demo Workbench Snapshot & WorkbenchStore', () => {
       reason: 'quota_exhausted',
       detail: 'ChatGPT.app Codex weekly quota reached; continuing seamlessly on claude-sonnet-4-5.'
     });
-    expect(state.statusBanner).toContain('Codex CLI');
+    expect(state.statusBanner).toContain('Codex');
     expect(state.statusBanner).not.toContain('bridge:codex');
     expect(state.statusBanner).toContain('claude-sonnet-4-5');
     expect(
@@ -1685,7 +1685,7 @@ describe('Fugue v0.1.2 Trust-First IA, Standalone Chats & Opt-In Models/Bridges'
         snap0.models,
         snap0.configuredModels
       )
-    ).toEqual({ mode: 'effort_levels', efforts: ['low', 'medium', 'high', 'max'] });
+    ).toEqual({ mode: 'effort_levels', efforts: ['low', 'medium', 'high'] });
 
     // 2. Starting a new-chat draft does NOT create an empty junk conversation in sidebar yet
     const initialAgentCount = store.getSnapshot().agents.length;
@@ -7737,7 +7737,7 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
     ).toBe('none');
     expect(formatEngineLabel('acp:claude-code', 'zh-CN')).toBe('Claude Code');
     expect(formatEngineLabel('acp:codex', 'en')).toBe('Codex');
-    expect(formatEngineLabel('acp:gemini', 'zh-CN')).toBe('Gemini CLI');
+    expect(formatEngineLabel('acp:gemini', 'zh-CN')).toBe('Gemini');
     expect(formatEngineLabel('acp:dsh', 'en')).toBe('DSH');
     expect(formatEngineLabel('acp:opencode', 'zh-CN')).toBe('OpenCode');
     expect(formatEngineLabel('acp:custom:my-agent', 'en')).toBe('my-agent');

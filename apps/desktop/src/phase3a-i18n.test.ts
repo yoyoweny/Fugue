@@ -362,6 +362,6 @@ describe('Phase 3A desktop i18n decomposition, terminology audit & new copy cove
     expect(zh.rightPanel.swarm.worktreeBadge).toBe('独立分支工作区');
     expect(en.rightPanel.swarm.worktreeBadge).toBe('Isolated Branch');
     expect(formatTrustDomainOption('external_bridge', 'zh-CN').label).toBe('本机智能体');
-    expect(formatTrustDomainOption('external_bridge', 'en').label).toBe('Local CLI Engine');
+    expect(formatTrustDomainOption('external_bridge', 'en').label).toBe('Local Agent');
   });
 });

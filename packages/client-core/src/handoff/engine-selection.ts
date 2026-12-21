@@ -25,9 +25,9 @@ const ENGINE_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   'acp:dsh': 'DSH',
   'acp:claude-code': 'Claude Code',
   'acp:codex': 'Codex',
-  'acp:gemini': 'Gemini CLI',
+  'acp:gemini': 'Gemini',
   'acp:opencode': 'OpenCode',
-  'bridge:codex': 'Codex CLI',
+  'bridge:codex': 'Codex',
   'bridge:opencode': 'OpenCode'
 };
 

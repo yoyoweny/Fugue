@@ -94,8 +94,8 @@ export const EN_CHAT: ChatDomainMessages = {
       'Swarm mode: Coordinator can spawn parallel workers for complex tasks (increases token usage)',
     choiceBlockedPlaceholder:
       'Type your answer or instruction directly here, or pick an option above…',
-    engineGroupLocalAcp: 'Local CLI Agents',
-    engineGroupLocalCli: 'Local CLI Agents',
+    engineGroupLocalAcp: 'Local Agents',
+    engineGroupLocalCli: 'Local Agents',
     engineGroupRemoteDevices: 'Other Online Devices',
     engineGroupDirectApi: 'Direct Models',
     subscriptionBadge: 'Plan',

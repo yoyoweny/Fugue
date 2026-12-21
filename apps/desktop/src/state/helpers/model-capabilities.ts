@@ -1,10 +1,15 @@
+import { isGenericEngineModelAlias } from '@fugue/client-core';
 import {
-  ALL_REASONING_EFFORTS,
   DEFAULT_REASONING_EFFORTS,
   inferProviderAccountId,
   isAcpEngineType,
+  normalizeExplicitReasoningEffort,
   normalizeReasoningEffort,
   resolveModelThinkingSupport,
+  type AcpAgentDescriptor,
+  type AcpSessionConfigOption,
+  type AcpSessionHandleState,
+  type AcpSessionModelInfo,
   type AgentEngineType,
   type ExplicitReasoningEffort,
   type ModelProfile,
@@ -105,27 +110,110 @@ export interface ResolvedThinkingCapability {
   defaultEffort?: ExplicitReasoningEffort;
 }
 
+function findMatchingAcpModel(
+  models: readonly AcpSessionModelInfo[] | undefined,
+  modelId: string
+): AcpSessionModelInfo | undefined {
+  if (!models || models.length === 0) return undefined;
+  const exact = models.find((m) => m.modelId === modelId);
+  if (exact) return exact;
+  const lower = modelId.toLowerCase();
+  return models.find((m) => m.modelId.toLowerCase() === lower);
+}
+
+function resolveCapabilityFromThoughtConfigOptions(
+  configOptions: readonly AcpSessionConfigOption[] | undefined
+): ResolvedThinkingCapability | undefined {
+  if (!configOptions || configOptions.length === 0) return undefined;
+  const thoughtOpt = configOptions.find(
+    (opt) => opt.category === 'thought_level' || /thought|reason|effort/i.test(opt.id)
+  );
+  if (!thoughtOpt) return undefined;
+  const seen = new Set<ExplicitReasoningEffort>();
+  const efforts: ExplicitReasoningEffort[] = [];
+  for (const choice of thoughtOpt.options) {
+    const norm = normalizeExplicitReasoningEffort(choice.value);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      efforts.push(norm);
+    }
+  }
+  if (efforts.length === 0) return undefined;
+  const defaultEffort = normalizeExplicitReasoningEffort(thoughtOpt.currentValue);
+  return {
+    mode: 'effort_levels',
+    efforts,
+    ...(defaultEffort !== undefined ? { defaultEffort } : {})
+  };
+}
+
 /**
- * Resolves the authoritative thinking capability for an engine + model pair across
- * Codex CLI bridges, configured user overrides, and built-in model profiles.
+ * Resolves the authoritative thinking capability for an engine + concrete model pair.
+ * Strictly hides thinking controls (`mode: 'none'`) whenever no concrete model is selected
+ * (empty or generic engine alias like `'acp:codex'` / `'codex-default'`), and derives ACP
+ * reasoning tiers from discovered per-model metadata or advertised `thought_level` configOptions.
  */
 export function resolveActiveThinkingCapability(
   engineType: AgentEngineType,
   modelId: string,
   models: readonly ModelProfile[],
-  configuredModels: readonly ProviderModelConfigItem[]
+  configuredModels: readonly ProviderModelConfigItem[],
+  acpAgents?: readonly AcpAgentDescriptor[],
+  acpHandleState?: AcpSessionHandleState
 ): ResolvedThinkingCapability {
-  if (engineType === 'bridge:codex' || engineType === 'acp:codex') {
-    return {
-      mode: 'effort_levels',
-      efforts: ALL_REASONING_EFFORTS
-    };
-  }
-  if (engineType === 'bridge:opencode' || isAcpEngineType(engineType)) {
+  const cleanModelId = modelId.trim();
+  if (!cleanModelId || isGenericEngineModelAlias(engineType, cleanModelId)) {
     return { mode: 'none', efforts: [] };
   }
 
-  const configured = configuredModels.find((item) => item.modelId === modelId);
+  if (engineType !== 'native') {
+    const liveHandle =
+      acpHandleState && acpHandleState.engineType === engineType ? acpHandleState : undefined;
+    const acpDesc = acpAgents?.find(
+      (a) => a.engineType === engineType || (engineType === 'bridge:codex' && a.engineType === 'acp:codex')
+    );
+
+    const matchedModel =
+      findMatchingAcpModel(liveHandle?.availableModels, cleanModelId) ??
+      findMatchingAcpModel(acpDesc?.discoveredModels, cleanModelId);
+    if (matchedModel) {
+      if (matchedModel.supportedReasoningEfforts && matchedModel.supportedReasoningEfforts.length > 0) {
+        return {
+          mode: 'effort_levels',
+          efforts: [...matchedModel.supportedReasoningEfforts],
+          ...(matchedModel.defaultReasoningEffort !== undefined
+            ? { defaultEffort: matchedModel.defaultReasoningEffort }
+            : {})
+        };
+      }
+      // Explicitly discovered model with no supported reasoning efforts -> check configOptions or hide.
+      const fromOpts =
+        resolveCapabilityFromThoughtConfigOptions(liveHandle?.configOptions) ??
+        resolveCapabilityFromThoughtConfigOptions(acpDesc?.discoveredConfigOptions);
+      return fromOpts ?? { mode: 'none', efforts: [] };
+    }
+
+    const fromConfigOpts =
+      resolveCapabilityFromThoughtConfigOptions(liveHandle?.configOptions) ??
+      resolveCapabilityFromThoughtConfigOptions(acpDesc?.discoveredConfigOptions);
+    if (fromConfigOpts) {
+      return fromConfigOpts;
+    }
+
+    // Conservative Codex fallback ONLY when a concrete model slug is selected and local
+    // models_cache metadata is unavailable.
+    if (engineType === 'acp:codex' || engineType === 'bridge:codex') {
+      return {
+        mode: 'effort_levels',
+        efforts: DEFAULT_REASONING_EFFORTS
+      };
+    }
+    if (engineType === 'bridge:opencode' || isAcpEngineType(engineType)) {
+      return { mode: 'none', efforts: [] };
+    }
+  }
+
+  const configured = configuredModels.find((item) => item.modelId === cleanModelId);
   if (configured?.thinkingSupport !== undefined) {
     if (configured.thinkingSupport === 'none') {
       return { mode: 'none', efforts: [] };
@@ -146,7 +234,7 @@ export function resolveActiveThinkingCapability(
     };
   }
 
-  const profile = models.find((m) => m.id === modelId);
+  const profile = models.find((m) => m.id === cleanModelId);
   if (profile) {
     return resolveModelThinkingSupport(profile.capabilities);
   }
@@ -159,10 +247,19 @@ export function clampEffortForCapability(
   modelId: string,
   requested: ReasoningEffortLevel | undefined,
   models: readonly ModelProfile[],
-  configuredModels: readonly ProviderModelConfigItem[]
+  configuredModels: readonly ProviderModelConfigItem[],
+  acpAgents?: readonly AcpAgentDescriptor[],
+  acpHandleState?: AcpSessionHandleState
 ): ReasoningEffortLevel {
   const normalized = normalizeReasoningEffort(requested) ?? 'default';
-  const cap = resolveActiveThinkingCapability(engineType, modelId, models, configuredModels);
+  const cap = resolveActiveThinkingCapability(
+    engineType,
+    modelId,
+    models,
+    configuredModels,
+    acpAgents,
+    acpHandleState
+  );
   if (cap.mode !== 'effort_levels') {
     return 'default';
   }

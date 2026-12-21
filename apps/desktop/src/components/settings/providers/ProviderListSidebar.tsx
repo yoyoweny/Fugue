@@ -56,7 +56,7 @@ export function ProviderListSidebar({
         {useLegacyBridgesOnly ? (
           (['bridge:codex', 'bridge:opencode'] as const).map((engineType) => {
             const bridge = bridges.find((b) => b.engineType === engineType);
-            const label = engineType === 'bridge:codex' ? 'Codex CLI' : 'OpenCode';
+            const label = engineType === 'bridge:codex' ? 'Codex' : 'OpenCode';
             const selected = selectedProvider === engineType;
             return (
               <button

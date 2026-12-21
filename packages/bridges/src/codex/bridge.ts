@@ -14,8 +14,18 @@ import {
   sanitizeBridgeChildEnv,
   truncatePreview
 } from '../bridge-utils.js';
-import type { BridgeDispatchParams, BridgeFailureReason, ExternalRuntimeBridge } from '../types.js';
+import type {
+  AcpBridgeDiscoveredMetadata,
+  BridgeDispatchParams,
+  BridgeFailureReason,
+  ExternalRuntimeBridge
+} from '../types.js';
 import { createCodexStreamParserState, parseCodexJsonlLine } from './jsonl-parser.js';
+import {
+  isCodexGenericModelAlias,
+  readCodexLocalModelCatalog,
+  resolveSafeCodexExecModel
+} from './model-catalog.js';
 import { attachCodexProcessStream, probeCodexBinaryAvailability } from './process-runner.js';
 import {
   killBridgeProcessGroup,
@@ -53,6 +63,7 @@ export class CodexBridge implements ExternalRuntimeBridge {
 
   private readonly binaryPath: string;
   private readonly model: string;
+  private readonly hasExplicitModel: boolean;
   private readonly reasoningEffort: CodexReasoningEffort;
   private readonly sandboxMode: CodexSandboxMode;
   private readonly approvalPolicy: CodexApprovalPolicy;
@@ -76,7 +87,9 @@ export class CodexBridge implements ExternalRuntimeBridge {
       platform: options.platform,
       existsSyncImpl: options.existsSyncImpl
     });
-    this.model = options.model?.trim() || DEFAULT_CODEX_MODEL;
+    const rawConfiguredModel = options.model?.trim();
+    this.hasExplicitModel = Boolean(rawConfiguredModel && !isCodexGenericModelAlias(rawConfiguredModel));
+    this.model = this.hasExplicitModel ? rawConfiguredModel! : DEFAULT_CODEX_MODEL;
     this.reasoningEffort =
       normalizeReasoningEffort(options.reasoningEffort) ?? DEFAULT_CODEX_REASONING_EFFORT;
     this.sandboxMode = options.sandboxMode ?? DEFAULT_CODEX_SANDBOX_MODE;
@@ -93,39 +106,31 @@ export class CodexBridge implements ExternalRuntimeBridge {
     this.killProcessGroupImpl = options.killProcessGroupImpl ?? killBridgeProcessGroup;
   }
 
-  getResolvedBinaryPath(): string {
-    return this.binaryPath;
-  }
+  getResolvedBinaryPath(): string { return this.binaryPath; }
+  getConfiguredModel(): string { return this.model; }
 
-  getConfiguredModel(): string {
-    return this.model;
-  }
+  getConfiguredReasoningEffort(): CodexReasoningEffort { return this.reasoningEffort; }
+  isQuotaExhausted(): boolean { return this.quotaExhausted; }
+  resetQuotaStatus(): void { this.quotaExhausted = false; }
 
-  getConfiguredReasoningEffort(): CodexReasoningEffort {
-    return this.reasoningEffort;
-  }
-
-  isQuotaExhausted(): boolean {
-    return this.quotaExhausted;
-  }
-
-  resetQuotaStatus(): void {
-    this.quotaExhausted = false;
+  getDiscoveredMetadata(): AcpBridgeDiscoveredMetadata | undefined {
+    const catalog = readCodexLocalModelCatalog({ env: this.buildEnv() });
+    if (catalog.models.length === 0 && !catalog.defaultModel) {
+      return undefined;
+    }
+    return {
+      ...(catalog.models.length > 0 ? { models: catalog.models } : {}),
+      ...(catalog.defaultModel !== undefined ? { defaultModel: catalog.defaultModel } : {})
+    };
   }
 
   private buildEnv(): NodeJS.ProcessEnv {
     // Preserve host proxy & developer env vars while strictly stripping FUGUE_* and ELECTRON_* secrets (`SEC-01`).
-    const merged: NodeJS.ProcessEnv = {
-      ...sanitizeBridgeChildEnv(process.env),
-      ...CODEX_NON_INTERACTIVE_ENV
-    };
-    const sanitizedExtra = sanitizeBridgeChildEnv(this.extraEnv);
-    for (const [k, v] of Object.entries(sanitizedExtra)) {
+    const merged: NodeJS.ProcessEnv = { ...sanitizeBridgeChildEnv(process.env), ...CODEX_NON_INTERACTIVE_ENV };
+    for (const [k, v] of Object.entries(sanitizeBridgeChildEnv(this.extraEnv))) {
       if (k.toLowerCase() === 'path') {
         for (const existingKey of Object.keys(merged)) {
-          if (existingKey.toLowerCase() === 'path' && existingKey !== k) {
-            delete merged[existingKey];
-          }
+          if (existingKey.toLowerCase() === 'path' && existingKey !== k) delete merged[existingKey];
         }
       }
       merged[k] = v;
@@ -133,34 +138,17 @@ export class CodexBridge implements ExternalRuntimeBridge {
     return merged;
   }
 
-  private classifyAndTrackFailure(
-    detail: string,
-    extraContext?: string
-  ): {
-    reason: BridgeFailureReason;
-    formattedError: string;
-  } {
-    const combined =
-      extraContext && extraContext.trim().length > 0 ? `${detail}\n${extraContext}` : detail;
+  private classifyAndTrackFailure(detail: string, extraContext?: string): { reason: BridgeFailureReason; formattedError: string } {
+    const combined = extraContext?.trim() ? `${detail}\n${extraContext}` : detail;
     const reason = classifyBridgeFailureReason(combined);
-    if (reason === 'quota_exhausted') {
-      this.quotaExhausted = true;
-    }
-    return {
-      reason,
-      formattedError: formatBridgeErrorWithFallbackTag(detail, reason)
-    };
+    if (reason === 'quota_exhausted') this.quotaExhausted = true;
+    return { reason, formattedError: formatBridgeErrorWithFallbackTag(detail, reason) };
   }
 
   async isAvailable(): Promise<boolean> {
     if (this.availabilityCheck) {
-      try {
-        return await this.availabilityCheck();
-      } catch {
-        return false;
-      }
+      try { return await this.availabilityCheck(); } catch { return false; }
     }
-
     return probeCodexBinaryAvailability({
       binaryPath: this.binaryPath,
       env: this.buildEnv(),
@@ -207,10 +195,18 @@ export class CodexBridge implements ExternalRuntimeBridge {
     const runStartMs = Date.now();
 
     const trimmedOverrideModel = params.model?.trim();
-    const effectiveModel =
-      trimmedOverrideModel && trimmedOverrideModel.length > 0 ? trimmedOverrideModel : this.model;
+    const effectiveModel = resolveSafeCodexExecModel({
+      requestedModel: trimmedOverrideModel,
+      configuredModel: this.model,
+      hasExplicitConfiguredModel: this.hasExplicitModel,
+      env: this.buildEnv()
+    });
     const effectiveModelId =
-      trimmedOverrideModel && trimmedOverrideModel.length > 0 ? trimmedOverrideModel : this.modelId;
+      trimmedOverrideModel && !isCodexGenericModelAlias(trimmedOverrideModel)
+        ? trimmedOverrideModel
+        : !isCodexGenericModelAlias(this.modelId) && this.hasExplicitModel
+          ? this.modelId
+          : effectiveModel;
 
     yield sequencer.next({
       type: 'run.started',

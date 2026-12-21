@@ -74,7 +74,7 @@ export const EN_SYNC: SyncDomainMessages = {
     deviceNameLabel: 'Device name',
     hostRelayToggleTitle: 'Allow other devices to invoke Local Engine',
     hostRelayToggleDesc:
-      'Lets your phone or other desktops invoke workspaces and local CLI engines on this machine.',
+      'Lets your phone or other desktops invoke workspaces and local agents on this machine.',
     noOtherDevices: 'Only this device is connected so far. Sign in on another device to link them.',
     thisDeviceTag: '(This device)',
     online: 'Online',

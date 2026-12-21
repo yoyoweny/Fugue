@@ -18,13 +18,10 @@ import type {
 } from '@fugue/protocol';
 import { OrchestratorValidationError } from '../orchestrator.js';
 import {
-  buildUpsertedAcpAgent,
-  cloneAcpAgentConfig,
-  cloneBridgeConfig,
-  listMergedAcpAgents,
-  normalizeBridgeConfig,
-  sanitizeAcpCustomId
+  buildUpsertedAcpAgent, cloneAcpAgentConfig, cloneBridgeConfig,
+  listMergedAcpAgents, normalizeBridgeConfig, sanitizeAcpCustomId
 } from './acp-config.js';
+import { applyDiscoveredMetadataToStoredAcpAgent, type StoredAcpProbeMetadataPatch } from './acp-metadata.js';
 import {
   cloneEmbeddingConfig,
   cloneMcpServer,
@@ -104,11 +101,7 @@ export class RuntimeSettingsStore {
 
   getStoredAcpAgent(idOrEngineType: string): StoredAcpAgentConfig | undefined {
     const trimmed = idOrEngineType.trim();
-    if (!trimmed) {
-      return undefined;
-    }
-    const all = this.listStoredAcpAgents();
-    return all.find((item) => item.id === trimmed || item.engineType === trimmed);
+    return trimmed ? this.listStoredAcpAgents().find((item) => item.id === trimmed || item.engineType === trimmed) : undefined;
   }
 
   async upsertStoredAcpAgent(params: AcpConfigureAgentRpcParams): Promise<StoredAcpAgentConfig> {
@@ -121,7 +114,7 @@ export class RuntimeSettingsStore {
     });
     return cloneAcpAgentConfig(saved);
   }
-  async recordStoredAcpAgentProbe(id: string, status: StoredAcpAgentConfig['lastKnownStatus'], detail?: string): Promise<void> {
+  async recordStoredAcpAgentProbe(id: string, status: StoredAcpAgentConfig['lastKnownStatus'], detail?: string, discovered?: StoredAcpProbeMetadataPatch): Promise<void> {
     const trimmed = id.trim();
     if (!trimmed) return;
     const cleanDetail = detail?.trim().slice(0, 400) || undefined;
@@ -131,6 +124,7 @@ export class RuntimeSettingsStore {
       if (!current) return;
       const next: StoredAcpAgentConfig = { ...cloneAcpAgentConfig(current), ...(status ? { lastKnownStatus: status } : {}) };
       if (cleanDetail) next.lastKnownDetail = cleanDetail; else delete next.lastKnownDetail;
+      applyDiscoveredMetadataToStoredAcpAgent(next, discovered);
       draft.acpAgents[current.id] = next;
     });
   }

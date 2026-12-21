@@ -132,7 +132,8 @@ export function setDraftModel(
       engineType,
       cleanModelId,
       prev.models,
-      prev.configuredModels
+      prev.configuredModels,
+      prev.acpAgents
     );
     const currentEffort = prev.newChatDraft.reasoningEffort;
     const nextEffort: ReasoningEffortLevel =

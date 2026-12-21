@@ -185,6 +185,9 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   getBridgeDiscoveredMetadata(engineType: BridgedAgentEngineType): AcpBridgeDiscoveredMetadata | undefined {
     return this.state.bridgeRegistry.getDiscoveredMetadata(engineType);
   }
+  probeBridgeMetadata(engineType: BridgedAgentEngineType, options?: { cwd?: string; timeoutMs?: number }): Promise<AcpBridgeDiscoveredMetadata | undefined> {
+    return this.state.bridgeRegistry.probeBridgeMetadata(engineType, options);
+  }
 
   attachSwarmEngine(engine: SwarmEngine): void { this.state.swarmEngine = engine; }
   attachWorktreeManager(manager: GitWorktreeManager): void { this.state.worktreeManager = manager; }

@@ -3,6 +3,7 @@ export {
   resolveCanonicalAcpAgentId,
   sanitizeAcpCustomId
 } from './acp-config.js';
+export { type StoredAcpProbeMetadataPatch } from './acp-metadata.js';
 export { sanitizeMcpServerConfigInput } from './mcp-sanitizer.js';
 export { RuntimeSettingsStore } from './settings-store.js';
 export {

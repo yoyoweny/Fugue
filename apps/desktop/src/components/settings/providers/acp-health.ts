@@ -211,15 +211,15 @@ export function getPresetNaturalDescription(
         : 'Reuses your local ChatGPT / Codex subscription and workspace tools, with auto-switch backup support.';
     case 'gemini':
       return zh
-        ? '直接连接本机 Gemini CLI 订阅与本地搜索、代码编辑能力。'
-        : 'Connects directly to your local Gemini CLI subscription and built-in workspace tools.';
+        ? '直接连接本机 Gemini 订阅与本地搜索、代码编辑能力。'
+        : 'Connects directly to your local Gemini subscription and built-in workspace tools.';
     case 'dsh':
       return zh
         ? '直接复用本机 DSH 智能体与工作区执行环境，免配置 API 密钥。'
         : 'Reuses your local DSH agent and workspace tools with no API key required.';
     case 'opencode':
       return zh
-        ? '直接复用本机 OpenCode 多模型命令行引擎与本地工作区工具。'
-        : 'Reuses your local OpenCode CLI engine setup and native workspace tools.';
+        ? '直接复用本机 OpenCode 多模型智能体与本地工作区工具。'
+        : 'Reuses your local OpenCode agent setup and native workspace tools.';
   }
 }

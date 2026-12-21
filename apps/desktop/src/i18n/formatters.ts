@@ -63,14 +63,14 @@ export function formatLifecycleState(state: AgentLifecycleState, locale: Effecti
 export function formatEngineLabel(engine: AgentEngineType, locale: EffectiveLocale): string {
   if (engine === 'acp:claude-code') return 'Claude Code';
   if (engine === 'acp:codex') return 'Codex';
-  if (engine === 'acp:gemini') return 'Gemini CLI';
+  if (engine === 'acp:gemini') return 'Gemini';
   if (engine === 'acp:dsh') return 'DSH';
   if (engine === 'acp:opencode') return 'OpenCode';
   if (engine.startsWith('acp:custom:')) {
     const customId = engine.slice('acp:custom:'.length).trim();
     return customId || (locale === 'zh-CN' ? '自定义引擎' : 'Custom Engine');
   }
-  if (engine === 'bridge:codex') return 'Codex CLI';
+  if (engine === 'bridge:codex') return 'Codex';
   if (engine === 'bridge:opencode') return 'OpenCode';
   return locale === 'zh-CN' ? 'API 直连' : 'Direct API';
 }
@@ -165,8 +165,8 @@ export function formatTrustDomainOption(
       };
     case 'external_bridge':
       return {
-        label: 'Local CLI Engine',
-        description: 'Routed through a local CLI engine; confidential blocked by default'
+        label: 'Local Agent',
+        description: 'Routed through a local agent; confidential blocked by default'
       };
     case 'public_cloud':
     default:

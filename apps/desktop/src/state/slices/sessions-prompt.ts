@@ -125,7 +125,9 @@ export async function sendPrompt(
         activeAgent.modelId,
         rawEffort,
         state.models,
-        state.configuredModels
+        state.configuredModels,
+        state.acpAgents,
+        ownRecordGet(state.acpHandleStateByAgent, targetAgentId)
       )
     : rawEffort;
 

@@ -140,7 +140,7 @@ describe('Phase U5 — ACP Switcher Order, Handoff Dividers & Unified Stage Sele
         }
       }
     });
-    expect(resolveTopBarCenterViewModel(store, store.getSnapshot(), t).primaryTitle).toBe('Gemini CLI · 2.5 Pro');
+    expect(resolveTopBarCenterViewModel(store, store.getSnapshot(), t).primaryTitle).toBe('Gemini · 2.5 Pro');
   });
 
   it('localizes Pocket Direct & Fugue Native labels, and clears stale direct summary notice upon converging to native host', () => {

@@ -72,6 +72,19 @@ export function EngineSwitcherRightPane({
     ? (BUILT_IN_ACP_PRESETS.find((p) => p.id === previewLocalAgent.id || p.engineType === previewLocalAgent.key)?.authHint ??
         `${previewLocalAgent.command} login`)
     : '';
+  const hasConcreteSelectedModel = Boolean(
+    !activeRemoteTarget &&
+      previewLocalAgent &&
+      effectiveEngineType === previewLocalAgent.key &&
+      effectiveModelId.trim().length > 0 &&
+      !isGenericEngineModelAlias(previewLocalAgent.key, effectiveModelId)
+  );
+  const isThinkingOption = (opt: { id: string; category?: string }) =>
+    opt.category === 'thought_level' || /thought|reason|effort/i.test(opt.id);
+  const visibleConfigOptions = previewLocalAgent
+    ? previewLocalAgent.configOptions.filter((opt) => !isThinkingOption(opt) || hasConcreteSelectedModel)
+    : [];
+  const hasVisibleThinkingConfig = visibleConfigOptions.some(isThinkingOption);
 
   return (
     <div
@@ -182,24 +195,23 @@ export function EngineSwitcherRightPane({
                 )}
               </div>
 
-              {previewLocalAgent.configOptions.length > 0 && (
+              {visibleConfigOptions.length > 0 && (
                 <>
                   <hr aria-hidden="true" className="my-2 border-0 border-t border-[var(--edge-whisper)]" />
                   <div className="flex flex-col gap-2 px-1.5 pb-1">
-                    {previewLocalAgent.configOptions.map((opt) => {
+                    {visibleConfigOptions.map((opt) => {
                       const currentVal =
                         effectiveEngineType === previewLocalAgent.key
                           ? ((activeAcpConfigOptions && Object.hasOwn(activeAcpConfigOptions, opt.id) ? activeAcpConfigOptions[opt.id] : undefined) ?? opt.currentValue)
                           : opt.currentValue;
                       const targetModelId =
+                        (hasConcreteSelectedModel ? effectiveModelId.trim() : undefined) ||
                         previewLocalAgent.defaultModel ||
                         previewLocalAgent.models[0]?.modelId ||
                         previewLocalAgent.key;
                       return (
                         <div key={opt.id} className="flex flex-col gap-1">
-                          <span className="px-0.5 text-[10.5px] font-medium text-[var(--ink-muted)]">
-                            {opt.name}
-                          </span>
+                          <span className="px-0.5 text-[10.5px] font-medium text-[var(--ink-muted)]">{opt.name}</span>
                           <div className="flex flex-wrap gap-1">
                             {opt.options.map((choice) => {
                               const active = currentVal === choice.value;
@@ -209,15 +221,7 @@ export function EngineSwitcherRightPane({
                                   type="button"
                                   data-testid={`switcher-config-${opt.id}-${choice.value}`}
                                   aria-pressed={active}
-                                  onClick={() =>
-                                    onSelectAcpConfigOption?.(
-                                      previewLocalAgent.key,
-                                      opt.id,
-                                      choice.value,
-                                      opt.category,
-                                      targetModelId
-                                    )
-                                  }
+                                  onClick={() => onSelectAcpConfigOption?.(previewLocalAgent.key, opt.id, choice.value, opt.category, targetModelId)}
                                   className={`rounded-md px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
                                     active
                                       ? 'bg-[var(--surface-active)] font-medium text-[var(--ink-primary)]'
@@ -235,17 +239,15 @@ export function EngineSwitcherRightPane({
                   </div>
                 </>
               )}
-              {previewLocalAgent.configOptions.length === 0 &&
-                effectiveEngineType === previewLocalAgent.key &&
+              {!hasVisibleThinkingConfig &&
+                hasConcreteSelectedModel &&
                 thinkingCapability.mode === 'effort_levels' &&
                 availableEffortOptions.length > 0 &&
                 onEffortChange && (
                   <>
                     <hr aria-hidden="true" className="my-2 border-0 border-t border-[var(--edge-whisper)]" />
                     <div className="flex flex-col gap-1 px-1.5 pb-1">
-                      <span className="px-0.5 text-[10.5px] font-medium text-[var(--ink-muted)]">
-                        {m.composer.effortPrefix}
-                      </span>
+                      <span className="px-0.5 text-[10.5px] font-medium text-[var(--ink-muted)]">{m.composer.effortPrefix}</span>
                       <div className="flex flex-wrap gap-1">
                         {availableEffortOptions.map((level) => {
                           const active = validEffortValue === level;
@@ -262,11 +264,7 @@ export function EngineSwitcherRightPane({
                                   : 'text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
                               }`}
                             >
-                              {formatEffortLabel(
-                                level,
-                                locale,
-                                level === 'default' ? thinkingCapability.defaultEffort : undefined
-                              )}
+                              {formatEffortLabel(level, locale, level === 'default' ? thinkingCapability.defaultEffort : undefined)}
                             </button>
                           );
                         })}

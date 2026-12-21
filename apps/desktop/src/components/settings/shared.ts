@@ -84,13 +84,13 @@ export const BUILT_IN_ACP_PRESETS: readonly NativeAgentPreset[] = [
   {
     id: 'gemini',
     engineType: 'acp:gemini',
-    displayName: 'Gemini CLI',
+    displayName: 'Gemini',
     defaultCommand: 'gemini',
     defaultArgs: ['--experimental-acp'],
     authHint: 'gemini auth',
-    descriptionZh: '直接连接本机 Gemini CLI 订阅与本地搜索、代码编辑能力。',
+    descriptionZh: '直接连接本机 Gemini 订阅与本地搜索、代码编辑能力。',
     descriptionEn:
-      'Connects directly to your local Gemini CLI subscription and built-in workspace tools.'
+      'Connects directly to your local Gemini subscription and built-in workspace tools.'
   },
   {
     id: 'opencode',

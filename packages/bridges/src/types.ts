@@ -91,6 +91,7 @@ export interface AcpBridgeSessionDispatchHint {
 export interface AcpBridgeDiscoveredMetadata {
   models?: AcpSessionModelInfo[];
   configOptions?: AcpSessionConfigOption[];
+  defaultModel?: string;
   capabilities?: AcpAgentCapabilities;
 }
 
@@ -137,6 +138,8 @@ export interface ExternalRuntimeBridge {
   evictSession?(agentId: string): Promise<void>;
   /** Optional Phase U2 hook to return cached models/configOptions/capabilities discovered from live sessions. */
   getDiscoveredMetadata?(): AcpBridgeDiscoveredMetadata | undefined;
+  /** Optional read-only probe to discover models/configOptions when user explicitly probes an ACP CLI. */
+  probeMetadata?(options?: { cwd?: string; timeoutMs?: number }): Promise<AcpBridgeDiscoveredMetadata | undefined>;
   /** Optional Phase U2 shutdown teardown killing all pooled child processes cleanly. */
   dispose?(): Promise<void>;
 }

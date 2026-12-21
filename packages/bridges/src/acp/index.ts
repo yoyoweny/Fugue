@@ -11,6 +11,11 @@ export {
   type PooledAcpProcessEntry
 } from './process-pool.js';
 export { AcpBridge, type AcpBridgeOptions } from './bridge.js';
+export {
+  DEFAULT_ACP_METADATA_PROBE_TIMEOUT_MS,
+  probeAcpSessionMetadata,
+  type ProbeAcpSessionMetadataOptions
+} from './metadata-probe.js';
 export { resolveSandboxedAcpPath } from './diff-tracker.js';
 export {
   defaultAcpProbeRunner,

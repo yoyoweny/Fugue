@@ -62,7 +62,7 @@ export function CustomAcpForm({
         <p className="text-[12.5px] leading-relaxed text-[var(--ink-muted)]">
           {zh
             ? '接入任意支持本地标准通信的命令行智能体，立即可在对话中统一调度。'
-            : 'Connect any local CLI engine supporting standard stdio agent communication.'}
+            : 'Connect any local agent supporting standard stdio agent communication.'}
         </p>
       </div>
 
@@ -75,7 +75,7 @@ export function CustomAcpForm({
           required
           value={name}
           onChange={(e) => onChangeName(e.target.value)}
-          placeholder={zh ? '例如：我的本地代码引擎' : 'e.g. My Local CLI'}
+          placeholder={zh ? '例如：我的本地智能体' : 'e.g. My Local Agent'}
           className={`w-full px-3 py-2 text-[12.5px] ${INPUT_FIELD_CLASS}`}
         />
       </div>

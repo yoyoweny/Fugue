@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { pickDefaultReadyEngine } from '@fugue/client-core';
+import { isGenericEngineModelAlias, pickDefaultReadyEngine } from '@fugue/client-core';
 import {
   DEFAULT_EXECUTION_PERMISSION_POLICY,
   normalizeReasoningEffort,
@@ -31,6 +31,7 @@ export function useModelSelectionState(
     enabledBridges,
     acpAgents = [],
     acpHealthById,
+    acpHandleState,
     cloudStatus,
     activeRemoteTarget = null,
     onRemoteTargetChange,
@@ -93,14 +94,17 @@ export function useModelSelectionState(
   const defaultPicked = useMemo(
     () =>
       pickDefaultReadyEngine({
-        acpAgents: acpAgents.map((a) => ({
-          engineType: a.engineType,
-          displayName: a.displayName,
-          enabled: a.enabled,
-          available: a.available,
-          quotaExhausted: a.quotaExhausted,
-          ...(a.defaultModel !== undefined ? { defaultModel: a.defaultModel } : {})
-        })),
+        acpAgents: acpAgents.map((a) => {
+          const pickedModel = a.defaultModel ?? a.discoveredModels?.[0]?.modelId;
+          return {
+            engineType: a.engineType,
+            displayName: a.displayName,
+            enabled: a.enabled,
+            available: a.available,
+            quotaExhausted: a.quotaExhausted,
+            ...(pickedModel !== undefined ? { defaultModel: pickedModel } : {})
+          };
+        }),
         directModels: enabledModels.map((item) => ({
           modelId: item.modelId,
           displayName: item.displayName,
@@ -135,7 +139,9 @@ export function useModelSelectionState(
     effectiveEngineType,
     effectiveModelId,
     models,
-    enabledModels
+    enabledModels,
+    acpAgents,
+    acpHandleState
   );
   const normalizedEffort = normalizeReasoningEffort(reasoningEffort) ?? 'default';
   const validEffortValue: ReasoningEffortLevel =
@@ -163,10 +169,14 @@ export function useModelSelectionState(
     if (effectiveEngineType !== 'native') {
       const matchingAcp = enabledAcpAgents.find((a) => a.engineType === effectiveEngineType);
       if (matchingAcp) {
-        return buildEngineModelKey(
-          matchingAcp.engineType,
-          matchingAcp.defaultModel?.trim() || matchingAcp.id
-        );
+        const chosenModel =
+          (!isGenericEngineModelAlias(matchingAcp.engineType, effectiveModelId)
+            ? effectiveModelId.trim()
+            : undefined) ||
+          matchingAcp.defaultModel?.trim() ||
+          matchingAcp.discoveredModels?.[0]?.modelId ||
+          matchingAcp.id;
+        return buildEngineModelKey(matchingAcp.engineType, chosenModel);
       }
       const matchingBridge = enabledBridges.find((b) => b.engineType === effectiveEngineType);
       if (matchingBridge) {
@@ -272,7 +282,14 @@ export function useModelSelectionState(
       return;
     }
     if (activeAgent) {
-      const nextCap = resolveActiveThinkingCapability(engineType, modelId, models, enabledModels);
+      const nextCap = resolveActiveThinkingCapability(
+        engineType,
+        modelId,
+        models,
+        enabledModels,
+        acpAgents,
+        acpHandleState
+      );
       const nextEffort: ReasoningEffortLevel =
         nextCap.mode === 'effort_levels' &&
         (validEffortValue === 'default' || nextCap.efforts.includes(validEffortValue))
