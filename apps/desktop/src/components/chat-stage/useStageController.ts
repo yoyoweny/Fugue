@@ -9,6 +9,7 @@ import {
   mapResolvedChoicesToMessages,
   resolveWorkingStatusLabel
 } from './thread-metrics';
+import { BottomPinController } from './scroll-pin-controller';
 import type { ChatStageProps } from './types';
 
 export const BACK_TO_BOTTOM_THRESHOLD_PX = 120;
@@ -67,8 +68,15 @@ export function useStageController({
   const [showBackToBottom, setShowBackToBottom] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const isNearBottomRef = useRef(true);
+  const prevMessagesCountRef = useRef(messages.length);
+  const bottomPinRef = useRef<BottomPinController | null>(null);
+  if (!bottomPinRef.current) {
+    bottomPinRef.current = new BottomPinController();
+  }
 
   const callbacksRef = useRef({
+    activeAgentId: activeAgent?.agentId,
+    onScrollTopChange,
     onOpenCitation,
     onPreviewArtifact,
     onOpenSettings,
@@ -78,6 +86,8 @@ export function useStageController({
     onRewindToMessage
   });
   callbacksRef.current = {
+    activeAgentId: activeAgent?.agentId,
+    onScrollTopChange,
     onOpenCitation,
     onPreviewArtifact,
     onOpenSettings,
@@ -217,53 +227,71 @@ export function useStageController({
   const lastUserPrompt = [...messages].reverse().find((item) => item.role === 'user')?.text;
   const latestErrorMsgId = [...messages].reverse().find((item) => item.kind === 'error')?.id;
 
+  const syncNearBottomState = useCallback((container: Pick<HTMLDivElement, 'scrollHeight' | 'scrollTop' | 'clientHeight'>) => {
+    const dist = container.scrollHeight - container.scrollTop - container.clientHeight;
+    isNearBottomRef.current = dist <= 80;
+    setShowBackToBottom(dist > BACK_TO_BOTTOM_THRESHOLD_PX);
+  }, []);
+
   const handleMessagesScroll = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
-    const distanceFromBottom =
-      container.scrollHeight - container.scrollTop - container.clientHeight;
-    isNearBottomRef.current = distanceFromBottom <= 80;
-    setShowBackToBottom(distanceFromBottom > BACK_TO_BOTTOM_THRESHOLD_PX);
+    if (bottomPinRef.current?.isActive()) {
+      isNearBottomRef.current = true;
+      setShowBackToBottom(false);
+      return;
+    }
+    syncNearBottomState(container);
     if (activeAgent?.agentId) {
       onScrollTopChange?.(activeAgent.agentId, container.scrollTop);
     }
-  }, [activeAgent?.agentId, onScrollTopChange, scrollContainerRef]);
+  }, [activeAgent?.agentId, onScrollTopChange, scrollContainerRef, syncNearBottomState]);
 
   const scrollToBottom = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
     isNearBottomRef.current = true;
     setShowBackToBottom(false);
-    container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
-  }, [scrollContainerRef]);
+    bottomPinRef.current?.start(container, (reason, target) => {
+      if (reason === 'user' || reason === 'disposed') return;
+      syncNearBottomState(target);
+      const agentId = callbacksRef.current.activeAgentId;
+      if (agentId) callbacksRef.current.onScrollTopChange?.(agentId, target.scrollTop);
+    });
+  }, [scrollContainerRef, syncNearBottomState]);
+
+  useEffect(() => () => bottomPinRef.current?.dispose(), []);
 
   const initialScrollTopRef = useRef(initialScrollTop);
   initialScrollTopRef.current = initialScrollTop;
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) {
+      bottomPinRef.current?.dispose();
       isNearBottomRef.current = true;
       return;
     }
     const savedTop = initialScrollTopRef.current;
     if (typeof savedTop === 'number' && savedTop > 0) {
+      bottomPinRef.current?.dispose();
       container.scrollTop = savedTop;
-      const dist = container.scrollHeight - container.scrollTop - container.clientHeight;
-      isNearBottomRef.current = dist <= 80;
-      setShowBackToBottom(dist > BACK_TO_BOTTOM_THRESHOLD_PX);
+      syncNearBottomState(container);
     } else {
-      isNearBottomRef.current = true;
-      setShowBackToBottom(false);
-      container.scrollTop = container.scrollHeight;
+      scrollToBottom();
     }
-  }, [activeAgent?.agentId, scrollContainerRef]);
+    return () => bottomPinRef.current?.dispose();
+  }, [activeAgent?.agentId, scrollContainerRef, scrollToBottom, syncNearBottomState]);
 
   useEffect(() => {
-    if (!isNearBottomRef.current) return;
+    const prevCount = prevMessagesCountRef.current;
+    prevMessagesCountRef.current = messages.length;
+    if (!isNearBottomRef.current || bottomPinRef.current?.isActive()) return;
     const container = scrollContainerRef.current;
     if (!container) return;
     if (isStreamingLastMessage) {
       container.scrollTop = container.scrollHeight;
+    } else if (prevCount === 0 && messages.length > 0) {
+      scrollToBottom();
     } else if (
       messages.length > 0 ||
       showWorkingStatusRow ||
@@ -281,7 +309,8 @@ export function useStageController({
     activeAgentPendingApprovals.length,
     pendingChoices.length,
     scrollContainerRef,
-    scrollEndRef
+    scrollEndRef,
+    scrollToBottom
   ]);
 
   const triggerPromptSend = async (
