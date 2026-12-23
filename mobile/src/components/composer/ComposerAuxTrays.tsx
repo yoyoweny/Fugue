@@ -21,26 +21,25 @@ import { formatVoiceElapsed } from './VoiceOverlayBar';
 
 export function QueuedPromptStrip({
   queuedPrompts,
-  isPocketMode,
   palette,
   t,
   hapticsEnabled,
-  onSendQueuedNow,
   onConvertQueuedToSteer,
   onRetractQueued
 }: {
   queuedPrompts: readonly QueuedMobilePrompt[];
-  isPocketMode: boolean;
+  isPocketMode?: boolean;
   palette: StudioPalette;
   t: MobileStrings;
   hapticsEnabled: boolean;
-  onSendQueuedNow: (queueId: string) => void;
+  onSendQueuedNow?: (queueId: string) => void;
   onConvertQueuedToSteer: (queueId: string) => void;
   onRetractQueued: (queueId: string) => void;
 }) {
-  const headQueued = queuedPrompts[0];
-  if (!headQueued) return null;
+  if (queuedPrompts.length === 0) return null;
   const maxMult = STUDIO_METRICS.maxChromeFontMultiplier;
+  const visiblePrompts = queuedPrompts.slice(0, 2);
+  const overflowCount = Math.max(0, queuedPrompts.length - visiblePrompts.length);
 
   return (
     <View
@@ -49,48 +48,42 @@ export function QueuedPromptStrip({
         { backgroundColor: palette.rail, borderColor: palette.hairline }
       ]}
     >
-      <View style={styles.queuedTopRow}>
-        <View style={[styles.queuedBadge, { backgroundColor: palette.elevated }]}>
-          <Text
-            maxFontSizeMultiplier={maxMult}
-            style={[styles.queuedBadgeText, { color: palette.inkSecondary }]}
-          >
-            {queuedPrompts.length > 1
-              ? t.queueBadgeMultiple(1, queuedPrompts.length)
-              : t.queueBadgeSingle}
-          </Text>
-        </View>
-        <Text
-          numberOfLines={1}
-          style={[styles.queuedPreviewText, { color: palette.inkPrimary }]}
-        >
-          {headQueued.prompt}
-        </Text>
-      </View>
-
-      <View style={styles.queuedActionsRow}>
-        <Pressable
-          onPress={() => {
-            triggerLightImpactHaptic(hapticsEnabled);
-            onSendQueuedNow(headQueued.id);
-          }}
-          hitSlop={6}
-          accessibilityRole="button"
-          style={[styles.queueChipPrimary, { backgroundColor: palette.ctaBg }]}
+      {visiblePrompts.map((item, idx) => (
+        <View
+          key={item.id}
+          style={[
+            styles.queuedTopRow,
+            idx > 0 ? { paddingTop: 6, borderTopWidth: STUDIO_METRICS.hairlineWidth, borderTopColor: palette.hairline } : null
+          ]}
         >
           <Text
-            maxFontSizeMultiplier={maxMult}
-            style={[styles.queueChipPrimaryText, { color: palette.ctaFg }]}
+            numberOfLines={1}
+            style={[styles.queuedPreviewText, { color: palette.inkPrimary }]}
           >
-            {t.queueSendNow}
+            {item.prompt}
           </Text>
-        </Pressable>
 
-        {!isPocketMode ? (
+          <Pressable
+            onPress={() => {
+              triggerLightImpactHaptic(hapticsEnabled);
+              onConvertQueuedToSteer(item.id);
+            }}
+            hitSlop={6}
+            accessibilityRole="button"
+            style={[styles.queueChipPrimary, { backgroundColor: palette.ctaBg }]}
+          >
+            <Text
+              maxFontSizeMultiplier={maxMult}
+              style={[styles.queueChipPrimaryText, { color: palette.ctaFg }]}
+            >
+              {t.queueSteerNowAction}
+            </Text>
+          </Pressable>
+
           <Pressable
             onPress={() => {
               triggerSelectionHaptic(hapticsEnabled);
-              onConvertQueuedToSteer(headQueued.id);
+              onRetractQueued(item.id);
             }}
             hitSlop={6}
             accessibilityRole="button"
@@ -98,30 +91,26 @@ export function QueuedPromptStrip({
           >
             <Text
               maxFontSizeMultiplier={maxMult}
-              style={[styles.queueChipText, { color: palette.inkPrimary }]}
+              style={[styles.queueChipText, { color: palette.inkSecondary }]}
             >
-              {t.queueConvertToSteer}
+              {t.queueEditAction}
             </Text>
           </Pressable>
-        ) : null}
+        </View>
+      ))}
 
-        <Pressable
-          onPress={() => {
-            triggerSelectionHaptic(hapticsEnabled);
-            onRetractQueued(headQueued.id);
-          }}
-          hitSlop={6}
-          accessibilityRole="button"
-          style={[styles.queueChip, { backgroundColor: palette.elevated }]}
-        >
-          <Text
-            maxFontSizeMultiplier={maxMult}
-            style={[styles.queueChipText, { color: palette.inkSecondary }]}
-          >
-            {t.queueRetract}
-          </Text>
-        </Pressable>
-      </View>
+      {overflowCount > 0 ? (
+        <View style={styles.queuedActionsRow}>
+          <View style={[styles.queuedBadge, { backgroundColor: palette.elevated }]}>
+              <Text
+                maxFontSizeMultiplier={maxMult}
+                style={[styles.queuedBadgeText, { color: palette.inkSecondary }]}
+              >
+                {t.queueOverflowChip(overflowCount)}
+              </Text>
+            </View>
+          </View>
+      ) : null}
     </View>
   );
 }

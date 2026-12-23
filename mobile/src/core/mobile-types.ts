@@ -2,8 +2,8 @@ import type {
   AgentEngineType, AgentInstanceSummary, AgentPlanSnapshot, AnchoredStateCard,
   CanonicalMessage, ChatFileAttachment, ChatImageAttachment, CloudDeviceEngineCapability,
   CloudDevicePlatform, CloudDeviceSummary, CloudSyncDomain, GeneralUserPreferences,
-  PersistedChatItem, ProviderDialect, ProviderFamily, ProviderModelConfigItem,
-  ReasoningEffortLevel, TokenUsage
+  MessageOriginEngineType, PersistedChatItem, ProviderDialect, ProviderFamily,
+  ProviderModelConfigItem, ReasoningEffortLevel, TokenUsage
 } from '@fugue/protocol';
 
 export const MOBILE_CLOUD_SYNC_DOMAINS: readonly CloudSyncDomain[] = [
@@ -65,6 +65,20 @@ export interface PendingToolApproval {
   feedback?: string;
 }
 
+export interface MobileMessageResponseVersion {
+  id: string;
+  text: string;
+  thinking?: string;
+  originEngineType?: MessageOriginEngineType;
+  originModelId?: string;
+  modelId?: string;
+  engineLabel?: string;
+  createdAt: number;
+  durationMs?: number;
+  thinkingDurationMs?: number;
+  usage?: TokenUsage;
+}
+
 export interface MobileChatMessage extends PersistedChatItem {
   originModelId?: string;
   streaming?: boolean;
@@ -77,6 +91,8 @@ export interface MobileChatMessage extends PersistedChatItem {
   diffIds?: string[];
   calibratedTsMs?: number;
   sourceDeviceId?: string;
+  responseVersions?: MobileMessageResponseVersion[];
+  activeVersionIndex?: number;
 }
 
 export interface MobileDiffEntry {

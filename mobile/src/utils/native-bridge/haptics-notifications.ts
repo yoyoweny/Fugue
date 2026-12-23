@@ -7,6 +7,7 @@ import type {
   ChatFileAttachment,
   ChatImageAttachment
 } from '../../core';
+import { compressImageAttachmentIfNeeded, TARGET_JPEG_QUALITY } from '../image-compression';
 
 export function triggerSelectionHaptic(enabled = true): void {
   if (!enabled) return;
@@ -54,7 +55,8 @@ export async function pickImageFromLibrary(): Promise<ChatImageAttachment | null
   const result = await ImagePicker.launchImageLibraryAsync({
     mediaTypes: ['images'],
     base64: true,
-    quality: 0.82
+    quality: TARGET_JPEG_QUALITY,
+    exif: false
   });
   const asset = result.assets?.[0];
   if (result.canceled || !asset || !asset.base64) {
@@ -68,14 +70,17 @@ export async function pickImageFromLibrary(): Promise<ChatImageAttachment | null
     rawMime === 'image/gif'
       ? rawMime
       : 'image/jpeg';
-  return {
-    id: `img_${Date.now()}`,
-    mimeType,
-    dataBase64: asset.base64,
-    fileName: asset.fileName ?? 'photo.jpg',
-    width: asset.width,
-    height: asset.height
-  };
+  return compressImageAttachmentIfNeeded(
+    {
+      id: `img_${Date.now()}`,
+      mimeType,
+      dataBase64: asset.base64,
+      fileName: asset.fileName ?? 'photo.jpg',
+      width: asset.width,
+      height: asset.height
+    },
+    { uri: asset.uri }
+  );
 }
 
 export async function capturePhotoWithCamera(): Promise<ChatImageAttachment | null> {
@@ -85,20 +90,24 @@ export async function capturePhotoWithCamera(): Promise<ChatImageAttachment | nu
   }
   const result = await ImagePicker.launchCameraAsync({
     base64: true,
-    quality: 0.8
+    quality: TARGET_JPEG_QUALITY,
+    exif: false
   });
   const asset = result.assets?.[0];
   if (result.canceled || !asset || !asset.base64) {
     return null;
   }
-  return {
-    id: `cam_${Date.now()}`,
-    mimeType: 'image/jpeg',
-    dataBase64: asset.base64,
-    fileName: asset.fileName ?? 'camera.jpg',
-    width: asset.width,
-    height: asset.height
-  };
+  return compressImageAttachmentIfNeeded(
+    {
+      id: `cam_${Date.now()}`,
+      mimeType: 'image/jpeg',
+      dataBase64: asset.base64,
+      fileName: asset.fileName ?? 'camera.jpg',
+      width: asset.width,
+      height: asset.height
+    },
+    { uri: asset.uri }
+  );
 }
 
 export async function pickTextOrCodeDocument(): Promise<ChatFileAttachment | null> {

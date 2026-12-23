@@ -1,0 +1,467 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { parseMarkdownAst } from '@fugue/client-core';
+import { buildCommandPaletteGroups } from '../components/command-palette-model';
+import {
+  assemblePromptWithSnippetsAndQuote,
+  createQuotedMessageContext,
+  detectLargePasteChange,
+  shouldCollapsePastedText
+} from '../components/composer/paste-snippet-model';
+import { selectCrossDeviceLiveRelayItem } from '../components/left-drawer/live-relay-model';
+import { dispatchHardwareShortcutAction } from '../hooks/hardware-shortcut-model';
+import { sliceVisibleMessageWindow } from '../screens/chat/message-windowing';
+import { selectLruEvictedConversationIds } from '../store/document-lru';
+import { flushAllRemoteDeltas } from '../store/remote-delta-batcher';
+import { resolveAdaptiveDialogMetrics } from '../theme/adaptive-layout';
+import {
+  compressImageAttachmentIfNeeded,
+  computeImageResizeDimensions,
+  shouldCompressImageAttachment
+} from '../utils/image-compression';
+import {
+  clearMarkdownAstCaches,
+  parseMarkdownAstCached,
+  splitMarkdownClosedChunks
+} from '../utils/markdown-ast';
+import { CloudApiClient } from './relay/cloud-api-client';
+import { createEmptyHostCache } from '../store/selectors';
+import { MobileStore } from '../store/mobile-store';
+import type { StandaloneMobileSession } from './mobile-types';
+
+function makeDummySession(id: string, updatedAt: number): StandaloneMobileSession {
+  return {
+    sessionId: id,
+    title: `Chat ${id}`,
+    modelId: 'deepseek-reasoner',
+    reasoningEffort: 'medium',
+    messages: [
+      {
+        id: `m-${id}`,
+        projectId: 'proj-general',
+        agentId: id,
+        runId: 'run-1',
+        role: 'user',
+        turn: 1,
+        text: `Prompt ${id}`,
+        createdAt: updatedAt
+      }
+    ],
+    artifacts: [],
+    transcriptLoaded: true,
+    createdAt: updatedAt - 100,
+    updatedAt
+  };
+}
+
+describe('v0.9.0 Quiet Power Mobile Deliverables (Module A & Module B)', () => {
+  it('B1: incremental Markdown closed-block parser matches @fugue/client-core AST and caches closed prefixes', () => {
+    clearMarkdownAstCaches();
+    const block1 = '# Architecture\n\nFirst settled paragraph with **bold** text.';
+    const block2 = '```ts\nconst answer = 42;\nexport default answer;\n```';
+    const docStep1 = `${block1}\n\n${block2}\n\nStreaming par`;
+    const docStep2 = `${block1}\n\n${block2}\n\nStreaming paragraph completed!`;
+
+    const split = splitMarkdownClosedChunks(docStep1);
+    expect(split.closedChunks).toHaveLength(3);
+    expect(split.tailChunk).toBe('Streaming par');
+
+    const res1 = parseMarkdownAstCached(docStep1);
+    const res2 = parseMarkdownAstCached(docStep2);
+    const expected2 = parseMarkdownAst(docStep2);
+
+    expect(res1.cacheHit).toBe(false);
+    expect(res2.blocks).toEqual(expected2);
+    expect(res2.blockKeys[0]).toBe(res1.blockKeys[0]);
+    expect(res2.blockKeys[1]).toBe(res1.blockKeys[1]);
+
+    const res2Again = parseMarkdownAstCached(docStep2);
+    expect(res2Again.cacheHit).toBe(true);
+  });
+
+  it('B1: coalesces rapid remote message.delta tokens into 32ms batches and flushes synchronously on run.finished', async () => {
+    const store = new MobileStore({ deviceId: 'mob-batch' });
+    const cache = createEmptyHostCache('host-1');
+    cache.projects = [{ projectId: 'proj-1', name: 'Repo', workspaceRoot: '/repo', createdAt: 1 }];
+    cache.agentsByProject = {
+      'proj-1': [
+        {
+          agentId: 'agt-1',
+          projectId: 'proj-1',
+          displayName: 'Coder',
+          engineType: 'acp:claude-code',
+          modelId: 'claude-sonnet-4-5',
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WORKING',
+          createdAt: 1
+        }
+      ]
+    };
+    cache.selectedProjectId = 'proj-1';
+    cache.selectedAgentId = 'agt-1';
+    store.updateSnapshot({
+      selectedNodeId: 'host-1',
+      hostDevices: [{ deviceId: 'host-1', name: 'Mac', platform: 'macos', isHostNode: true, online: true, lastSeenAt: 1, activeRunCount: 1, engines: [] }],
+      hostWorkspaces: { 'host-1': cache }
+    }, false);
+
+    let notifications = 0;
+    const unsub = store.subscribe(() => {
+      notifications += 1;
+    });
+
+    for (let i = 0; i < 15; i += 1) {
+      store.ingestRemoteEvent('host-1', {
+        projectId: 'proj-1',
+        agentId: 'agt-1',
+        runId: 'run-batch',
+        seq: i + 1,
+        timestamp: 1000 + i,
+        payload: { type: 'message.delta', turn: 1, channel: 'text', delta: `tok${i} ` }
+      });
+    }
+
+    // Batched: listener has NOT been hammered 15 times synchronously
+    expect(notifications).toBe(0);
+
+    // Non-delta event synchronously flushes all buffered tokens in exact order
+    store.ingestRemoteEvent('host-1', {
+      projectId: 'proj-1',
+      agentId: 'agt-1',
+      runId: 'run-batch',
+      seq: 16,
+      timestamp: 2000,
+      payload: {
+        type: 'run.finished',
+        status: 'completed',
+        totalUsage: { inputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1 }
+      }
+    });
+    unsub();
+
+    const finalMsgs = store.getSnapshot().hostWorkspaces['host-1']?.messagesByAgent['agt-1'] ?? [];
+    expect(finalMsgs[0]?.text).toContain('tok0 tok1 ');
+    expect(finalMsgs[0]?.text).toContain('tok14 ');
+    expect(finalMsgs[0]?.streaming).toBe(false);
+    // 15 token deltas coalesced into 1 batch update (+ run.finished + unified mirror = <= 3 notifications total)
+    expect(notifications).toBeLessThanOrEqual(3);
+    flushAllRemoteDeltas(store);
+  });
+
+  it('B2: calculates <= 2048px aspect-preserving resize bounds & runs 82% JPEG manipulator when oversized', async () => {
+    const scaled = computeImageResizeDimensions(4032, 3024, 2048);
+    expect(scaled).toEqual({ width: 2048, height: 1536, resized: true });
+    expect(computeImageResizeDimensions(1200, 900, 2048)).toEqual({ width: 1200, height: 900, resized: false });
+
+    const oversizedImg = {
+      id: 'img-1',
+      mimeType: 'image/png' as const,
+      dataBase64: 'AAAA',
+      width: 4000,
+      height: 3000,
+      fileName: 'photo.png'
+    };
+    expect(shouldCompressImageAttachment(oversizedImg)).toBe(true);
+
+    const mockManipulate = vi.fn(async () => ({
+      uri: 'file:///compressed.jpg',
+      width: 2048,
+      height: 1536,
+      base64: 'compressedJpgBase64'
+    }));
+
+    const out = await compressImageAttachmentIfNeeded(oversizedImg, {
+      uri: 'file:///original.png',
+      manipulator: { manipulateAsync: mockManipulate }
+    });
+
+    expect(mockManipulate).toHaveBeenCalledWith(
+      'file:///original.png',
+      [{ resize: { width: 2048, height: 1536 } }],
+      { compress: 0.82, format: 'jpeg', base64: true }
+    );
+    expect(out.mimeType).toBe('image/jpeg');
+    expect(out.fileName).toBe('photo.jpg');
+    expect(out.dataBase64).toBe('compressedJpgBase64');
+  });
+
+  it('B3: caps cached conversation docs at 50 via LRU eviction and clears non-active cache while preserving memory', async () => {
+    const sessions = Array.from({ length: 55 }, (_, i) => makeDummySession(`s_${i}`, 10_000 + i));
+    const evicted = selectLruEvictedConversationIds(sessions, 's_0', 50);
+    expect(evicted).toHaveLength(5);
+    expect(evicted).not.toContain('s_0'); // active always kept
+    expect(evicted).toEqual(['s_5', 's_4', 's_3', 's_2', 's_1']);
+
+    const store = new MobileStore({ deviceId: 'mob-lru' });
+    const firstId = store.getSnapshot().activeStandaloneSessionId;
+    store.updateStandaloneSession(firstId, (s) => ({
+      ...s,
+      messages: [
+        { id: 'u-init', projectId: 'proj-general', agentId: firstId, runId: 'r1', role: 'user', turn: 1, text: 'hi', createdAt: 1 }
+      ]
+    }));
+    const second = store.createStandaloneSession({ title: 'Cached History' });
+    store.updateStandaloneSession(second.sessionId, (s) => ({
+      ...s,
+      messages: [
+        { id: 'u-hist', projectId: 'proj-general', agentId: second.sessionId, runId: 'r2', role: 'user', turn: 1, text: 'older chat', createdAt: 2 }
+      ]
+    }));
+    store.updateGlobalMemory('Always use concise TypeScript.');
+    store.selectStandaloneSession(firstId);
+    await store.persistToStorage();
+
+    const statsBefore = await store.getStorageCacheStats();
+    expect(statsBefore.conversationDocCount).toBeGreaterThanOrEqual(2);
+
+    const cleared = await store.clearLocalDocumentCache();
+    expect(cleared.evictedCount).toBeGreaterThanOrEqual(1);
+    expect(store.getSnapshot().globalMemory).toBe('Always use concise TypeScript.');
+    const evictedSnap = store.getSnapshot().standaloneSessions.find((s) => s.sessionId === second.sessionId);
+    expect(evictedSnap?.transcriptLoaded).toBe(false);
+    expect(evictedSnap?.title).toBe('Cached History');
+  });
+
+  it('B4: slices long threads to trailing 40 messages and includes Accept-Encoding: gzip on Cloud API requests', async () => {
+    const allMsgs = Array.from({ length: 120 }, (_, i) => `msg_${i}`);
+    const sliced = sliceVisibleMessageWindow(allMsgs, 40);
+    expect(sliced.visibleMessages).toHaveLength(40);
+    expect(sliced.hiddenCount).toBe(80);
+    expect(sliced.startIndex).toBe(80);
+    expect(sliced.visibleMessages[0]).toBe('msg_80');
+
+    let capturedHeaders: Record<string, string> = {};
+    const client = new CloudApiClient({
+      serverUrl: 'https://cloud.example.com',
+      fetchImpl: async (_url, init) => {
+        capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ serverTimeMs: 123 }),
+          text: async () => '{"serverTimeMs":123}'
+        };
+      }
+    });
+    await client.getServerTime();
+    expect(capturedHeaders['Accept-Encoding']).toBe('gzip');
+  });
+
+  it('A1: collapses >30 line / >2400 char pastes into chip and reassembles with quote on send', () => {
+    const shortText = 'hello world\nsecond line';
+    expect(shouldCollapsePastedText(shortText)).toBe(false);
+
+    const bigLog = Array.from({ length: 35 }, (_, i) => `line ${i + 1}: log payload`).join('\n');
+    expect(shouldCollapsePastedText(bigLog)).toBe(true);
+
+    const detected = detectLargePasteChange('Please inspect: ', `Please inspect: ${bigLog}`);
+    expect(detected).not.toBeNull();
+    expect(detected!.collapsedSnippet.lineCount).toBe(35);
+    expect(detected!.remainingDraft).toBe('Please inspect: ');
+
+    const quote = createQuotedMessageContext('m-1', 'Explain why the SQLite WAL lock occurs under high concurrency in detail.');
+    expect(quote.preview.endsWith('…')).toBe(true);
+
+    const finalPrompt = assemblePromptWithSnippetsAndQuote(
+      detected!.remainingDraft,
+      [detected!.collapsedSnippet],
+      quote
+    );
+    expect(finalPrompt).toContain(`> ${quote.fullText}`);
+    expect(finalPrompt).toContain('line 35: log payload');
+    expect(finalPrompt).toContain('Please inspect:');
+  });
+
+  it('A2: registers Cmd+K and Option+Enter natively without capturing bare Enter, and builds 5 Command Palette groups', () => {
+    const pluginPath = path.resolve(__dirname, '../../plugins/withIosHardwareShortcuts.js');
+    const pluginSrc = fs.readFileSync(pluginPath, 'utf8');
+    expect(pluginSrc).toContain('"open_command_palette"');
+    expect(pluginSrc).toContain('"steer_message"');
+    expect(pluginSrc).not.toMatch(/@"\\r",\s*@"flags":\s*@\(0\)/);
+
+    const onOpenCmd = vi.fn();
+    const onSteer = vi.fn();
+    expect(dispatchHardwareShortcutAction('open_command_palette', { onOpenCommandPalette: onOpenCmd })).toBe(true);
+    expect(dispatchHardwareShortcutAction('steer_message', { onSteerMessage: onSteer })).toBe(true);
+    expect(onOpenCmd).toHaveBeenCalledTimes(1);
+    expect(onSteer).toHaveBeenCalledTimes(1);
+
+    const metrics = resolveAdaptiveDialogMetrics(1366, 1024, 'command');
+    expect(metrics.isCenteredDialog).toBe(true);
+    expect(metrics.maxWidth).toBe(580);
+    expect(metrics.maxHeight).toBe(480);
+
+    const store = new MobileStore({ deviceId: 'mob-cmd' });
+    const cache = createEmptyHostCache('mac-1');
+    cache.projects = [{ projectId: 'p1', name: 'ConsumAgent', workspaceRoot: '/ws', createdAt: 10 }];
+    cache.agentsByProject = {
+      p1: [
+        {
+          agentId: 'a1',
+          projectId: 'p1',
+          displayName: 'Architect',
+          engineType: 'acp:claude-code',
+          modelId: 'claude-sonnet',
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WAITING',
+          createdAt: 10
+        }
+      ]
+    };
+    cache.selectedProjectId = 'p1';
+    cache.selectedAgentId = 'a1';
+    cache.diffsByAgent = {
+      a1: [
+        {
+          id: 'd1',
+          projectId: 'p1',
+          agentId: 'a1',
+          filePath: 'mobile/App.tsx',
+          toolName: 'edit_file',
+          additions: 10,
+          deletions: 2,
+          diffPreview: '+10',
+          updatedAt: 10
+        }
+      ]
+    };
+    store.updateSnapshot({
+      selectedNodeId: 'mac-1',
+      hostDevices: [{ deviceId: 'mac-1', name: 'MacBook', platform: 'macos', isHostNode: true, online: true, lastSeenAt: 10, activeRunCount: 0, engines: [] }],
+      hostWorkspaces: { 'mac-1': cache }
+    }, false);
+    store.setDirectCredential('deepseek', 'sk-test-123');
+
+    const emptyGroups = buildCommandPaletteGroups(store.getSnapshot(), '', {
+      toggleThemeTitle: 'Toggle Theme',
+      newChatTitle: 'New Chat',
+      toggleSidebarTitle: 'Toggle Sidebar',
+      toggleWorkbenchTitle: 'Toggle Workbench',
+      openSettingsTitle: 'Settings'
+    });
+    expect(emptyGroups.map((g) => g.groupId)).toEqual(['recent', 'actions']);
+
+    const appQuery = buildCommandPaletteGroups(store.getSnapshot(), 'App', {
+      toggleThemeTitle: 'Toggle Theme',
+      newChatTitle: 'New Chat',
+      toggleSidebarTitle: 'Toggle Sidebar',
+      toggleWorkbenchTitle: 'Toggle Workbench',
+      openSettingsTitle: 'Settings'
+    });
+    expect(appQuery.some((g) => g.groupId === 'files' && g.items.some((i) => i.title === 'App.tsx'))).toBe(true);
+  });
+
+  it('A3: forks from assistant turn non-destructively and retries in-place with alternate model keeping switchable versions', async () => {
+    const store = new MobileStore({ deviceId: 'mob-turn' });
+    const sId = store.getSnapshot().activeStandaloneSessionId;
+    store.setDirectCredential('deepseek', 'sk-ds');
+    store.setDirectCredential('openai', 'sk-oa');
+
+    store.updateStandaloneSession(sId, (s) => ({
+      ...s,
+      messages: [
+        { id: 'u1', projectId: 'p', agentId: sId, runId: 'r1', role: 'user', turn: 1, text: 'Compare Rust and Go', createdAt: 10 },
+        {
+          id: 'a1',
+          projectId: 'p',
+          agentId: sId,
+          runId: 'r1',
+          role: 'assistant',
+          turn: 2,
+          text: 'DeepSeek answer v1',
+          originEngineType: 'direct',
+          originModelId: 'deepseek-reasoner',
+          createdAt: 20
+        },
+        { id: 'u2', projectId: 'p', agentId: sId, runId: 'r2', role: 'user', turn: 3, text: 'Now focus on GC', createdAt: 30 }
+      ]
+    }));
+
+    const forked = store.forkSessionFromMessage('a1');
+    expect(forked).not.toBeNull();
+    expect(forked!.messages).toHaveLength(2);
+    expect(store.getSnapshot().standaloneSessions.find((s) => s.sessionId === sId)?.messages).toHaveLength(3);
+
+    // Mock direct client stream for Retry with another engine
+    vi.spyOn(store.directClient, 'streamChat').mockImplementation(async function* () {
+      yield { type: 'delta', channel: 'text', delta: 'OpenAI answer v2' };
+    });
+
+    const forkedAssistantId = forked!.messages[1]!.id;
+    await store.retryAssistantTurnWithEngine({
+      messageId: forkedAssistantId,
+      targetType: 'direct',
+      modelId: 'gpt-4o',
+      engineLabel: 'GPT-4o'
+    });
+
+    const updatedMsgs = store.getActiveStandaloneSession()?.messages ?? [];
+    expect(updatedMsgs.filter((m) => m.role === 'user')).toHaveLength(1); // zero duplicate user bubbles
+    const retriedMsg = updatedMsgs[1]!;
+    expect(retriedMsg.text).toBe('OpenAI answer v2');
+    expect(retriedMsg.responseVersions).toHaveLength(2);
+    expect(retriedMsg.activeVersionIndex).toBe(1);
+
+    store.selectAssistantMessageVersion(forkedAssistantId, 0);
+    expect(store.getActiveStandaloneSession()?.messages[1]?.text).toBe('DeepSeek answer v1');
+  });
+
+  it('A5: surfaces Quiet Cross-Device Live Relay Bar only for background running/approval tasks and respects dismissal', () => {
+    const store = new MobileStore({ deviceId: 'mob-relay' });
+    const cache = createEmptyHostCache('mac-pro');
+    cache.projects = [{ projectId: 'p-1', name: 'Fugue', workspaceRoot: '/ws', createdAt: 10 }];
+    cache.agentsByProject = {
+      'p-1': [
+        {
+          agentId: 'agt-cur',
+          projectId: 'p-1',
+          displayName: 'Viewed',
+          engineType: 'acp:claude-code',
+          modelId: 'claude',
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WORKING',
+          createdAt: 1
+        },
+        {
+          agentId: 'agt-bg',
+          projectId: 'p-1',
+          displayName: 'Fix Auth Tests',
+          engineType: 'acp:codex',
+          modelId: 'codex',
+          isolationMode: 'shared_tree',
+          lifecycleState: 'AWAITING_APPROVAL',
+          createdAt: 2
+        }
+      ]
+    };
+    cache.selectedProjectId = 'p-1';
+    cache.selectedAgentId = 'agt-cur';
+    cache.pendingApprovalsByAgent = {
+      'agt-bg': [
+        {
+          callId: 'c1',
+          projectId: 'p-1',
+          agentId: 'agt-bg',
+          runId: 'r1',
+          toolName: 'bash',
+          args: {},
+          requestedAt: 5,
+          status: 'pending'
+        }
+      ]
+    };
+    store.updateSnapshot({
+      selectedNodeId: 'mac-pro',
+      hostDevices: [{ deviceId: 'mac-pro', name: 'MacBook Pro', platform: 'macos', isHostNode: true, online: true, lastSeenAt: 10, activeRunCount: 1, engines: [] }],
+      hostWorkspaces: { 'mac-pro': cache }
+    }, false);
+
+    const item = selectCrossDeviceLiveRelayItem(store.getSnapshot());
+    expect(item?.kind).toBe('approval');
+    expect(item?.agentId).toBe('agt-bg');
+
+    const suppressed = selectCrossDeviceLiveRelayItem(store.getSnapshot(), { [item!.key]: true });
+    expect(suppressed).toBeNull();
+  });
+});

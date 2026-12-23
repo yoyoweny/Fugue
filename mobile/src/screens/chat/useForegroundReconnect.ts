@@ -4,6 +4,22 @@ import { POCKET_DIRECT_NODE_ID, type MobileStore } from '../../core';
 
 const RESUME_COOLDOWN_MS = 800;
 const RESUME_WAKE_DELAY_MS = 80;
+export const FOREGROUND_HEALTH_PROBE_TIMEOUT_MS = 1_500;
+
+function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), timeoutMs);
+    promise
+      .then((res) => {
+        clearTimeout(timer);
+        resolve(res);
+      })
+      .catch(() => {
+        clearTimeout(timer);
+        resolve(null);
+      });
+  });
+}
 
 /**
  * Silent sub-second foreground recovery hook (`mobile-v1-spec.zh-CN.md` §6):
@@ -40,13 +56,18 @@ export function useForegroundReconnect(store: MobileStore): void {
       }
 
       const tasks: Promise<unknown>[] = [
-        store.flushAndPullDeltasBestEffort().catch(() => undefined),
-        store.refreshAccountDevices().catch(() => undefined)
+        raceWithTimeout(store.flushAndPullDeltasBestEffort(), FOREGROUND_HEALTH_PROBE_TIMEOUT_MS),
+        raceWithTimeout(store.refreshAccountDevices(), FOREGROUND_HEALTH_PROBE_TIMEOUT_MS)
       ];
 
       const isPocket = snap.selectedNodeId === POCKET_DIRECT_NODE_ID;
       if (!isPocket) {
-        tasks.push(store.refreshHostWorkspace(snap.selectedNodeId).catch(() => undefined));
+        tasks.push(
+          raceWithTimeout(
+            store.refreshHostWorkspace(snap.selectedNodeId, { silent: true }),
+            FOREGROUND_HEALTH_PROBE_TIMEOUT_MS
+          )
+        );
       }
 
       await Promise.allSettled(tasks);

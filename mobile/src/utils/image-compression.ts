@@ -1,0 +1,138 @@
+import type { ChatImageAttachment } from '@fugue/protocol';
+
+export const MAX_IMAGE_LONG_SIDE_PX = 2048;
+export const TARGET_JPEG_QUALITY = 0.82;
+export const COMPRESS_SIZE_THRESHOLD_BYTES = 450_000;
+
+export interface ImageManipulatorLike {
+  manipulateAsync: (
+    uri: string,
+    actions: Array<{ resize?: { width?: number; height?: number } }>,
+    options: { compress?: number; format?: string; base64?: boolean }
+  ) => Promise<{ uri: string; width: number; height: number; base64?: string }>;
+}
+
+/**
+ * Computes aspect-preserving dimensions capped at `maxLongSide` pixels on the longer edge.
+ */
+export function computeImageResizeDimensions(
+  width: number | undefined,
+  height: number | undefined,
+  maxLongSide: number = MAX_IMAGE_LONG_SIDE_PX
+): { width: number; height: number; resized: boolean } {
+  if (!width || !height || width <= 0 || height <= 0) {
+    return { width: 0, height: 0, resized: false };
+  }
+  const longSide = Math.max(width, height);
+  if (longSide <= maxLongSide) {
+    return { width: Math.round(width), height: Math.round(height), resized: false };
+  }
+  const scale = maxLongSide / longSide;
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+    resized: true
+  };
+}
+
+/**
+ * Estimates raw binary size in bytes from a base64 payload without decoding it.
+ */
+export function estimateBase64ByteLength(base64: string): number {
+  const cleaned = base64.trim();
+  if (!cleaned) return 0;
+  let padding = 0;
+  if (cleaned.endsWith('==')) padding = 2;
+  else if (cleaned.endsWith('=')) padding = 1;
+  return Math.max(0, Math.floor((cleaned.length * 3) / 4) - padding);
+}
+
+/**
+ * Returns `true` when an image exceeds the `2048px` long-edge cap or byte budget.
+ */
+export function shouldCompressImageAttachment(
+  attachment: Pick<ChatImageAttachment, 'width' | 'height' | 'dataBase64' | 'mimeType'>,
+  maxLongSide: number = MAX_IMAGE_LONG_SIDE_PX,
+  sizeThresholdBytes: number = COMPRESS_SIZE_THRESHOLD_BYTES
+): boolean {
+  const { resized } = computeImageResizeDimensions(attachment.width, attachment.height, maxLongSide);
+  if (resized) return true;
+  if (estimateBase64ByteLength(attachment.dataBase64) > sizeThresholdBytes) return true;
+  return false;
+}
+
+function tryLoadOptionalManipulator(): ImageManipulatorLike | null {
+  try {
+    // Dynamic lookup ensures Expo prebuild / Node Vitest never fails when optional module is absent.
+    const moduleName = ['expo', 'image', 'manipulator'].join('-');
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const loaded = (typeof require === 'function' ? require(moduleName) : null) as
+      | ImageManipulatorLike
+      | null;
+    if (loaded && typeof loaded.manipulateAsync === 'function') {
+      return loaded;
+    }
+  } catch {
+    // Optional module not installed; picker quality=0.82 still applies on camera/gallery.
+  }
+  return null;
+}
+
+/**
+ * Resizes & JPEG-compresses oversized images (`<= 2048px`, `quality: 0.82`) prior to base64 relay/send.
+ * Falls back cleanly with capped metadata when no native manipulator is available.
+ */
+export async function compressImageAttachmentIfNeeded(
+  attachment: ChatImageAttachment,
+  options?: {
+    uri?: string;
+    maxLongSide?: number;
+    quality?: number;
+    sizeThresholdBytes?: number;
+    manipulator?: ImageManipulatorLike | null;
+  }
+): Promise<ChatImageAttachment> {
+  const maxLongSide = options?.maxLongSide ?? MAX_IMAGE_LONG_SIDE_PX;
+  const quality = options?.quality ?? TARGET_JPEG_QUALITY;
+  const sizeThresholdBytes = options?.sizeThresholdBytes ?? COMPRESS_SIZE_THRESHOLD_BYTES;
+
+  if (!shouldCompressImageAttachment(attachment, maxLongSide, sizeThresholdBytes)) {
+    return attachment;
+  }
+
+  const targetDims = computeImageResizeDimensions(attachment.width, attachment.height, maxLongSide);
+  const manipulator =
+    options?.manipulator !== undefined ? options.manipulator : tryLoadOptionalManipulator();
+  const sourceUri = options?.uri ?? `data:${attachment.mimeType};base64,${attachment.dataBase64}`;
+
+  if (manipulator) {
+    try {
+      const actions = targetDims.resized
+        ? [{ resize: { width: targetDims.width, height: targetDims.height } }]
+        : [];
+      const result = await manipulator.manipulateAsync(sourceUri, actions, {
+        compress: quality,
+        format: 'jpeg',
+        base64: true
+      });
+      if (result.base64) {
+        return {
+          ...attachment,
+          mimeType: 'image/jpeg',
+          dataBase64: result.base64,
+          width: result.width || targetDims.width || attachment.width,
+          height: result.height || targetDims.height || attachment.height,
+          fileName: attachment.fileName
+            ? attachment.fileName.replace(/\.[^.]+$/, '.jpg')
+            : 'photo.jpg'
+        };
+      }
+    } catch {
+      // Fall through cleanly to metadata normalization below.
+    }
+  }
+
+  return targetDims.resized
+    ? { ...attachment, width: targetDims.width, height: targetDims.height }
+    : attachment;
+}

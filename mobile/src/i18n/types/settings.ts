@@ -148,4 +148,9 @@ export interface MobileSettingsStrings {
   aboutLegalSection: string;
   aboutPrivacyPolicy: string;
   aboutTermsOfService: string;
+  storageCacheSectionTitle: string;
+  storageCacheStatsSummary: (cachedCount: number, capCount: number, sizeLabel: string) => string;
+  storageCacheClearButton: string;
+  storageCacheClearedToast: (evictedCount: number, sizeLabel: string) => string;
+  storageCacheFootnote: string;
 }

@@ -10,6 +10,7 @@ import {
   type SettingsSubScreenCommonProps
 } from '../SettingsShared';
 import { DiagnosticsPreviewSheet } from './DiagnosticsPreviewSheet';
+import { StorageCacheSection } from './StorageCacheSection';
 
 export interface AboutDiagnosticsSectionProps extends SettingsSubScreenCommonProps {
   onOpenDiagnosticLogs?: () => void;
@@ -20,6 +21,7 @@ export function AboutDiagnosticsSection({
   snapshot,
   palette,
   t,
+  locale,
   onOpenDiagnosticLogs
 }: AboutDiagnosticsSectionProps) {
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -86,6 +88,16 @@ export function AboutDiagnosticsSection({
         </Text>
       ) : null}
 
+      <View style={styles.storageGap}>
+        <StorageCacheSection
+          store={store}
+          snapshot={snapshot}
+          palette={palette}
+          t={t}
+          locale={locale}
+        />
+      </View>
+
       <DiagnosticsPreviewSheet
         visible={previewOpen}
         onClose={() => setPreviewOpen(false)}
@@ -123,5 +135,8 @@ const styles = StyleSheet.create({
     marginTop: 8,
     fontSize: 12,
     lineHeight: 17
+  },
+  storageGap: {
+    marginTop: 20
   }
 });

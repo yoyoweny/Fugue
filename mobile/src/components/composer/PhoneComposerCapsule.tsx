@@ -36,6 +36,7 @@ export interface PhoneComposerCapsuleProps {
   isMultilineOrAttached: boolean;
   images: readonly ChatImageAttachment[];
   files: readonly ChatFileAttachment[];
+  headerStrip?: React.ReactNode;
   voiceMode: 'idle' | 'live_streaming' | 'cloud_recording' | 'transcribing';
   voiceMeter: number;
   voiceMeterBars?: readonly number[];
@@ -71,6 +72,7 @@ export function PhoneComposerCapsule({
   isMultilineOrAttached,
   images,
   files,
+  headerStrip,
   voiceMode,
   voiceMeter,
   voiceMeterBars,
@@ -109,6 +111,7 @@ export function PhoneComposerCapsule({
         }
       ]}
     >
+      {headerStrip}
       {hasAttachments && voiceMode !== 'cloud_recording' && voiceMode !== 'transcribing' ? (
         <ComposerAttachmentStrip
           images={images}

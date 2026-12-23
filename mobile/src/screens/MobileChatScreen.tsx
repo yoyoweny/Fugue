@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { DiffViewerSheet } from '../components/DiffViewerSheet';
 import { MobileArtifactModal } from '../components/MobileArtifactModal';
@@ -6,6 +6,7 @@ import { MobileSwarmSheet } from '../components/MobileSwarmSheet';
 import { ToolDetailSheet } from '../components/ToolDetailSheet';
 import {
   type DirectVendorSlotId,
+  type MobileChatMessage,
   type MobileStore,
   type MobileStoreSnapshot
 } from '../core';
@@ -23,6 +24,7 @@ import { EmptyStage } from './chat/EmptyStage';
 import { InlineErrorCard } from './chat/InlineErrorCard';
 import { MessageList } from './chat/MessageList';
 import { PlanProgressStrip } from './chat/PlanProgressStrip';
+import { RetryEngineSheet } from './chat/RetryEngineSheet';
 import { useChatStageController } from './chat/useChatStageController';
 
 export type SettingsRouteId =
@@ -56,6 +58,7 @@ export interface MobileChatScreenProps {
   onOpenModelSheet: () => void;
   onOpenSettings: (route?: SettingsRouteId, providerSlot?: DirectVendorSlotId) => void;
   onOpenQuickProvider?: () => void;
+  onQuoteMessage?: (message: MobileChatMessage) => void;
 }
 
 /**
@@ -78,8 +81,10 @@ export function MobileChatScreen({
   onOpenConnectHost,
   onOpenModelSheet,
   onOpenSettings,
-  onOpenQuickProvider
+  onOpenQuickProvider,
+  onQuoteMessage
 }: MobileChatScreenProps) {
+  const [retryTargetMessage, setRetryTargetMessage] = useState<MobileChatMessage | null>(null);
   const ctrl = useChatStageController({
     store,
     snapshot,
@@ -288,6 +293,18 @@ export function MobileChatScreen({
               })
               .catch(() => undefined);
           }}
+          onQuoteMessage={(msg) => onQuoteMessage?.(msg)}
+          onForkFromMessage={(msg) => {
+            triggerLightImpactHaptic(snapshot.hapticsEnabled);
+            store.forkSessionFromMessage(msg.id);
+          }}
+          onRetryWithEngine={(msg) => {
+            triggerSelectionHaptic(snapshot.hapticsEnabled);
+            setRetryTargetMessage(msg);
+          }}
+          onSelectVersion={(messageId, versionIndex) => {
+            store.selectAssistantMessageVersion(messageId, versionIndex);
+          }}
           errorNode={errorNode}
         />
       )}
@@ -333,6 +350,29 @@ export function MobileChatScreen({
           void store.stopAllSwarmOnHost().catch(() => undefined);
         }}
         onClose={() => ctrl.setSwarmSheetOpen(false)}
+      />
+
+      <RetryEngineSheet
+        visible={retryTargetMessage !== null}
+        snapshot={snapshot}
+        palette={palette}
+        t={t}
+        onClose={() => setRetryTargetMessage(null)}
+        onSelectChoice={(choice) => {
+          const msg = retryTargetMessage;
+          setRetryTargetMessage(null);
+          if (!msg) return;
+          void store
+            .retryAssistantTurnWithEngine({
+              messageId: msg.id,
+              targetType: choice.targetType,
+              modelId: choice.modelId,
+              deviceId: choice.deviceId,
+              engineType: choice.engineType,
+              engineLabel: choice.engineLabel
+            })
+            .catch(() => undefined);
+        }}
       />
 
       <ChatAuxiliaryModals

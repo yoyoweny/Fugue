@@ -1,5 +1,6 @@
 import { BUILTIN_DIRECT_MODELS } from '../core/direct';
 import { POCKET_DIRECT_NODE_ID } from '../core/mobile-types';
+import { cancelAllRemoteDeltas } from './remote-delta-batcher';
 import { createInitialStandaloneSession } from './selectors';
 import {
   LEGACY_STORAGE_AUTH_KEY,
@@ -113,6 +114,7 @@ export function enqueueAtomicAccountDiskWipe(
 }
 
 export async function resetMobileLocalCache(store: MobileStoreInternals): Promise<void> {
+  cancelAllRemoteDeltas(store);
   const now = store.nowFn();
   const freshSession = createInitialStandaloneSession(now);
   store.outboxItems.clear();

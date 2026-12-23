@@ -22,6 +22,10 @@ import {
   triggerSelectionHaptic
 } from '../../utils/native-bridge';
 import { summarizeToolTarget } from './ComposerCapsuleParts';
+import {
+  detectLargePasteChange,
+  type PastedTextSnippet
+} from './paste-snippet-model';
 
 export interface UseComposerStateParams {
   isRunning: boolean;
@@ -50,6 +54,8 @@ export function useComposerState({
   const [plusSheetOpen, setPlusSheetOpen] = useState(false);
   const [images, setImages] = useState<ChatImageAttachment[]>([]);
   const [files, setFiles] = useState<ChatFileAttachment[]>([]);
+  const [pastedSnippets, setPastedSnippets] = useState<PastedTextSnippet[]>([]);
+  const [previewingSnippet, setPreviewingSnippet] = useState<PastedTextSnippet | null>(null);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const fallbackRunStartRef = useRef<number>(Date.now());
@@ -118,9 +124,34 @@ export function useComposerState({
   const consumeAttachments = () => {
     const outImgs = [...images];
     const outFiles = [...files];
+    const outSnippets = [...pastedSnippets];
     setImages([]);
     setFiles([]);
-    return { outImgs, outFiles };
+    setPastedSnippets([]);
+    setPreviewingSnippet(null);
+    return { outImgs, outFiles, outSnippets };
+  };
+
+  const handleDraftTextChange = (nextText: string) => {
+    const detected = detectLargePasteChange(draftText, nextText);
+    if (detected) {
+      triggerSelectionHaptic(effectiveHaptics);
+      setPastedSnippets((prev) => [...prev, detected.collapsedSnippet]);
+      onChangeDraft(detected.remainingDraft);
+      return;
+    }
+    onChangeDraft(nextText);
+  };
+
+  const handleRemoveSnippet = (snippetId: string) => {
+    setPastedSnippets((prev) => prev.filter((s) => s.id !== snippetId));
+  };
+
+  const handleExpandSnippetInline = (snippet: PastedTextSnippet) => {
+    setPastedSnippets((prev) => prev.filter((s) => s.id !== snippet.id));
+    const trimmed = draftText;
+    const nextDraft = trimmed ? `${snippet.text}\n\n${trimmed}` : snippet.text;
+    onChangeDraft(nextDraft);
   };
 
   const handleCaptureCamera = async () => {
@@ -158,6 +189,9 @@ export function useComposerState({
     setImages,
     files,
     setFiles,
+    pastedSnippets,
+    previewingSnippet,
+    setPreviewingSnippet,
     keyboardVisible,
     nowTick,
     pulseDotStyle,
@@ -165,6 +199,9 @@ export function useComposerState({
     liveLabel,
     liveStartTs: latestRunningAssistant?.startedAt ?? latestRunningAssistant?.createdAt ?? fallbackRunStartRef.current,
     consumeAttachments,
+    handleDraftTextChange,
+    handleRemoveSnippet,
+    handleExpandSnippetInline,
     handleCaptureCamera,
     handlePickPhoto,
     handlePickFile,

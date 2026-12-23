@@ -157,5 +157,12 @@ export const ZH_CN_SETTINGS: MobileSettingsStrings = {
   settingsShareCrossEngineMemorySub: '切换智能体或随身直连时自动延续关键进度与近期对话',
   aboutLegalSection: '隐私与条款',
   aboutPrivacyPolicy: '《隐私政策》',
-  aboutTermsOfService: '《服务条款》'
+  aboutTermsOfService: '《服务条款》',
+  storageCacheSectionTitle: '存储与缓存',
+  storageCacheStatsSummary: (cached, cap, sizeLabel) => `已缓存 ${cached} / ${cap} 个对话 · ${sizeLabel}`,
+  storageCacheClearButton: '清理缓存（保留聊天与记忆）',
+  storageCacheClearedToast: (count, sizeLabel) =>
+    count > 0 ? `已清理 ${count} 个离线缓存（释放 ${sizeLabel}）` : '本地缓存已是最新精简状态',
+  storageCacheFootnote:
+    '本机默认保留最近 50 个活跃对话的离线文档缓存；清理缓存仅释放历史转录副本，完整聊天记录、密钥与全局记忆不受影响。'
 };

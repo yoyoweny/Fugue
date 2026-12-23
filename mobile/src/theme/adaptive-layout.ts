@@ -10,7 +10,14 @@ export const ADAPTIVE_LAYOUT_CONSTANTS = {
 
 export type AdaptiveLayoutTier = 'phone' | 'medium_split' | 'wide_workbench';
 export type RightWorkbenchMode = 'sheet' | 'overlay' | 'inline';
-export type AdaptiveDialogKind = 'engine' | 'connect' | 'provider' | 'plus' | 'setup' | 'settings';
+export type AdaptiveDialogKind =
+  | 'engine'
+  | 'connect'
+  | 'provider'
+  | 'plus'
+  | 'setup'
+  | 'settings'
+  | 'command';
 
 export interface AdaptiveLayoutMetrics {
   tier: AdaptiveLayoutTier;
@@ -45,7 +52,8 @@ const DIALOG_MAX_CAPS: Readonly<Record<AdaptiveDialogKind, { width: number; heig
   provider: { width: 480, height: 600 },
   plus: { width: 440, height: 520 },
   setup: { width: 460, height: 560 },
-  settings: { width: 720, height: 760 }
+  settings: { width: 720, height: 760 },
+  command: { width: 580, height: 480 }
 };
 
 function clampWidth(value: number, min: number, max: number): number {
@@ -156,10 +164,12 @@ export function resolveAdaptiveDialogMetrics(
   }
 
   const cap = DIALOG_MAX_CAPS[kind];
+  const marginW = kind === 'command' ? 48 : 64;
+  const marginH = kind === 'command' ? 96 : 80;
   return {
     isCenteredDialog: true,
-    maxWidth: Math.max(320, Math.min(cap.width, safeW - 64)),
-    maxHeight: Math.max(320, Math.min(cap.height, safeH - 80)),
+    maxWidth: Math.max(320, Math.min(cap.width, safeW - marginW)),
+    maxHeight: Math.max(280, Math.min(cap.height, safeH - marginH)),
     borderRadius: ADAPTIVE_LAYOUT_CONSTANTS.dialogBorderRadius
   };
 }

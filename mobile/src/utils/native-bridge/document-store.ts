@@ -79,6 +79,71 @@ export function createFileSystemDocumentStore(): MobileDocumentStore {
       const root = resolveRootUri();
       if (!root) return;
       await FileSystem.deleteAsync(root, { idempotent: true }).catch(() => undefined);
+    },
+
+    async getStorageStats(): Promise<{ conversationDocCount: number; totalBytes: number }> {
+      const root = resolveRootUri();
+      if (!root) return { conversationDocCount: 0, totalBytes: 0 };
+      try {
+        const convRoot = `${root}conversations/`;
+        const rootInfo = await FileSystem.getInfoAsync(convRoot);
+        if (!rootInfo.exists || !rootInfo.isDirectory) {
+          return { conversationDocCount: 0, totalBytes: 0 };
+        }
+        const segments = await FileSystem.readDirectoryAsync(convRoot);
+        let totalBytes = 0;
+        for (const seg of segments) {
+          const dirUri = `${convRoot}${seg}/`;
+          const files = await FileSystem.readDirectoryAsync(dirUri).catch(() => [] as string[]);
+          const infos = await Promise.all(
+            files.map((f) => FileSystem.getInfoAsync(`${dirUri}${f}`).catch(() => null))
+          );
+          for (const info of infos) {
+            if (info && info.exists && !info.isDirectory && typeof info.size === 'number') {
+              totalBytes += info.size;
+            }
+          }
+        }
+        return { conversationDocCount: segments.length, totalBytes };
+      } catch {
+        return { conversationDocCount: 0, totalBytes: 0 };
+      }
+    },
+
+    async clearConversationCaches(
+      keepSegments: readonly string[] = []
+    ): Promise<{ evictedCount: number; freedBytes: number }> {
+      const root = resolveRootUri();
+      if (!root) return { evictedCount: 0, freedBytes: 0 };
+      const keepSet = new Set(keepSegments);
+      let evictedCount = 0;
+      let freedBytes = 0;
+      try {
+        const convRoot = `${root}conversations/`;
+        const rootInfo = await FileSystem.getInfoAsync(convRoot);
+        if (!rootInfo.exists || !rootInfo.isDirectory) {
+          return { evictedCount: 0, freedBytes: 0 };
+        }
+        const segments = await FileSystem.readDirectoryAsync(convRoot);
+        for (const seg of segments) {
+          if (keepSet.has(seg)) continue;
+          const dirUri = `${convRoot}${seg}/`;
+          const files = await FileSystem.readDirectoryAsync(dirUri).catch(() => [] as string[]);
+          const infos = await Promise.all(
+            files.map((f) => FileSystem.getInfoAsync(`${dirUri}${f}`).catch(() => null))
+          );
+          for (const info of infos) {
+            if (info && info.exists && !info.isDirectory && typeof info.size === 'number') {
+              freedBytes += info.size;
+            }
+          }
+          await FileSystem.deleteAsync(dirUri, { idempotent: true }).catch(() => undefined);
+          evictedCount += 1;
+        }
+      } catch {
+        // Ignore transient FS errors.
+      }
+      return { evictedCount, freedBytes };
     }
   };
 }

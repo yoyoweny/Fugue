@@ -6,9 +6,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CopyIcon,
-  EngineBrandIcon,
-  RefreshIcon,
-  ShareIcon
+  EngineBrandIcon
 } from '../../components/MobileIcons';
 import { RichMarkdown } from '../../components/RichMarkdown';
 import type {
@@ -25,6 +23,7 @@ import {
   type StudioTypographyScale
 } from '../../theme/monochrome-studio';
 import { triggerSelectionHaptic } from '../../utils/native-bridge';
+import { AssistantFooterBar } from './AssistantFooterBar';
 import { DeliverableCards } from './DeliverableCards';
 import { ToolBatchCard } from './ToolBatchCard';
 import {
@@ -60,6 +59,10 @@ export interface MessagePartViewProps {
   onOpenSwarm: () => void;
   onOpenShareSheet: (message: MobileChatMessage) => void;
   onRegenerate: () => void;
+  onQuoteMessage?: () => void;
+  onForkFromMessage?: () => void;
+  onRetryWithEngine?: () => void;
+  onSelectVersion?: (versionIndex: number) => void;
 }
 
 /**
@@ -94,7 +97,11 @@ export function MessagePartView({
   onOpenArtifact,
   onOpenSwarm,
   onOpenShareSheet,
-  onRegenerate
+  onRegenerate,
+  onQuoteMessage,
+  onForkFromMessage,
+  onRetryWithEngine,
+  onSelectVersion
 }: MessagePartViewProps) {
   const [thinkingManuallyOpen, setThinkingManuallyOpen] = useState(false);
   const [copiedState, setCopiedState] = useState<'turn' | 'error_code' | null>(null);
@@ -308,53 +315,25 @@ export function MessagePartView({
 
       {/* 5. Quiet Turn Footer */}
       {!item.streaming ? (
-        <View style={styles.turnFooterRow}>
-          <Text
-            numberOfLines={1}
-            maxFontSizeMultiplier={maxMult}
-            style={[styles.turnFooterMeta, { color: palette.inkMuted, fontSize: typography.metaSize }]}
-          >
-            {metaParts.join(' · ')}
-          </Text>
-
-          <View style={styles.turnFooterActions}>
-            <Pressable
-              onPress={() => handleSilentCopy(item.text, 'turn')}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel={copiedState === 'turn' ? t.turnCopied : t.turnCopy}
-              style={({ pressed }) => [styles.footerIconBtn, pressed ? { backgroundColor: palette.pressed } : null]}
-            >
-              {copiedState === 'turn' ? (
-                <CheckIcon size={15} color={palette.emerald} />
-              ) : (
-                <CopyIcon size={15} color={palette.inkMuted} />
-              )}
-            </Pressable>
-
-            <Pressable
-              onPress={() => onOpenShareSheet(item)}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel={t.turnShare}
-              style={({ pressed }) => [styles.footerIconBtn, pressed ? { backgroundColor: palette.pressed } : null]}
-            >
-              <ShareIcon size={15} color={palette.inkMuted} />
-            </Pressable>
-
-            {isLatestAssistant && !isRunning && canRegenerate ? (
-              <Pressable
-                onPress={onRegenerate}
-                hitSlop={6}
-                accessibilityRole="button"
-                accessibilityLabel={t.turnRegenerate}
-                style={({ pressed }) => [styles.footerIconBtn, pressed ? { backgroundColor: palette.pressed } : null]}
-              >
-                <RefreshIcon size={15} color={palette.inkMuted} />
-              </Pressable>
-            ) : null}
-          </View>
-        </View>
+        <AssistantFooterBar
+          item={item}
+          metaParts={metaParts}
+          copiedState={copiedState}
+          isLatestAssistant={isLatestAssistant}
+          isRunning={isRunning}
+          canRegenerate={canRegenerate}
+          palette={palette}
+          typography={typography}
+          t={t}
+          hapticsEnabled={hapticsEnabled}
+          onCopyTurn={() => handleSilentCopy(item.text, 'turn')}
+          onOpenShareSheet={() => onOpenShareSheet(item)}
+          onRegenerate={onRegenerate}
+          onQuoteMessage={onQuoteMessage}
+          onForkFromMessage={onForkFromMessage}
+          onRetryWithEngine={onRetryWithEngine}
+          onSelectVersion={onSelectVersion}
+        />
       ) : null}
     </View>
   );

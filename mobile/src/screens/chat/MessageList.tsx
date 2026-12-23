@@ -1,11 +1,10 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
   Image,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   Pressable,
-  StyleSheet,
   Text,
   View
 } from 'react-native';
@@ -28,6 +27,12 @@ import {
 } from '../../theme/monochrome-studio';
 import { triggerLightImpactHaptic, triggerSelectionHaptic } from '../../utils/native-bridge';
 import { computeMobileHandoffDisplay } from './handoff-display';
+import { messageListStyles as styles } from './message-list-styles';
+import {
+  INITIAL_VISIBLE_MESSAGE_WINDOW,
+  MESSAGE_WINDOW_PAGE_SIZE,
+  sliceVisibleMessageWindow
+} from './message-windowing';
 import { MessagePartView } from './MessagePartView';
 
 export interface MessageListProps {
@@ -64,6 +69,10 @@ export interface MessageListProps {
   onOpenSwarm: () => void;
   onOpenShareSheet: (message: MobileChatMessage) => void;
   onRegenerateAtIndex: (index: number) => void;
+  onQuoteMessage?: (message: MobileChatMessage) => void;
+  onForkFromMessage?: (message: MobileChatMessage) => void;
+  onRetryWithEngine?: (message: MobileChatMessage, precedingPromptIndex: number) => void;
+  onSelectVersion?: (messageId: string, versionIndex: number) => void;
   errorNode?: React.ReactNode;
 }
 
@@ -101,13 +110,35 @@ export function MessageList({
   onOpenSwarm,
   onOpenShareSheet,
   onRegenerateAtIndex,
+  onQuoteMessage,
+  onForkFromMessage,
+  onRetryWithEngine,
+  onSelectVersion,
   errorNode
 }: MessageListProps) {
   const lastMeasuredHeightRef = useRef(0);
+  const threadKey = messages[0]?.agentId ?? messages[0]?.id ?? 'empty';
+  const [visibleWindowCount, setVisibleWindowCount] = useState(INITIAL_VISIBLE_MESSAGE_WINDOW);
+
+  useEffect(() => {
+    setVisibleWindowCount(INITIAL_VISIBLE_MESSAGE_WINDOW);
+  }, [threadKey]);
+
+  const { visibleMessages, hiddenCount, startIndex } = useMemo(
+    () => sliceVisibleMessageWindow(messages, visibleWindowCount),
+    [messages, visibleWindowCount]
+  );
+
   const handoffDisplay = useMemo(
     () => computeMobileHandoffDisplay(messages, locale, defaultEngineType),
     [defaultEngineType, locale, messages]
   );
+
+  const loadMoreEarlier = () => {
+    if (hiddenCount <= 0) return;
+    triggerSelectionHaptic(hapticsEnabled);
+    setVisibleWindowCount((prev) => prev + MESSAGE_WINDOW_PAGE_SIZE);
+  };
 
   const renderMessage = ({
     item,
@@ -116,7 +147,8 @@ export function MessageList({
     item: MobileChatMessage;
     index: number;
   }) => {
-    const prevMsg = index > 0 ? messages[index - 1] : undefined;
+    const absoluteIndex = startIndex + index;
+    const prevMsg = absoluteIndex > 0 ? messages[absoluteIndex - 1] : undefined;
     const divider = handoffDisplay.dividerBeforeMsgId.get(item.id);
     const topGap =
       index === 0
@@ -247,7 +279,7 @@ export function MessageList({
           showSwarmCard={showSwarmCard}
           isLatestAssistant={item.id === latestAssistantId}
           isRunning={isRunning}
-          canRegenerate={hasPrecedingUserPrompt(index)}
+          canRegenerate={hasPrecedingUserPrompt(absoluteIndex)}
           palette={palette}
           typography={typography}
           t={t}
@@ -258,7 +290,15 @@ export function MessageList({
           onOpenArtifact={onOpenArtifact}
           onOpenSwarm={onOpenSwarm}
           onOpenShareSheet={onOpenShareSheet}
-          onRegenerate={() => onRegenerateAtIndex(index)}
+          onRegenerate={() => onRegenerateAtIndex(absoluteIndex)}
+          onQuoteMessage={onQuoteMessage ? () => onQuoteMessage(item) : undefined}
+          onForkFromMessage={onForkFromMessage ? () => onForkFromMessage(item) : undefined}
+          onRetryWithEngine={
+            onRetryWithEngine ? () => onRetryWithEngine(item, absoluteIndex) : undefined
+          }
+          onSelectVersion={
+            onSelectVersion ? (vIdx) => onSelectVersion(item.id, vIdx) : undefined
+          }
         />
       </View>
     );
@@ -268,7 +308,7 @@ export function MessageList({
     <View style={styles.streamContainer}>
       <FlatList
         ref={listRef}
-        data={messages}
+        data={visibleMessages}
         keyExtractor={(item) => item.id}
         renderItem={renderMessage}
         initialNumToRender={20}
@@ -276,7 +316,37 @@ export function MessageList({
         contentContainerStyle={styles.listContentContainer}
         keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
-        onScroll={onScroll}
+        onScroll={(e) => {
+          onScroll(e);
+          if (hiddenCount > 0 && e.nativeEvent.contentOffset.y <= 36) {
+            setVisibleWindowCount((prev) => prev + MESSAGE_WINDOW_PAGE_SIZE);
+          }
+        }}
+        ListHeaderComponent={
+          hiddenCount > 0 ? (
+            <View style={styles.loadEarlierWrap}>
+              <Pressable
+                onPress={loadMoreEarlier}
+                hitSlop={8}
+                accessibilityRole="button"
+                style={({ pressed }) => [
+                  styles.loadEarlierBtn,
+                  {
+                    backgroundColor: pressed ? palette.field : palette.rail,
+                    borderColor: palette.hairline
+                  }
+                ]}
+              >
+                <Text
+                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                  style={[styles.loadEarlierText, { color: palette.inkSecondary }]}
+                >
+                  {t.loadEarlierMessages(hiddenCount)}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null
+        }
         onScrollBeginDrag={onScrollBeginDrag}
         onScrollEndDrag={onScrollEnd}
         onMomentumScrollEnd={onScrollEnd}
@@ -354,65 +424,3 @@ export function MessageList({
     </View>
   );
 }
-
-const styles = StyleSheet.create({
-  streamContainer: { flex: 1 },
-  listContentContainer: { paddingTop: STUDIO_SPACING.lg, paddingBottom: 88 },
-  bottomFadeOverlay: { position: 'absolute', left: 0, right: 0, bottom: 0 },
-  bottomFadeStop: { height: 6 },
-  readingColumn: {
-    width: '100%',
-    maxWidth: STUDIO_METRICS.maxReadingWidth,
-    alignSelf: 'center',
-    paddingHorizontal: STUDIO_SPACING.xl
-  },
-  systemRow: { alignItems: 'center', paddingVertical: STUDIO_SPACING.xs },
-  systemText: { fontSize: 12, textAlign: 'center' },
-  handoffDividerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: STUDIO_SPACING.md,
-    marginBottom: STUDIO_SPACING.lg
-  },
-  handoffLine: { flex: 1, height: STUDIO_METRICS.hairlineWidth },
-  handoffDividerLabel: { fontSize: 11.5, fontWeight: '500', textAlign: 'center' },
-  userTurnRow: { alignItems: 'flex-end' },
-  userBubble: {
-    maxWidth: '82%',
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
-    borderBottomLeftRadius: 20,
-    borderBottomRightRadius: 6,
-    paddingHorizontal: STUDIO_SPACING.xl,
-    paddingVertical: STUDIO_SPACING.lg,
-    gap: STUDIO_SPACING.md
-  },
-  userImageGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: STUDIO_SPACING.md },
-  userThumbnail: { width: 96, height: 96, borderRadius: 12 },
-  userDocRow: { flexDirection: 'row', flexWrap: 'wrap', gap: STUDIO_SPACING.sm },
-  userDocChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: STUDIO_SPACING.xs,
-    borderRadius: STUDIO_METRICS.radiusXs,
-    paddingHorizontal: STUDIO_SPACING.md,
-    paddingVertical: STUDIO_SPACING.xs,
-    maxWidth: 210
-  },
-  userDocName: { fontSize: 12.5, fontWeight: '500', flexShrink: 1 },
-  footerAuxCol: { marginTop: STUDIO_SPACING.xl, gap: STUDIO_SPACING.lg },
-  remoteGenRow: { flexDirection: 'row', alignItems: 'center', gap: STUDIO_SPACING.md },
-  thinkingAccentDot: { width: 6, height: 6, borderRadius: 3 },
-  remoteGenText: { fontSize: 13 },
-  scrollToBottomPill: {
-    position: 'absolute',
-    right: STUDIO_SPACING.xl,
-    bottom: 22,
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    borderWidth: STUDIO_METRICS.hairlineWidth,
-    alignItems: 'center',
-    justifyContent: 'center'
-  }
-});

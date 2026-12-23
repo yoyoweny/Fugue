@@ -8,6 +8,7 @@ import {
 } from '../core/mobile-types';
 import { normalizeCloudServerUrl } from '../core/relay';
 import { connectStoreRelayWithFreshToken } from './auth-slice';
+import { evictStaleConversationDocs } from './document-lru';
 import {
   createInitialStandaloneSession,
   rebuildSessionArtifacts,
@@ -358,6 +359,7 @@ async function flushStorePersistence(store: MobileStoreInternals): Promise<void>
   }
 
   await Promise.all(writes);
+  await evictStaleConversationDocs(store).catch(() => undefined);
 }
 
 export function persistMobileStoreToStorage(store: MobileStoreInternals): Promise<void> {

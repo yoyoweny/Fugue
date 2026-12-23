@@ -44,9 +44,15 @@ import {
   ConnectHostSheet,
   type ConnectHostTabId
 } from './src/components/ConnectHostSheet';
+import { CommandPaletteModal } from './src/components/CommandPaletteModal';
+import { type CommandPaletteItemAction } from './src/components/command-palette-model';
 import { LeftDrawer } from './src/components/LeftDrawer';
 import { MobileActionSheet } from './src/components/MobileActionSheet';
 import { MobileComposer } from './src/components/MobileComposer';
+import {
+  createQuotedMessageContext,
+  type QuotedMessageContext
+} from './src/components/composer/paste-snippet-model';
 import { resolveWideComposerToolbarModel } from './src/components/composer/wide-composer-model';
 import { ModelEngineSheet } from './src/components/ModelEngineSheet';
 import { QuickProviderSheet } from './src/components/QuickProviderSheet';
@@ -192,6 +198,9 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
   const [chatScrolled, setChatScrolled] = useState(false);
   const [scrollToBottomSeq, setScrollToBottomSeq] = useState(0);
   const [sendCommandSeq, setSendCommandSeq] = useState(0);
+  const [steerCommandSeq, setSteerCommandSeq] = useState(0);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [activeQuote, setActiveQuote] = useState<QuotedMessageContext | null>(null);
   const [swarmSheetRequest, setSwarmSheetRequest] = useState<{
     seq: number;
     tab: 'swarm' | 'diff';
@@ -639,10 +648,15 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
   const shortcutHandlers = useMemo(
     () => ({
       onNewChat: handleNewChat,
+      onOpenCommandPalette: () => setCommandPaletteOpen((v) => !v),
       onToggleLeftSidebar: workbench.toggleLeftSidebar,
       onToggleRightWorkbench: workbench.toggleRightWorkbench,
       onOpenSettings: () => openSettings('home'),
       onDismissTopModal: () => {
+        if (commandPaletteOpen) {
+          setCommandPaletteOpen(false);
+          return;
+        }
         if (startSetupSheetOpen) {
           setStartSetupSheetOpen(false);
           return;
@@ -667,9 +681,11 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
           workbench.closeRightWorkbench();
         }
       },
-      onSendMessage: () => setSendCommandSeq((s) => s + 1)
+      onSendMessage: () => setSendCommandSeq((s) => s + 1),
+      onSteerMessage: () => setSteerCommandSeq((s) => s + 1)
     }),
     [
+      commandPaletteOpen,
       connectHostState.visible,
       handleNewChat,
       layout.rightWorkbenchMode,
@@ -682,7 +698,60 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
     ]
   );
 
-  useHardwareKeyboardShortcuts(isSplitView, shortcutHandlers);
+  useHardwareKeyboardShortcuts(isSplitView || Platform.OS === 'ios', shortcutHandlers);
+
+  const handleCommandPaletteAction = (action: CommandPaletteItemAction) => {
+    switch (action.kind) {
+      case 'select_standalone':
+        store.selectStandaloneSession(action.sessionId);
+        return;
+      case 'select_host_agent':
+        void store.selectRemoteAgent(action.deviceId, action.projectId, action.agentId).catch(() => undefined);
+        return;
+      case 'select_project': {
+        const cache = store.getSnapshot().hostWorkspaces[action.deviceId];
+        const firstAgent = cache?.agentsByProject[action.projectId]?.[0];
+        if (firstAgent) {
+          void store.selectRemoteAgent(action.deviceId, action.projectId, firstAgent.agentId).catch(() => undefined);
+        } else {
+          void store.selectNode(action.deviceId).catch(() => undefined);
+        }
+        return;
+      }
+      case 'switch_host_engine':
+        void store
+          .switchThreadToHostEngine({
+            deviceId: action.deviceId,
+            engineType: action.engineType,
+            modelId: action.modelId,
+            mode: 'continue'
+          })
+          .catch(() => undefined);
+        return;
+      case 'switch_direct_model':
+        store.setActiveDirectModel(action.modelId);
+        return;
+      case 'open_or_attach_file': {
+        const matchingDiff = activeDiffs.find((d) => d.filePath === action.filePath);
+        if (matchingDiff && isSplitView) {
+          workbench.openWorkbenchTarget({ tab: 'changes', diffId: matchingDiff.id });
+        } else {
+          const curDraft = store.getActiveDraft();
+          store.setDraftForActiveTarget(curDraft ? `${curDraft} @${action.filePath} ` : `@${action.filePath} `);
+        }
+        return;
+      }
+      case 'quick_action':
+        if (action.actionId === 'new_chat') handleNewChat();
+        else if (action.actionId === 'toggle_sidebar') workbench.toggleLeftSidebar();
+        else if (action.actionId === 'toggle_workbench') workbench.toggleRightWorkbench();
+        else if (action.actionId === 'open_settings') openSettings('home');
+        else if (action.actionId === 'toggle_theme') {
+          store.setPreferences({ themePreference: palette.isDark ? 'light' : 'dark' });
+        }
+        return;
+    }
+  };
 
   const sharedWorkbenchProps = {
     visible: workbench.rightWorkbenchOpen,
@@ -776,6 +845,7 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
             }
             onOpenQuickProvider={() => setQuickProviderOpen(true)}
             onOpenSettings={openSettings}
+            onQuoteMessage={(msg) => setActiveQuote(createQuotedMessageContext(msg.id, msg.text))}
           />
         </View>
 
@@ -812,6 +882,9 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
             isWideComposer={isSplitView}
             wideToolbarModel={isSplitView ? wideToolbarModel : undefined}
             sendCommandSeq={sendCommandSeq}
+            steerCommandSeq={steerCommandSeq}
+            activeQuote={activeQuote}
+            onClearQuote={() => setActiveQuote(null)}
             contextPillLabel={composerContextLabel}
             contextPillOnlineDot={composerContextOnlineDot}
             sttCredentials={sttCredentials}
@@ -848,6 +921,18 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
                 .sendPrompt(text, {
                   ...(attachments.length > 0 ? { attachments } : {}),
                   ...(fileAttachments.length > 0 ? { fileAttachments } : {})
+                })
+                .then(() => {
+                  setScrollToBottomSeq((s) => s + 1);
+                })
+                .catch(() => undefined);
+            }}
+            onSteerSend={(text, attachments, fileAttachments) => {
+              void store
+                .sendPrompt(text, {
+                  ...(attachments.length > 0 ? { attachments } : {}),
+                  ...(fileAttachments.length > 0 ? { fileAttachments } : {}),
+                  steerLive: true
                 })
                 .then(() => {
                   setScrollToBottomSeq((s) => s + 1);
@@ -1001,6 +1086,22 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
           </Animated.View>
         </View>
       )}
+
+      {/* Global Centered ⌘K Command Palette */}
+      <CommandPaletteModal
+        visible={commandPaletteOpen}
+        snapshot={snapshot}
+        palette={palette}
+        t={t}
+        hapticsEnabled={snapshot.hapticsEnabled}
+        isSplitView={isSplitView}
+        onClose={() => setCommandPaletteOpen(false)}
+        onExecuteAction={handleCommandPaletteAction}
+        onInsertMention={(mention) => {
+          const curDraft = store.getActiveDraft();
+          store.setDraftForActiveTarget(curDraft ? `${curDraft} ${mention}` : mention);
+        }}
+      />
 
       {/* Adaptive Unconfigured Send Action Dialog/Sheet */}
       <AdaptiveStartSetupSheet

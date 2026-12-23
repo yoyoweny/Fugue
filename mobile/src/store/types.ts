@@ -82,6 +82,8 @@ export interface MobileDocumentStore {
   writeJson(relativePath: string, value: unknown): Promise<void>;
   deletePath(relativePath: string): Promise<void>;
   clearAll(): Promise<void>;
+  getStorageStats?(): Promise<{ conversationDocCount: number; totalBytes: number }>;
+  clearConversationCaches?(keepSegments?: readonly string[]): Promise<{ evictedCount: number; freedBytes: number }>;
 }
 
 export class InMemoryMobileDocumentStore implements MobileDocumentStore {
@@ -113,6 +115,36 @@ export class InMemoryMobileDocumentStore implements MobileDocumentStore {
 
   async clearAll(): Promise<void> {
     this.files.clear();
+  }
+
+  async getStorageStats(): Promise<{ conversationDocCount: number; totalBytes: number }> {
+    const dirs = new Set<string>();
+    let totalBytes = 0;
+    for (const [key, raw] of this.files.entries()) {
+      totalBytes += raw.length;
+      if (key.startsWith('conversations/')) {
+        const seg = key.split('/')[1];
+        if (seg) dirs.add(seg);
+      }
+    }
+    return { conversationDocCount: dirs.size, totalBytes };
+  }
+
+  async clearConversationCaches(
+    keepSegments: readonly string[] = []
+  ): Promise<{ evictedCount: number; freedBytes: number }> {
+    const keepSet = new Set(keepSegments);
+    const evictedDirs = new Set<string>();
+    let freedBytes = 0;
+    for (const key of Array.from(this.files.keys())) {
+      if (!key.startsWith('conversations/')) continue;
+      const seg = key.split('/')[1];
+      if (!seg || keepSet.has(seg)) continue;
+      freedBytes += (this.files.get(key) ?? '').length;
+      evictedDirs.add(seg);
+      this.files.delete(key);
+    }
+    return { evictedCount: evictedDirs.size, freedBytes };
   }
 }
 

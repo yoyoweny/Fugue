@@ -114,6 +114,9 @@ export async function convertStoreQueuedToSteer(
 ): Promise<SendPromptResult | null> {
   const removed = removeQueuedPromptById(store, queueId);
   if (!removed) return null;
+  if (removed.targetKey.startsWith(`${POCKET_DIRECT_NODE_ID}:`)) {
+    store.stopActiveRun();
+  }
   return dispatchPromptToTargetKey(store, removed.targetKey, removed.prompt, {
     attachments: removed.attachments,
     fileAttachments: removed.fileAttachments,

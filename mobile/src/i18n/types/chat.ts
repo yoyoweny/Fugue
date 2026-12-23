@@ -177,4 +177,31 @@ export interface MobileChatStrings {
   workbenchToolsSectionTitle: string;
   workbenchSendShortcutHint: string;
   workbenchReasoningLabel: string;
+
+  // v0.9.0 Quiet Power Interactions & Performance
+  loadEarlierMessages: (remainingCount: number) => string;
+  pastedSnippetChip: (lineCount: number) => string;
+  pastedSnippetModalTitle: string;
+  pastedSnippetMeta: (lines: number, chars: number) => string;
+  pastedSnippetExpandInline: string;
+  pastedSnippetRemove: string;
+  commandPalettePlaceholder: string;
+  commandPaletteRecentGroup: string;
+  commandPaletteThreadsGroup: string;
+  commandPaletteProjectsGroup: string;
+  commandPaletteEnginesGroup: string;
+  commandPaletteFilesGroup: string;
+  commandPaletteActionsGroup: string;
+  commandPaletteEmpty: string;
+  commandPaletteMentionAction: string;
+  commandPaletteToggleThemeAction: (isCurrentlyDark: boolean) => string;
+  quoteActionLabel: string;
+  forkFromTurnActionLabel: string;
+  retryWithEngineActionLabel: string;
+  retryWithEngineTitle: string;
+  queueSteerNowAction: string;
+  queueEditAction: string;
+  queueOverflowChip: (extraCount: number) => string;
+  liveRelayRunningText: (deviceName: string, taskTitle: string) => string;
+  liveRelayApprovalText: (deviceName: string) => string;
 }

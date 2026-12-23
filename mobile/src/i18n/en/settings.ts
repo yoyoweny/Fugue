@@ -153,5 +153,12 @@ export const EN_US_SETTINGS: MobileSettingsStrings = {
   settingsShareCrossEngineMemorySub: 'Carry key decisions and recent turns across engines and Pocket Direct',
   aboutLegalSection: 'Legal & Privacy',
   aboutPrivacyPolicy: 'Privacy Policy',
-  aboutTermsOfService: 'Terms of Service'
+  aboutTermsOfService: 'Terms of Service',
+  storageCacheSectionTitle: 'Storage & Cache',
+  storageCacheStatsSummary: (cached, cap, sizeLabel) => `${cached} / ${cap} chats cached · ${sizeLabel}`,
+  storageCacheClearButton: 'Clear Cache (keeps chats & memory)',
+  storageCacheClearedToast: (count, sizeLabel) =>
+    count > 0 ? `Cleared ${count} cached threads (${sizeLabel})` : 'Cache is already clean',
+  storageCacheFootnote:
+    'Keeps up to 50 recent conversation transcripts on device. Clearing cache removes older offline transcripts only and keeps all chats, keys, and memory intact.'
 };

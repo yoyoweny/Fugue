@@ -15,6 +15,7 @@ import type {
   PendingToolApproval
 } from '../core/mobile-types';
 import { mirrorHostAgentToUnifiedThread } from './host-thread-bridge';
+import { enqueueRemoteMessageDelta, flushRemoteDeltasForAgent } from './remote-delta-batcher';
 import { createEmptyHostCache } from './selectors';
 import type { MobileStoreInternals } from './types';
 
@@ -52,9 +53,14 @@ export function ingestStoreRemoteEvent(
   sourceDeviceId: string,
   envelope: EventEnvelope
 ): void {
+  const { projectId, agentId, runId, payload, timestamp } = envelope;
+  if (payload.type === 'message.delta') {
+    enqueueRemoteMessageDelta(store, sourceDeviceId, envelope);
+    return;
+  }
+  flushRemoteDeltasForAgent(store, sourceDeviceId, agentId);
   const cache =
     store.snapshot.hostWorkspaces[sourceDeviceId] ?? createEmptyHostCache(sourceDeviceId);
-  const { projectId, agentId, runId, payload, timestamp } = envelope;
 
   let messages = [...(cache.messagesByAgent[agentId] ?? [])];
   let approvals = [...(cache.pendingApprovalsByAgent[agentId] ?? [])];
@@ -145,58 +151,6 @@ export function ingestStoreRemoteEvent(
         messages[optimisticIdx] = canonicalUserMsg;
       } else {
         messages.push(canonicalUserMsg);
-      }
-      break;
-    }
-    case 'message.delta': {
-      setLifecycle('WORKING');
-      const streamId = `stream-${agentId}-${runId}-${payload.turn}`;
-      const existingIdx = messages.findIndex((m) => m.id === streamId);
-      if (existingIdx >= 0) {
-        const prev = messages[existingIdx]!;
-        const nextText = payload.channel === 'text' ? prev.text + payload.delta : prev.text;
-        const nextThinking =
-          payload.channel === 'thinking'
-            ? (prev.thinking ?? '') + payload.delta
-            : prev.thinking;
-        const thinkingDurationMs =
-          payload.channel === 'text' &&
-          prev.thinking &&
-          prev.thinkingDurationMs === undefined &&
-          prev.startedAt !== undefined
-            ? Math.max(0, timestamp - prev.startedAt)
-            : prev.thinkingDurationMs;
-        messages[existingIdx] = {
-          ...prev,
-          text: nextText,
-          ...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
-          ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
-          streaming: true
-        };
-        if (payload.channel === 'text') {
-          const extracted = extractArtifactsFromMarkdown(nextText, streamId, timestamp);
-          artifacts = [...artifacts.filter((a) => a.messageId !== streamId), ...extracted];
-        }
-      } else {
-        const nextText = payload.channel === 'text' ? payload.delta : '';
-        const nextThinking = payload.channel === 'thinking' ? payload.delta : undefined;
-        messages.push({
-          id: streamId,
-          projectId,
-          agentId,
-          runId,
-          role: 'assistant',
-          turn: payload.turn,
-          text: nextText,
-          ...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
-          streaming: true,
-          startedAt: timestamp,
-          createdAt: timestamp
-        });
-        if (nextText) {
-          const extracted = extractArtifactsFromMarkdown(nextText, streamId, timestamp);
-          artifacts = [...artifacts, ...extracted];
-        }
       }
       break;
     }

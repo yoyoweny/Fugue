@@ -24,6 +24,7 @@ export interface WideComposerBarProps {
   hasSendableContent: boolean;
   images: readonly ChatImageAttachment[];
   files: readonly ChatFileAttachment[];
+  headerStrip?: React.ReactNode;
   voiceMode: 'idle' | 'live_streaming' | 'cloud_recording' | 'transcribing';
   voiceMeter: number;
   voiceMeterBars?: readonly number[];
@@ -64,6 +65,7 @@ export function WideComposerBar({
   hasSendableContent,
   images,
   files,
+  headerStrip,
   voiceMode,
   voiceMeter,
   voiceMeterBars,
@@ -116,6 +118,7 @@ export function WideComposerBar({
         }
       ]}
     >
+      {!isWaveformMode ? headerStrip : null}
       {hasAttachments && !isWaveformMode ? (
         <ComposerAttachmentStrip
           images={images}

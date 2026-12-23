@@ -12,6 +12,7 @@ import {
 import { mirrorPocketTurnToBoundHostWorkspace } from './host-thread-bridge';
 import { preparePocketDirectHandoff } from './pocket-handoff';
 import { generateShortId } from './selectors';
+import { StreamingDeltaBatcher } from './stream-batcher';
 import { buildDeterministicMobileStateCard } from './sync-state-plan';
 import type { MobileStoreInternals, SendPromptOptions } from './types';
 
@@ -225,6 +226,26 @@ export async function sendStorePocketDirectPrompt(
 
   let completedNaturally = false;
 
+  const deltaBatcher = new StreamingDeltaBatcher<{ text: string; thinking: string }>(
+    (_key, payload) => {
+      if (abortController.signal.aborted || store.deletedConversationIds.has(session.sessionId)) return;
+      const extracted = extractArtifactsFromMarkdown(payload.text, assistantMsgId, store.nowFn());
+      store.updateStandaloneSession(session.sessionId, (s) => {
+        const otherArtifacts = s.artifacts.filter((a) => a.messageId !== assistantMsgId);
+        return {
+          ...s,
+          messages: s.messages.map((m) =>
+            m.id === assistantMsgId
+              ? { ...m, text: payload.text, ...(payload.thinking ? { thinking: payload.thinking } : {}) }
+              : m
+          ),
+          artifacts: [...otherArtifacts, ...extracted],
+          updatedAt: store.nowFn()
+        };
+      });
+    }
+  );
+
   try {
     let accText = '';
     let accThinking = '';
@@ -255,24 +276,13 @@ export async function sendStorePocketDirectPrompt(
           }
           accText += chunk.delta;
         }
-        const extracted = extractArtifactsFromMarkdown(accText, assistantMsgId, store.nowFn());
-        store.updateStandaloneSession(session.sessionId, (s) => {
-          const otherArtifacts = s.artifacts.filter((a) => a.messageId !== assistantMsgId);
-          return {
-            ...s,
-            messages: s.messages.map((m) =>
-              m.id === assistantMsgId
-                ? { ...m, text: accText, ...(accThinking ? { thinking: accThinking } : {}) }
-                : m
-            ),
-            artifacts: [...otherArtifacts, ...extracted],
-            updatedAt: store.nowFn()
-          };
-        });
+        deltaBatcher.enqueue(assistantMsgId, { text: accText, thinking: accThinking });
       } else if (chunk.type === 'usage') {
         latestUsage = chunk.usage;
       }
     }
+
+    deltaBatcher.flushAll();
 
     if (!abortController.signal.aborted && !store.deletedConversationIds.has(session.sessionId)) {
       completedNaturally = true;
@@ -371,6 +381,7 @@ export async function sendStorePocketDirectPrompt(
       savedTargetKey
     );
   } finally {
+    deltaBatcher.cancelAll();
     if (store.activeDirectAbortController === abortController) {
       store.activeDirectAbortController = null;
       store.updateSnapshot({ activeDirectStreaming: false }, false);

@@ -45,7 +45,8 @@ export class CloudApiClient {
     } = {}
   ): Promise<T> {
     const headers: Record<string, string> = {
-      Accept: 'application/json'
+      Accept: 'application/json',
+      'Accept-Encoding': 'gzip'
     };
     if (options.body !== undefined) {
       headers['Content-Type'] = 'application/json';

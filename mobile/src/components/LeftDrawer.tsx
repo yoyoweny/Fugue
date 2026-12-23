@@ -28,6 +28,11 @@ import {
   UserCircleIcon
 } from './MobileIcons';
 import { DrawerComputersSection } from './left-drawer/DrawerComputersSection';
+import { LiveRelayBar } from './left-drawer/LiveRelayBar';
+import {
+  selectCrossDeviceLiveRelayItem,
+  type LiveRelayBarItem
+} from './left-drawer/live-relay-model';
 import {
   DrawerConversationsSection,
   DrawerRenameModal,
@@ -70,6 +75,21 @@ export function LeftDrawer({
   const [offlineExpanded, setOfflineExpanded] = useState(false);
   const [renameTarget, setRenameTarget] = useState<StandaloneMobileSession | null>(null);
   const [renameInput, setRenameInput] = useState('');
+  const [dismissedRelayKeys, setDismissedRelayKeys] = useState<Record<string, boolean>>({});
+
+  const liveRelayItem = useMemo(
+    () => selectCrossDeviceLiveRelayItem(snapshot, dismissedRelayKeys),
+    [dismissedRelayKeys, snapshot]
+  );
+
+  const handleTakeOverLiveRelay = (item: LiveRelayBarItem) => {
+    if (item.targetType === 'host_agent' && item.deviceId && item.projectId && item.agentId) {
+      void store.selectRemoteAgent(item.deviceId, item.projectId, item.agentId).catch(() => undefined);
+    } else if (item.targetType === 'standalone' && item.sessionId) {
+      store.selectStandaloneSession(item.sessionId);
+    }
+    if (!isSplitView) onRequestCloseDrawer();
+  };
 
   const isPocket = snapshot.selectedNodeId === POCKET_DIRECT_NODE_ID;
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -313,6 +333,15 @@ export function LeftDrawer({
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
+        <LiveRelayBar
+          item={liveRelayItem}
+          palette={palette}
+          t={t}
+          hapticsEnabled={snapshot.hapticsEnabled}
+          onPressTakeOver={handleTakeOverLiveRelay}
+          onDismiss={(key) => setDismissedRelayKeys((prev) => ({ ...prev, [key]: true }))}
+        />
+
         {hostsCloseGesture ? <GestureDetector gesture={hostsCloseGesture}>{hostsSectionBlock}</GestureDetector> : hostsSectionBlock}
 
         <DrawerConversationsSection

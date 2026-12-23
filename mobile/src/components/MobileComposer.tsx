@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef } from 'react';
-import { Keyboard, Pressable, Text, View } from 'react-native';
+import React from 'react';
+import { Pressable, Text, View } from 'react-native';
 import type {
   ChatFileAttachment,
   ChatImageAttachment,
@@ -18,7 +18,6 @@ import { STUDIO_METRICS, STUDIO_SPACING, type StudioPalette } from '../theme/mon
 import {
   triggerLightImpactHaptic,
   triggerMediumImpactHaptic,
-  triggerSelectionHaptic,
   type VoiceSttCredentials
 } from '../utils/native-bridge';
 import { SparkleEngineIcon } from './MobileIcons';
@@ -29,6 +28,10 @@ import {
 } from './composer/ComposerAuxTrays';
 import { ComposerContextChip } from './composer/ComposerCapsuleParts';
 import { ComposerNoticeStrips } from './composer/ComposerNoticeStrips';
+import { ComposerSnippetQuoteStrip } from './composer/ComposerSnippetQuoteStrip';
+import { PastedSnippetPreviewModal } from './composer/PastedSnippetPreviewModal';
+import type { QuotedMessageContext } from './composer/paste-snippet-model';
+import { useComposerSendController } from './composer/useComposerSendController';
 import { composerStyles as styles } from './composer/composer-styles';
 import { PhoneComposerCapsule } from './composer/PhoneComposerCapsule';
 import { WideComposerBar } from './composer/WideComposerBar';
@@ -59,6 +62,9 @@ export interface MobileComposerProps {
   isWideComposer?: boolean;
   wideToolbarModel?: WideComposerToolbarModel;
   sendCommandSeq?: number;
+  steerCommandSeq?: number;
+  activeQuote?: QuotedMessageContext | null;
+  onClearQuote?: () => void;
   contextPillLabel?: string;
   contextPillOnlineDot?: boolean;
   sttCredentials?: VoiceSttCredentials;
@@ -73,6 +79,7 @@ export interface MobileComposerProps {
   onSelectReasoningEffort?: (effort: ReasoningEffortLevel) => void;
   onOpenAddModel?: () => void;
   onSend: (text: string, attachments: ChatImageAttachment[], fileAttachments: ChatFileAttachment[]) => void;
+  onSteerSend?: (text: string, attachments: ChatImageAttachment[], fileAttachments: ChatFileAttachment[]) => void;
   onSubmitChoiceCustomAnswer?: (choice: UserChoiceRequest, customText: string) => void;
   onStop: () => void;
   onSendQueuedNow: (queueId: string) => void;
@@ -111,6 +118,9 @@ export function MobileComposer({
   isWideComposer = false,
   wideToolbarModel,
   sendCommandSeq = 0,
+  steerCommandSeq = 0,
+  activeQuote,
+  onClearQuote,
   contextPillLabel,
   contextPillOnlineDot,
   sttCredentials,
@@ -125,6 +135,7 @@ export function MobileComposer({
   onSelectReasoningEffort,
   onOpenAddModel,
   onSend,
+  onSteerSend,
   onSubmitChoiceCustomAnswer,
   onStop,
   onSendQueuedNow,
@@ -160,7 +171,9 @@ export function MobileComposer({
   });
 
   const hasAttachments = ui.images.length > 0 || ui.files.length > 0;
-  const hasSendableContent = draftText.trim().length > 0 || hasAttachments;
+  const hasCollapsedSnippets = ui.pastedSnippets.length > 0;
+  const hasSendableContent =
+    draftText.trim().length > 0 || hasAttachments || hasCollapsedSnippets || Boolean(activeQuote);
   const isChoiceCustomState = Boolean(pendingChoice);
   const resolvedPlaceholder = isChoiceCustomState
     ? t.composerChoiceCustomPlaceholder
@@ -170,59 +183,44 @@ export function MobileComposer({
         ? t.composerIdleGeneral
         : t.composerIdleHost(activeHostName);
   const resolvedBottomPadding = ui.keyboardVisible ? STUDIO_SPACING.md : Math.max(16, bottomInset + 6);
-  const isMultilineOrAttached = hasAttachments || draftText.includes('\n') || draftText.length > 36;
+  const isMultilineOrAttached =
+    hasAttachments || hasCollapsedSnippets || Boolean(activeQuote) || draftText.includes('\n') || draftText.length > 36;
 
-  const handlePressActionCircle = useCallback(() => {
-    if (isChoiceCustomState && pendingChoice) {
-      const trimmed = draftText.trim();
-      if (!trimmed) return;
-      triggerLightImpactHaptic(effectiveHaptics);
-      onChangeDraft('');
-      if (onSubmitChoiceCustomAnswer) onSubmitChoiceCustomAnswer(pendingChoice, trimmed);
-      else onSend(trimmed, [], []);
-      return;
-    }
-    if (hasSendableContent) {
-      if (isUnconfigured && onUnconfiguredSendAttempt) {
-        triggerSelectionHaptic(effectiveHaptics);
-        Keyboard.dismiss();
-        onUnconfiguredSendAttempt();
-        return;
-      }
-      triggerLightImpactHaptic(effectiveHaptics);
-      const { outImgs, outFiles } = ui.consumeAttachments();
-      onSend(draftText, outImgs, outFiles);
-      return;
-    }
-    if (isRunning) {
-      triggerMediumImpactHaptic(effectiveHaptics);
-      onStop();
-    }
-  }, [
+  const { handlePressActionCircle } = useComposerSendController({
     draftText,
     effectiveHaptics,
-    hasSendableContent,
-    isChoiceCustomState,
     isRunning,
+    isChoiceCustomState,
     isUnconfigured,
-    onChangeDraft,
-    onSend,
-    onStop,
-    onSubmitChoiceCustomAnswer,
-    onUnconfiguredSendAttempt,
+    hasSendableContent,
     pendingChoice,
-    ui
-  ]);
+    queuedPrompts,
+    activeQuote,
+    sendCommandSeq,
+    steerCommandSeq,
+    consumeAttachments: ui.consumeAttachments,
+    onChangeDraft,
+    onClearQuote,
+    onSend,
+    onSteerSend,
+    onSubmitChoiceCustomAnswer,
+    onStop,
+    onConvertQueuedToSteer,
+    onUnconfiguredSendAttempt
+  });
 
-  const handledSendSeqRef = useRef(sendCommandSeq);
-  useEffect(() => {
-    if (sendCommandSeq > handledSendSeqRef.current) {
-      handledSendSeqRef.current = sendCommandSeq;
-      if (hasSendableContent || (isChoiceCustomState && Boolean(draftText.trim()))) {
-        handlePressActionCircle();
-      }
-    }
-  }, [draftText, handlePressActionCircle, hasSendableContent, isChoiceCustomState, sendCommandSeq]);
+  const snippetAndQuoteStrip = (
+    <ComposerSnippetQuoteStrip
+      pastedSnippets={ui.pastedSnippets}
+      activeQuote={activeQuote}
+      palette={palette}
+      t={t}
+      hapticsEnabled={effectiveHaptics}
+      onPressSnippet={(s) => ui.setPreviewingSnippet(s)}
+      onRemoveSnippet={ui.handleRemoveSnippet}
+      onClearQuote={onClearQuote}
+    />
+  );
 
   return (
     <View style={[styles.dockOuter, { backgroundColor: palette.canvas, paddingBottom: resolvedBottomPadding }]}>
@@ -317,6 +315,7 @@ export function MobileComposer({
           hasSendableContent={hasSendableContent}
           images={ui.images}
           files={ui.files}
+          headerStrip={snippetAndQuoteStrip}
           voiceMode={voice.voiceMode}
           voiceMeter={voice.voiceMeter}
           voiceMeterBars={voice.voiceMeterBars}
@@ -324,7 +323,7 @@ export function MobileComposer({
           voiceTriggerMode={voiceTriggerMode}
           slideCancelling={voice.slideCancelling}
           toolbarModel={wideToolbarModel}
-          onChangeDraft={onChangeDraft}
+          onChangeDraft={ui.handleDraftTextChange}
           onOpenPlusSheet={() => ui.setPlusSheetOpen(true)}
           onOpenModelSheetSegment={(seg) => {
             if (onOpenModelSheetSegment) onOpenModelSheetSegment(seg);
@@ -359,13 +358,14 @@ export function MobileComposer({
           isMultilineOrAttached={isMultilineOrAttached}
           images={ui.images}
           files={ui.files}
+          headerStrip={snippetAndQuoteStrip}
           voiceMode={voice.voiceMode}
           voiceMeter={voice.voiceMeter}
           voiceMeterBars={voice.voiceMeterBars}
           voiceSeconds={voice.voiceSeconds}
           voiceTriggerMode={voiceTriggerMode}
           slideCancelling={voice.slideCancelling}
-          onChangeDraft={onChangeDraft}
+          onChangeDraft={ui.handleDraftTextChange}
           onOpenPlusSheet={() => ui.setPlusSheetOpen(true)}
           onRemoveImage={(idx) => ui.setImages((p) => p.filter((_, i) => i !== idx))}
           onRemoveFile={(idx) => ui.setFiles((p) => p.filter((_, i) => i !== idx))}
@@ -377,6 +377,16 @@ export function MobileComposer({
           onPressActionCircle={handlePressActionCircle}
         />
       )}
+
+      <PastedSnippetPreviewModal
+        snippet={ui.previewingSnippet}
+        palette={palette}
+        t={t}
+        hapticsEnabled={effectiveHaptics}
+        onClose={() => ui.setPreviewingSnippet(null)}
+        onExpandInline={ui.handleExpandSnippetInline}
+        onRemove={ui.handleRemoveSnippet}
+      />
 
       <ComposerPlusSheet
         visible={ui.plusSheetOpen}

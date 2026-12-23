@@ -14,7 +14,9 @@ import {
   type SyncedSkillEntry, type WorkspaceRootState
 } from '../core/mobile-types';
 import { CloudApiClient, HostRelayClient, LanDirectClient, normalizeCloudServerUrl, type LanEndpointTarget, type MobileFetchLike } from '../core/relay';
+import { clearMarkdownAstCaches } from '../utils/markdown-ast';
 import { applyAuthSession, checkStoreAndroidAppUpdate, connectStoreRelayWithFreshToken, deleteStoreAccount, loginStoreWithEmail, loginStoreWithOAuth, logoutStore, pairStoreWithDesktopQr, refreshStoreAccountDevices, refreshStoreRelayTokenIfExpiring, revokeStoreAccountDevice } from './auth-slice';
+import { clearStoreNonActiveDocumentCache, getStoreDocumentCacheStats, type DocumentStorageStats } from './document-lru';
 import { handleStoreEncryptedEventError, handleStoreHostE2eeState, maybeAutoRefreshSelectedCloudHost, resetInFlightRefreshesForDisconnect, runDedupedHostRefresh } from './host-refresh-guard';
 import { buildCombinedHostDevicesList, connectStoreLanHost, createStoreRemoteAgentOnHost, getStoreHostWorkspaceGitDiff, handleStorePresenceUpdate, listStoreHostAcpAgents, reconnectStoreLanHost, refreshStoreHostWorkspace, removeStoreLanHost, selectStoreNode, selectStoreRemoteAgent, stopStoreAllSwarmOnHost } from './hosts-slice';
 import { switchStoreThreadToHostEngine } from './host-thread-bridge';
@@ -22,6 +24,12 @@ import { appendStoreDiagnosticLog, applyStorePreferences, createRedactedDiagnost
 import { clearStoreDirectCredential, fetchStoreModelsForProvider, setStoreDirectCredential, testStoreProviderConnection, toggleStoreDirectModelEnabled, toggleStoreGlobalSkill, updateStoreGlobalMemory, upsertStoreDirectModel, upsertStoreGlobalSkill } from './providers-slice';
 import { classifyMobileErrorCode, createInitialStandaloneSession, generateShortId, selectActiveStandaloneSession, selectActiveTargetKey, selectHostDisplayName, selectIsTargetRunning } from './selectors';
 import { ingestStoreRemoteEvent } from './sessions-events';
+import {
+  forkStoreSessionFromMessage,
+  retryStoreAssistantTurnWithEngine,
+  selectStoreAssistantMessageVersion,
+  type RetryAssistantEngineParams
+} from './sessions-turn-actions';
 import { convertStoreQueuedToSteer, createStoreStandaloneSession, deleteStoreStandaloneSession, enqueueStorePrompt, renameStoreStandaloneSession, respondStoreToToolApproval, respondStoreToUserChoice, retractStoreQueuedPrompt, selectStoreStandaloneSession, sendStorePrompt, sendStoreQueuedPromptNow, setStoreActiveDirectModel, setStoreActiveReasoningEffort, stopStoreActiveRun, tryStoreAutoDequeueForTarget } from './sessions-slice';
 import { hydrateMobileStoreFromStorage, persistMobileStoreToStorage, resetMobileLocalCache, ensureStoreConversationLoaded } from './storage-hydration';
 import { syncStoreAllDomains, syncStoreSingleDomain } from './sync-legacy';
@@ -202,6 +210,11 @@ export class MobileStore implements MobileStoreInternals {
   }
   exportDiagnosticsReport(): string { return exportStoreDiagnosticsReport(this); }
   resetLocalCache(): Promise<void> { return resetMobileLocalCache(this); }
+  getStorageCacheStats(): Promise<DocumentStorageStats> { return getStoreDocumentCacheStats(this); }
+  async clearLocalDocumentCache(): Promise<{ evictedCount: number; freedBytes: number }> {
+    clearMarkdownAstCaches();
+    return clearStoreNonActiveDocumentCache(this);
+  }
   hydrateFromStorage(): Promise<void> { return hydrateMobileStoreFromStorage(this); }
   persistToStorage(): Promise<void> { return persistMobileStoreToStorage(this); }
   ensureConversationLoaded(conversationId: string): Promise<void> { return ensureStoreConversationLoaded(this, conversationId); }
@@ -351,6 +364,15 @@ export class MobileStore implements MobileStoreInternals {
   sendQueuedPromptNow(queueId: string): Promise<SendPromptResult | null> { return sendStoreQueuedPromptNow(this, queueId); }
   convertQueuedToSteer(queueId: string): Promise<SendPromptResult | null> { return convertStoreQueuedToSteer(this, queueId); }
   tryAutoDequeueForTarget(targetKey: string): void { tryStoreAutoDequeueForTarget(this, targetKey); }
+  forkSessionFromMessage(messageId: string): StandaloneMobileSession | null {
+    return forkStoreSessionFromMessage(this, messageId);
+  }
+  selectAssistantMessageVersion(messageId: string, versionIndex: number): void {
+    selectStoreAssistantMessageVersion(this, messageId, versionIndex);
+  }
+  retryAssistantTurnWithEngine(params: RetryAssistantEngineParams): Promise<void> {
+    return retryStoreAssistantTurnWithEngine(this, params);
+  }
   sendPrompt(rawPrompt: string, options?: SendPromptOptions): Promise<SendPromptResult> { return sendStorePrompt(this, rawPrompt, options); }
   stopActiveRun(): void { stopStoreActiveRun(this); }
   respondToToolApproval(params: { deviceId?: string; approval: PendingToolApproval; approved: boolean; rememberForSession?: boolean; feedback?: string }): Promise<void> {

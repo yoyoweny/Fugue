@@ -33,11 +33,13 @@ static NSArray<UIKeyCommand *> *FugueBuildRegisteredKeyCommands(void) {
   dispatch_once(&onceToken, ^{
     NSArray<NSDictionary *> *specs = @[
       @{ @"input": @"n", @"flags": @(UIKeyModifierCommand), @"action": @"new_chat", @"title": @"New Chat" },
+      @{ @"input": @"k", @"flags": @(UIKeyModifierCommand), @"action": @"open_command_palette", @"title": @"Command Palette" },
       @{ @"input": @"\\\\", @"flags": @(UIKeyModifierCommand), @"action": @"toggle_left_sidebar", @"title": @"Toggle Sidebar" },
       @{ @"input": @"b", @"flags": @(UIKeyModifierCommand | UIKeyModifierShift), @"action": @"toggle_right_workbench", @"title": @"Toggle Workbench" },
       @{ @"input": @",", @"flags": @(UIKeyModifierCommand), @"action": @"open_settings", @"title": @"Settings" },
       @{ @"input": UIKeyInputEscape, @"flags": @(0), @"action": @"dismiss_top_modal", @"title": @"Dismiss" },
-      @{ @"input": @"\\r", @"flags": @(UIKeyModifierCommand), @"action": @"send_message", @"title": @"Send Message" }
+      @{ @"input": @"\\r", @"flags": @(UIKeyModifierCommand), @"action": @"send_message", @"title": @"Send Message" },
+      @{ @"input": @"\\r", @"flags": @(UIKeyModifierAlternate), @"action": @"steer_message", @"title": @"Steer Running Turn" }
     ];
 
     NSMutableArray<UIKeyCommand *> *built = [NSMutableArray arrayWithCapacity:specs.count];
