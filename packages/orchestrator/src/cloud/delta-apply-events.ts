@@ -366,7 +366,8 @@ export async function applyIncomingConversationEvent(
           agentId: item.agentId,
           displayName: item.displayName,
           engineType: item.engineType,
-          ...(typeof item.projectId === 'string' ? { projectId: item.projectId } : {})
+          ...(typeof item.projectId === 'string' ? { projectId: item.projectId } : {}),
+          ...(typeof item.projectName === 'string' ? { projectName: item.projectName } : {})
         }))
     : undefined;
   const newCanonical: CanonicalMessage = {

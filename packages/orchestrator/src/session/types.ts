@@ -290,6 +290,8 @@ export interface ActiveRunState {
   readonly projectId: string;
   readonly controller: AbortController;
   permissionMode?: ExecutionPermissionMode;
+  /** Run-scoped peer agent IDs explicitly dragged/attached by the user on this turn (auto-grants read_peer_context only). */
+  readonly explicitReadPeerIds?: ReadonlySet<string>;
   swarmCompletion?: SwarmRunCompletionInfo;
   promise: Promise<AgentRunSummary>;
 }

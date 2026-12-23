@@ -122,11 +122,17 @@ export function launchAgentRun(
     normalizeExecutionPermissionMode(agent.permissionMode) ??
     deps.getPermissionPolicy?.().mode;
 
+  const explicitReadPeerIds =
+    params.referencedPeerAgentIds && params.referencedPeerAgentIds.length > 0
+      ? new Set(params.referencedPeerAgentIds.map((id) => id.trim()).filter((id) => id.length > 0))
+      : undefined;
+
   const activeState: ActiveRunState = {
     runId,
     projectId: project.projectId,
     controller,
     ...(resolvedPermMode !== undefined ? { permissionMode: resolvedPermMode } : {}),
+    ...(explicitReadPeerIds && explicitReadPeerIds.size > 0 ? { explicitReadPeerIds } : {}),
     promise: Promise.resolve({
       projectId: project.projectId,
       agentId: agent.agentId,

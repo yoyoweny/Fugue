@@ -125,7 +125,8 @@ export function prepareAndPrePersistUserTurn(params: {
             ...(launchParams.referencedPeerAgentIds !== undefined
               ? { referencedPeerAgentIds: launchParams.referencedPeerAgentIds }
               : {})
-          })
+          }),
+          orchestrator
         );
   const referencedPeers = resolvedPeers.length > 0 ? resolvedPeers : undefined;
 

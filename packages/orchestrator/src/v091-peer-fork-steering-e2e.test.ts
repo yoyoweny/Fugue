@@ -105,6 +105,7 @@ describe('v0.9.1 Orchestrator E2E: Peer drag/mention chain, Fork metadata/tools,
 
     const longReviewerReply = `Detailed Architecture Review:\n${'A'.repeat(640)}\nEND_OF_LONG_PEER_REPLY`;
     const capturedLeadSystemPrompts: string[] = [];
+    const capturedLeadRequests: InferenceRequest[] = [];
     let leadStep = 0;
 
     const providerResolver = (agent: { agentId: string }): ModelProviderAdapter => ({
@@ -120,6 +121,7 @@ describe('v0.9.1 Orchestrator E2E: Peer drag/mention chain, Fork metadata/tools,
           ...(req.systemSegments ?? []).map((seg) => seg.content)
         ].join('\n');
         capturedLeadSystemPrompts.push(combinedSystem);
+        capturedLeadRequests.push(req);
         leadStep += 1;
         if (leadStep === 1) {
           yield {
@@ -182,11 +184,20 @@ describe('v0.9.1 Orchestrator E2E: Peer drag/mention chain, Fork metadata/tools,
         referencedPeerAgentIds: [reviewer.agentId]
       });
 
-      // 1. Dynamic tail injected peer reference pointer for Native engine
-      expect(capturedLeadSystemPrompts[0]).toContain('ArchReviewer');
-      expect(capturedLeadSystemPrompts[0]).toContain(reviewer.agentId);
-      expect(capturedLeadSystemPrompts[0]).toContain('read_peer_context');
-      expect(capturedLeadSystemPrompts[0]).toContain('send_peer_message');
+      // 1. Peer reference XML is projected inside the user message (NOT msg[0] system prompt!)
+      expect(capturedLeadSystemPrompts[0]).not.toContain('<referenced_peer_agents>');
+      expect(capturedLeadSystemPrompts[0]).not.toContain(reviewer.agentId);
+      expect(capturedLeadSystemPrompts[0]).not.toContain('read_peer_context');
+      const wireUserMsg = capturedLeadRequests[0]?.messages.find((m) => m.role === 'user');
+      const wireUserText = (wireUserMsg?.blocks ?? [])
+        .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+        .map((b) => b.text)
+        .join('\n');
+      expect(wireUserText).toContain('<referenced_peer_agents>');
+      expect(wireUserText).toContain('ArchReviewer');
+      expect(wireUserText).toContain(reviewer.agentId);
+      expect(wireUserText).toContain('read_peer_context');
+      expect(wireUserText).toContain('send_peer_message');
 
       // 2. message.user event carries referencedPeers snapshot
       const emittedEvents = orchestrator.store.listEventsSince(project.projectId, 0);
@@ -200,7 +211,8 @@ describe('v0.9.1 Orchestrator E2E: Peer drag/mention chain, Fork metadata/tools,
             agentId: reviewer.agentId,
             displayName: 'ArchReviewer',
             engineType: 'native',
-            projectId: project.projectId
+            projectId: project.projectId,
+            projectName: 'PeerE2E'
           }
         ]);
       }
@@ -241,7 +253,8 @@ describe('v0.9.1 Orchestrator E2E: Peer drag/mention chain, Fork metadata/tools,
           agentId: reviewer.agentId,
           displayName: 'ArchReviewer',
           engineType: 'native',
-          projectId: project.projectId
+          projectId: project.projectId,
+          projectName: 'PeerE2E'
         }
       ]);
       const allToolSteps = leadHistory.messages.flatMap((m) => m.toolSteps ?? []);
@@ -963,6 +976,299 @@ describe('v0.9.1 Orchestrator E2E: Peer drag/mention chain, Fork metadata/tools,
         'assistant:Run 2 steered reply.'
       ]);
     } finally {
+      host.close();
+      orchestrator.close();
+    }
+  });
+
+  it('v0.9.2 hotfix: keeps msg[0] system prompt byte-identical (KV cache intact), projects <referenced_peer_agents> into user turn wire message only, and auto-grants dragged cross-project read_peer_context while still gating unprompted reads & sends', async () => {
+    const dir = await makeTempDir('fugue-v092-peer-kv-autogrant-');
+    const ws = path.join(dir, 'changan');
+    const generalWs = path.join(dir, 'general');
+    await fs.mkdir(ws, { recursive: true });
+    await fs.mkdir(generalWs, { recursive: true });
+    const store = new OrchestratorStore(':memory:');
+    const orchestrator = new LocalWorkspaceOrchestrator({ store });
+
+    const project = await orchestrator.registerProject('changan', ws);
+    const generalProject = await orchestrator.ensureGeneralWorkspace(generalWs);
+
+    const changanAgent = await orchestrator.createAgent({
+      projectId: project.projectId,
+      displayName: 'ChanganLead',
+      engineType: 'native',
+      modelId: 'gpt-4.1',
+      permissionMode: 'auto'
+    });
+    const draggedYoutubePeer = await orchestrator.createAgent({
+      projectId: generalProject.projectId,
+      displayName: '帮我在浏览器里打开youtobe',
+      engineType: 'native',
+      modelId: 'gpt-4.1'
+    });
+    const unpromptedStandalonePeer = await orchestrator.createAgent({
+      projectId: generalProject.projectId,
+      displayName: 'PrivateStandaloneChat',
+      engineType: 'native',
+      modelId: 'gpt-4.1'
+    });
+
+    store.replaceAgentMessages({
+      projectId: generalProject.projectId,
+      agentId: draggedYoutubePeer.agentId,
+      messages: [
+        {
+          id: 'yt-u1',
+          role: 'user',
+          turnIndex: 1,
+          blocks: [{ type: 'text', text: '帮我在浏览器里打开YouTube' }],
+          createdAt: 100
+        },
+        {
+          id: 'yt-a1',
+          role: 'assistant',
+          turnIndex: 1,
+          blocks: [{ type: 'text', text: '已为你打开 https://www.youtube.com 。' }],
+          createdAt: 120
+        }
+      ]
+    });
+    store.replaceAgentMessages({
+      projectId: generalProject.projectId,
+      agentId: unpromptedStandalonePeer.agentId,
+      messages: [
+        {
+          id: 'priv-u1',
+          role: 'user',
+          turnIndex: 1,
+          blocks: [{ type: 'text', text: 'Top secret note' }],
+          createdAt: 100
+        }
+      ]
+    });
+
+    const capturedRequests: InferenceRequest[] = [];
+    let turn2Step = 0;
+    let currentPhase = 1;
+
+    const providerResolver = (agent: { agentId: string }): ModelProviderAdapter => ({
+      family: 'openai-compat',
+      async *streamInference(req: InferenceRequest): AsyncIterable<ProviderStreamChunk> {
+        if (agent.agentId !== changanAgent.agentId) {
+          yield { type: 'text_delta', delta: 'Peer ack.' };
+          yield { type: 'done', stopReason: 'end_turn' };
+          return;
+        }
+        capturedRequests.push(req);
+        if (currentPhase === 1) {
+          yield { type: 'text_delta', delta: 'Earlier ChangAn audit discussion.' };
+          yield { type: 'done', stopReason: 'end_turn' };
+          return;
+        }
+        if (currentPhase === 2) {
+          turn2Step += 1;
+          if (turn2Step === 1) {
+            // Step 1: Read explicitly dragged cross-project Standalone peer (MUST auto-grant with 0 approvals!)
+            yield {
+              type: 'tool_call_start',
+              index: 0,
+              callId: 'call-read-dragged',
+              toolName: 'read_peer_context'
+            };
+            yield {
+              type: 'tool_call_args_delta',
+              index: 0,
+              argsDelta: JSON.stringify({ targetAgentId: draggedYoutubePeer.agentId })
+            };
+            yield { type: 'tool_call_end', index: 0 };
+            yield { type: 'done', stopReason: 'tool_calls' };
+            return;
+          }
+          if (turn2Step === 2) {
+            // Step 2: Unprompted read of another cross-project peer (MUST prompt for approval!)
+            yield {
+              type: 'tool_call_start',
+              index: 0,
+              callId: 'call-read-unprompted',
+              toolName: 'read_peer_context'
+            };
+            yield {
+              type: 'tool_call_args_delta',
+              index: 0,
+              argsDelta: JSON.stringify({ targetAgentId: unpromptedStandalonePeer.agentId })
+            };
+            yield { type: 'tool_call_end', index: 0 };
+            yield { type: 'done', stopReason: 'tool_calls' };
+            return;
+          }
+          if (turn2Step === 3) {
+            // Step 3: Cross-project send_peer_message even to dragged peer (MUST still prompt for approval!)
+            yield {
+              type: 'tool_call_start',
+              index: 0,
+              callId: 'call-send-dragged',
+              toolName: 'send_peer_message'
+            };
+            yield {
+              type: 'tool_call_args_delta',
+              index: 0,
+              argsDelta: JSON.stringify({
+                targetAgentId: draggedYoutubePeer.agentId,
+                message: 'Check status'
+              })
+            };
+            yield { type: 'tool_call_end', index: 0 };
+            yield { type: 'done', stopReason: 'tool_calls' };
+            return;
+          }
+          yield { type: 'text_delta', delta: '那个聊天是在让你打开 YouTube。' };
+          yield { type: 'done', stopReason: 'end_turn' };
+          return;
+        }
+        yield { type: 'text_delta', delta: 'Turn 3 ok.' };
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    });
+
+    const host = new AgentSessionHost({
+      orchestrator,
+      modelRegistry: { [TEST_MODEL.id]: TEST_MODEL },
+      provider: providerResolver,
+      getGeneralPreferences: () => ({
+        customInstructions: '',
+        defaultExpandThinking: false,
+        desktopNotifications: false,
+        allowPeerAgentCollaboration: true
+      })
+    });
+
+    const promptedApprovals: Array<{ toolName: string; targetAgentId?: string }> = [];
+    const unsub = orchestrator.onEvent((ev) => {
+      if (ev.agentId === changanAgent.agentId && ev.payload.type === 'tool.approval_required') {
+        const targetId =
+          typeof ev.payload.args['targetAgentId'] === 'string'
+            ? ev.payload.args['targetAgentId']
+            : undefined;
+        promptedApprovals.push({
+          toolName: ev.payload.toolName,
+          ...(targetId !== undefined ? { targetAgentId: targetId } : {})
+        });
+        // Reject unprompted read & cross-project send so run completes cleanly without modifying grants
+        void host.resolveToolApproval({
+          projectId: ev.projectId,
+          agentId: ev.agentId,
+          runId: ev.runId,
+          callId: ev.payload.callId,
+          approved: false,
+          feedback: 'Blocked by test gate'
+        });
+      }
+    });
+
+    try {
+      // Turn 1: baseline turn (no referenced peers)
+      currentPhase = 1;
+      await host.runAgent({
+        projectId: project.projectId,
+        agentId: changanAgent.agentId,
+        prompt: '先总结一下长安审计结论'
+      });
+
+      // Turn 2: drag Standalone peer across projects into changan thread!
+      currentPhase = 2;
+      await host.runAgent({
+        projectId: project.projectId,
+        agentId: changanAgent.agentId,
+        prompt: '看下这个聊天，在说啥？',
+        referencedPeerAgentIds: [draggedYoutubePeer.agentId]
+      });
+
+      // Turn 3: follow-up turn without peer drag — Turn 2's wire projection must stay byte-identical!
+      currentPhase = 3;
+      await host.runAgent({
+        projectId: project.projectId,
+        agentId: changanAgent.agentId,
+        prompt: '好的知道了'
+      });
+
+      const turn1Req = capturedRequests[0]!;
+      const turn2Req = capturedRequests[1]!;
+      const turn3Req = capturedRequests.at(-1)!;
+
+      // 1. ZERO KV cache bust: msg[0] systemPrompt & systemSegments are BYTE-IDENTICAL across Turns 1, 2, and 3!
+      expect(turn2Req.systemPrompt).toBe(turn1Req.systemPrompt);
+      expect(turn3Req.systemPrompt).toBe(turn1Req.systemPrompt);
+      expect(turn2Req.systemSegments).toEqual(turn1Req.systemSegments);
+      expect(turn3Req.systemSegments).toEqual(turn1Req.systemSegments);
+      expect(turn2Req.systemPrompt).not.toContain('<referenced_peer_agents>');
+      expect(turn2Req.systemPrompt).not.toContain(draggedYoutubePeer.agentId);
+
+      // 2. Wire user message on Turn 2 carries <referenced_peer_agents> directly above the user prose (0-token distance!)
+      const turn2LastUser = turn2Req.messages.at(-1)!;
+      expect(turn2LastUser.role).toBe('user');
+      const turn2UserTexts = turn2LastUser.blocks
+        .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+        .map((b) => b.text);
+      expect(turn2UserTexts[0]).toContain('<referenced_peer_agents>');
+      expect(turn2UserTexts[0]).toContain('帮我在浏览器里打开youtobe');
+      expect(turn2UserTexts[0]).toContain(draggedYoutubePeer.agentId);
+      expect(turn2UserTexts[0]).toContain('project: "Standalone Chats"');
+      expect(turn2UserTexts[0]).toContain('NOT earlier turns in this conversation');
+      expect(turn2UserTexts[1]).toBe('看下这个聊天，在说啥？');
+
+      // 3. Turn 3 projects Turn 2 identically (KV cache remains warm on subsequent turns!)
+      const turn2InTurn3 = turn3Req.messages.find((m) => m.id === turn2LastUser.id);
+      expect(turn2InTurn3?.blocks).toEqual(turn2LastUser.blocks);
+
+      // 4. Persisted CanonicalMessage & UI history keep PURE clean prose (no XML pollution!)
+      const persistedCanonical = store.listAgentMessages(changanAgent.agentId);
+      const persistedTurn2User = persistedCanonical.find((m) => m.id === turn2LastUser.id);
+      expect(
+        persistedTurn2User?.blocks.every(
+          (b) => b.type !== 'text' || !b.text.includes('<referenced_peer_agents>')
+        )
+      ).toBe(true);
+      const history = orchestrator.getAgentHistory(project.projectId, changanAgent.agentId);
+      const turn2UiItem = history.messages.find((m) => m.id === turn2LastUser.id);
+      expect(turn2UiItem?.text).toBe('看下这个聊天，在说啥？');
+      expect(turn2UiItem?.referencedPeers?.[0]?.projectName).toBe('Standalone Chats');
+
+      // 5. Auto-grant security boundary:
+      //    - Dragged peer read_peer_context succeeded with 0 approvals!
+      //    - Unprompted cross-project read_peer_context triggered approval!
+      //    - Cross-project send_peer_message (even to dragged peer) STILL triggered approval!
+      expect(promptedApprovals).toEqual([
+        { toolName: 'read_peer_context', targetAgentId: unpromptedStandalonePeer.agentId },
+        { toolName: 'send_peer_message', targetAgentId: draggedYoutubePeer.agentId }
+      ]);
+      const draggedReadResult = persistedCanonical
+        .flatMap((m) => m.blocks)
+        .find((b) => b.type === 'tool_result' && b.callId === 'call-read-dragged');
+      expect(draggedReadResult?.type === 'tool_result' && draggedReadResult.isError).toBe(false);
+      expect(draggedReadResult?.type === 'tool_result' && draggedReadResult.content).toContain(
+        'https://www.youtube.com'
+      );
+
+      // 6. Strengthened ACP/Bridge bidirectional prefix wording
+      const bridgePrefix = await buildPeerContextPrefixForBridge({
+        orchestrator,
+        project,
+        agent: changanAgent,
+        engineType: 'acp:codex',
+        workspaceRoot: ws,
+        runId: 'run-acp-1',
+        prompt: '看下这个聊天，在说啥？',
+        referencedPeerAgentIds: [draggedYoutubePeer.agentId],
+        peerCollabCapability: 'bidirectional',
+        getAgentMessages: (id) => store.listAgentMessages(id),
+        loadStateCard: async () => undefined,
+        sanitizeForTarget: async (messages) => ({ messages: [...messages] })
+      });
+      expect(bridgePrefix).toContain('<referenced_peer_agents>');
+      expect(bridgePrefix).toContain('NOT earlier turns in this conversation');
+      expect(bridgePrefix).toContain(`fugue_read_peer_context({ targetAgentId: "${draggedYoutubePeer.agentId}" })`);
+    } finally {
+      unsub();
       host.close();
       orchestrator.close();
     }

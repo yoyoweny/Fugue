@@ -48,7 +48,7 @@ export function DiagnosticsSection({
         setBundleResult(res);
       } else {
         const built = buildRedactedDiagnosticBundle({
-          appVersion: '0.9.1',
+          appVersion: '0.9.2',
           runtime: 'desktop'
         });
         setBundleResult({

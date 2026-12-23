@@ -37,6 +37,7 @@ export interface McpPeerActiveRunContext {
   readonly runId: string;
   readonly signal?: AbortSignal;
   readonly groupId?: string;
+  readonly explicitReadPeerIds?: ReadonlySet<string>;
 }
 
 export interface McpPeerToolDeps {
@@ -86,7 +87,10 @@ export function createMcpPeerHostDeps(
       return {
         runId: active.runId,
         signal: active.controller.signal,
-        ...(groupId !== undefined ? { groupId } : {})
+        ...(groupId !== undefined ? { groupId } : {}),
+        ...(active.explicitReadPeerIds && active.explicitReadPeerIds.size > 0
+          ? { explicitReadPeerIds: active.explicitReadPeerIds }
+          : {})
       };
     },
     recordPeerHandoffEvent: async (ev) => {
@@ -273,7 +277,11 @@ export async function executeMcpPeerTool(params: {
 
     const targetProject = deps.orchestrator.store.getProject(targetAgent.projectId);
     const targetProjectName = resolveProjectLabel(targetAgent.projectId, targetProject?.name);
-    if (targetAgent.projectId !== scope.projectId && peerBridge.ensureCrossProjectPeerAccess) {
+    if (
+      targetAgent.projectId !== scope.projectId &&
+      !activeRun?.explicitReadPeerIds?.has(targetAgent.agentId) &&
+      peerBridge.ensureCrossProjectPeerAccess
+    ) {
       const gate = await peerBridge.ensureCrossProjectPeerAccess({
         callerProjectId: scope.projectId,
         callerAgentId: scope.agentId,

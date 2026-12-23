@@ -47,6 +47,8 @@ export {
   cloneSegmentsSnapshot,
   emergencyArchiveToolOutputs,
   evictOldestMessageGroup,
+  formatReferencedPeerAgentsXml,
+  projectMessagesForInference,
   projectMultimodalMessagesForModel,
   repairOrphanToolCalls,
   TOOL_INTERRUPTED_BY_APP_RESTART_NOTICE,

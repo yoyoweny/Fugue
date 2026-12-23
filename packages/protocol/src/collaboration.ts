@@ -83,6 +83,8 @@ export interface ReferencedPeerSnapshot {
   displayName: string;
   engineType: AgentEngineType;
   projectId?: string;
+  /** Optional human-readable workspace/project name (e.g. `"Standalone Chats"` or project title). */
+  projectName?: string;
 }
 
 export function resolveEnginePeerCollabCapability(

@@ -208,26 +208,27 @@ export async function sendStorePocketDirectPrompt(
   const abortController = new AbortController();
   store.activeDirectAbortController = abortController;
 
-  const historyForLlm = [...session.messages, { ...userMsg, text: cleanedUserPrompt }].map((m) => ({
-    role: m.role,
-    text: m.text,
-    thinking: m.thinking,
-    attachments: m.attachments,
-    fileAttachments: m.fileAttachments
-  }));
+  const peerIdsForFallback = options?.referencedPeerAgentIds?.length
+    ? options.referencedPeerAgentIds
+    : options?.referencedPeers?.map((p) => p.agentId);
+  const peerContextBlock = buildReferencedPeersFallbackDirective(store, peerIdsForFallback);
 
-  const peerContextBlock = buildReferencedPeersFallbackDirective(
-    store,
-    options?.referencedPeerAgentIds
+  const historyForLlm = [...session.messages, { ...userMsg, text: cleanedUserPrompt }].map(
+    (m, idx, arr) => ({
+      role: m.role,
+      text: m.text,
+      thinking: m.thinking,
+      attachments: m.attachments,
+      fileAttachments: m.fileAttachments,
+      ...(idx === arr.length - 1 && m.role === 'user' && peerContextBlock
+        ? { peerContextDirective: peerContextBlock }
+        : {})
+    })
   );
-  const planDirective = [
-    isPlanSlash
-      ? 'The user invoked /plan. First present a clear, structured step-by-step plan with concise trade-offs before implementation.'
-      : '',
-    peerContextBlock ?? ''
-  ]
-    .filter(Boolean)
-    .join('\n\n') || undefined;
+
+  const planDirective = isPlanSlash
+    ? 'The user invoked /plan. First present a clear, structured step-by-step plan with concise trade-offs before implementation.'
+    : undefined;
 
   let completedNaturally = false;
 

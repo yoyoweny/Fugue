@@ -74,6 +74,10 @@ export interface PeerToolScope {
   };
   loadStateCard?: (projectId: string, agentId: string) => Promise<AnchoredStateCard | undefined>;
   allowSendPeerMessage?: () => boolean;
+  /** Optional run-scoped peer IDs explicitly dragged/attached by the user (auto-grants read_peer_context only). */
+  explicitReadPeerIds?: ReadonlySet<string>;
+  /** Optional dynamic lookup for the active run's explicitly dragged peer IDs (auto-grants read_peer_context only). */
+  getExplicitReadPeerIds?: (runId: string) => ReadonlySet<string> | undefined;
   maxDepth?: number;
   defaultTimeoutMs?: number;
 }

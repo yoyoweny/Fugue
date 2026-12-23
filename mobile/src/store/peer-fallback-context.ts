@@ -114,5 +114,5 @@ export function buildReferencedPeersFallbackDirective(
   }
 
   if (sections.length === 0) return undefined;
-  return `<referenced_peer_agents_readonly>\nUser referenced peer agents (read-only context):\n${sections.join('\n\n')}\n</referenced_peer_agents_readonly>`;
+  return `<referenced_peer_agents_readonly>\nThe user explicitly attached the following peer conversation(s) to THIS message (NOT earlier turns):\n${sections.join('\n\n')}\n</referenced_peer_agents_readonly>`;
 }

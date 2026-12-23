@@ -16,6 +16,7 @@ import type {
   PostToolVerificationHook,
   ProviderStopReason,
   ReasoningEffortLevel,
+  ReferencedPeerSnapshot,
   SandboxedTool,
   SystemPromptSegment,
   Tier0AnchorStore,
@@ -77,6 +78,10 @@ export interface AgentRunInput {
   attachments?: readonly ChatImageAttachment[];
   /** Optional extracted text/code/document attachments included on this user turn. */
   fileAttachments?: readonly ChatFileAttachment[];
+  /** Optional peer agents explicitly attached or mentioned on this user turn (projected into user turn wire content, never into system msg[0]). */
+  referencedPeers?: readonly ReferencedPeerSnapshot[];
+  /** When false, informs the model inside user-turn peer projection that peer collaboration is disabled in Settings. */
+  allowPeerCollaboration?: boolean;
   groupId?: string;
   sessionId?: string;
   /** Optional explicit runtime mode: `'general_chat'` avoids workspace/engineering prompt noise and greeting goal-anchor pinning. */

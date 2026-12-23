@@ -65,7 +65,7 @@ export class CloudConnector {
         return new GlobalWs(url);
       });
 
-    this.appVersion = options.appVersion ?? '0.9.1';
+    this.appVersion = options.appVersion ?? '0.9.2';
     this.getDeviceEnginesFn = options.getDeviceEngines;
     this.getActiveRunCountFn = options.getActiveRunCount;
     this.getLanPairingInfoFn = options.getLanPairingInfo;

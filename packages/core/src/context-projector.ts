@@ -19,7 +19,9 @@ export {
   cloneSegmentsSnapshot,
   dedupeConstraints,
   ensureLeadingUserAfterCompaction,
+  formatReferencedPeerAgentsXml,
   isOnlySyntheticResumeMessage,
+  projectMessagesForInference,
   repairOrphanToolCalls
 } from './context-projector/message-cloning.js';
 

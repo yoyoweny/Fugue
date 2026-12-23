@@ -245,6 +245,9 @@ export async function initializeTurnSessionLedger(params: {
     role: 'user',
     turnIndex: userTurnIndex,
     blocks: buildUserContentBlocks(input.userPrompt, input.attachments, input.fileAttachments),
+    ...(input.referencedPeers && input.referencedPeers.length > 0
+      ? { referencedPeers: input.referencedPeers.map((peer) => ({ ...peer })) }
+      : {}),
     createdAt: Date.now()
   };
   messages.push(userMessage);

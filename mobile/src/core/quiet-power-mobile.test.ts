@@ -20,6 +20,7 @@ import {
 } from '../components/composer/peer-mention-model';
 import { selectCrossDeviceLiveRelayItem } from '../components/left-drawer/live-relay-model';
 import { applySnapshotScenarioToStore, resolveSnapshotScenario } from './snapshot-scenarios';
+import { buildUserPromptWithFiles } from './direct/vendor-dialects';
 import { dispatchHardwareShortcutAction } from '../hooks/hardware-shortcut-model';
 import { sliceVisibleMessageWindow } from '../screens/chat/message-windowing';
 import { selectLruEvictedConversationIds } from '../store/document-lru';
@@ -1151,5 +1152,108 @@ describe('v0.9.0 Quiet Power Mobile Deliverables (Module A & Module B)', () => {
     expect(store.getSnapshot().itemTimestamps).toEqual({});
     expect(store.getSnapshot().deletedConversationIds).toContain(peerSess.sessionId);
     expect(store.deletedConversationIds.has(peerSess.sessionId)).toBe(true);
+  });
+
+  it('v0.9.2 hotfix: injects referencedPeers fallback into user turn msg[N] (NOT systemInstruction msg[0]) while keeping stored text clean', async () => {
+    expect(
+      buildUserPromptWithFiles({
+        role: 'user',
+        text: 'Summarize findings',
+        peerContextDirective: '<referenced_peer_agents_readonly>CTX</referenced_peer_agents_readonly>'
+      })
+    ).toBe('<referenced_peer_agents_readonly>CTX</referenced_peer_agents_readonly>\n\nSummarize findings');
+
+    let capturedBody: { messages?: Array<{ role: string; content: unknown }> } | undefined;
+    const mockFetch = vi.fn(async (_url: string, init?: { body?: string }) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as {
+        messages?: Array<{ role: string; content: unknown }>;
+      };
+      const sse = [
+        'data: {"choices":[{"delta":{"content":"Done"}}]}\n\n',
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+      ].join('');
+      const bytes = new TextEncoder().encode(sse);
+      return {
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(bytes);
+            controller.close();
+          }
+        }),
+        text: async () => sse,
+        json: async () => ({})
+      };
+    });
+
+    const store = new MobileStore({ deviceId: 'mob-kv-cache', fetchImpl: mockFetch as never });
+    store.setDirectCredential('deepseek', 'sk-kv');
+    const sessId = store.getActiveStandaloneSession()!.sessionId;
+
+    // Seed prior turn + peer session
+    store.updateStandaloneSession(sessId, (cur) => ({
+      ...cur,
+      messages: [
+        { id: 'prev-u', projectId: 'proj-general', agentId: sessId, runId: 'r0', role: 'user', turn: 1, text: 'Earlier turn question', createdAt: 1 },
+        { id: 'prev-a', projectId: 'proj-general', agentId: sessId, runId: 'r0', role: 'assistant', turn: 1, text: 'Earlier turn answer', createdAt: 2 }
+      ]
+    }));
+    const peerCache = createEmptyHostCache('mac-kv');
+    peerCache.projects = [{ projectId: 'pkv', name: 'KVRepo', workspaceRoot: '/ws', createdAt: 1 }];
+    peerCache.agentsByProject = {
+      pkv: [
+        {
+          agentId: 'peer-kv',
+          projectId: 'pkv',
+          displayName: 'AuditPeer',
+          engineType: 'acp:codex',
+          modelId: 'gpt-5-codex',
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WAITING',
+          createdAt: 1
+        }
+      ]
+    };
+    peerCache.messagesByAgent = {
+      'peer-kv': [
+        { id: 'pm-kv', projectId: 'pkv', agentId: 'peer-kv', runId: 'rkv', role: 'assistant', turn: 1, text: 'Root cause: WAL checkpoint starvation', createdAt: 5 }
+      ]
+    };
+    store.updateSnapshot({
+      hostDevices: [{ deviceId: 'mac-kv', name: 'Mac', platform: 'macos', isHostNode: true, online: true, lastSeenAt: 1, activeRunCount: 0, engines: [] }],
+      hostWorkspaces: { 'mac-kv': peerCache }
+    }, false);
+
+    await store.sendPrompt('Compare with this peer', {
+      referencedPeerAgentIds: ['peer-kv'],
+      referencedPeers: [{ agentId: 'peer-kv', displayName: 'AuditPeer', engineType: 'acp:codex', projectId: 'pkv', readOnly: true }]
+    });
+
+    const wireMsgs = capturedBody?.messages ?? [];
+    expect(wireMsgs.length).toBeGreaterThanOrEqual(4);
+    // msg[0] (system prompt) MUST remain invariant and free of per-turn peer fallback XML
+    expect(wireMsgs[0]!.role).toBe('system');
+    expect(String(wireMsgs[0]!.content)).not.toContain('<referenced_peer_agents_readonly>');
+    expect(String(wireMsgs[0]!.content)).not.toContain('WAL checkpoint starvation');
+    // Earlier turn msg[1] MUST remain unmodified prose
+    expect(wireMsgs[1]!.role).toBe('user');
+    expect(wireMsgs[1]!.content).toBe('Earlier turn question');
+    // Current user turn msg[N] MUST carry the peer XML + explicit instruction + user prose
+    const lastWire = wireMsgs[wireMsgs.length - 1]!;
+    expect(lastWire.role).toBe('user');
+    expect(String(lastWire.content)).toContain('<referenced_peer_agents_readonly>');
+    expect(String(lastWire.content)).toContain(
+      'The user explicitly attached the following peer conversation(s) to THIS message (NOT earlier turns)'
+    );
+    expect(String(lastWire.content)).toContain('WAL checkpoint starvation');
+    expect(String(lastWire.content)).toContain('Compare with this peer');
+
+    // Stored UI/sync message text stays pure prose
+    const savedUser = store.getActiveStandaloneSession()!.messages.find((m) => m.text === 'Compare with this peer');
+    expect(savedUser).toBeDefined();
+    expect(savedUser!.referencedPeers?.[0]?.agentId).toBe('peer-kv');
+    const syncedUserEvent = store.outboxEvents.find((e) => e.eventId === savedUser!.id);
+    expect((syncedUserEvent?.payload as { text?: string })?.text).toBe('Compare with this peer');
   });
 });

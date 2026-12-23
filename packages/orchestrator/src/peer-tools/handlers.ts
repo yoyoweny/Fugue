@@ -198,7 +198,14 @@ export function createPeerTools(
             ? 'Standalone Chats'
             : (project?.name ?? targetAgent.projectId);
 
-        if (targetAgent.projectId !== scope.projectId && host.ensureCrossProjectPeerAccess) {
+        const explicitlyDraggedForRead =
+          scope.explicitReadPeerIds?.has(targetAgent.agentId) === true ||
+          scope.getExplicitReadPeerIds?.(ctx.runId)?.has(targetAgent.agentId) === true;
+        if (
+          targetAgent.projectId !== scope.projectId &&
+          !explicitlyDraggedForRead &&
+          host.ensureCrossProjectPeerAccess
+        ) {
           const gate = await host.ensureCrossProjectPeerAccess({
             callerProjectId: scope.projectId,
             callerAgentId: scope.agentId,

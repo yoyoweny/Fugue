@@ -42,14 +42,23 @@ function resolveProjectDisplayName(
 }
 
 export function toReferencedPeerSnapshots(
-  peers: readonly AgentInstanceSummary[]
+  peers: readonly AgentInstanceSummary[],
+  orchestrator?: LocalWorkspaceOrchestrator
 ): ReferencedPeerSnapshot[] {
-  return peers.map((peer) => ({
-    agentId: peer.agentId,
-    displayName: peer.displayName,
-    engineType: peer.engineType,
-    projectId: peer.projectId
-  }));
+  return peers.map((peer) => {
+    const projectName = orchestrator
+      ? resolveProjectDisplayName(orchestrator, peer.projectId)
+      : peer.projectId === GENERAL_WORKSPACE_PROJECT_ID
+        ? 'Standalone Chats'
+        : undefined;
+    return {
+      agentId: peer.agentId,
+      displayName: peer.displayName,
+      engineType: peer.engineType,
+      projectId: peer.projectId,
+      ...(projectName !== undefined ? { projectName } : {})
+    };
+  });
 }
 
 /**
@@ -134,7 +143,7 @@ export function buildPeerReferencePrefixForNative(params: {
       ? { referencedPeerAgentIds: params.referencedPeerAgentIds }
       : {})
   });
-  const referencedPeers = toReferencedPeerSnapshots(peers);
+  const referencedPeers = toReferencedPeerSnapshots(peers, params.orchestrator);
   if (peers.length === 0) {
     return { referencedPeers };
   }
@@ -216,20 +225,32 @@ export async function buildPeerContextPrefixForBridge(params: {
   });
   if (peers.length === 0) return undefined;
 
-  // Bidirectional engines have MCP tools; supply a lightweight pointer whenever peers were dragged OR @mentioned.
+  // Bidirectional engines have MCP tools; place an explicit XML directive directly above THIS user prompt.
   if (params.peerCollabCapability === 'bidirectional') {
-    const refs = peers
-      .map((p) => {
-        const projName = resolveProjectDisplayName(params.orchestrator, p.projectId);
-        return `${p.displayName} (agentId=${p.agentId}, project=${projName}, engine=${p.engineType})`;
-      })
-      .join('; ');
-    return `[Referenced peer agent(s): ${refs} — use fugue_read_peer_context or fugue_send_peer_message when needed]`;
+    const peerLines = peers.map((p) => {
+      const projName = resolveProjectDisplayName(params.orchestrator, p.projectId);
+      const safeName = p.displayName.replace(/["\r\n]+/g, ' ').trim();
+      const safeProj = projName.replace(/["\r\n]+/g, ' ').trim();
+      return `- Display Name: "${safeName}" | targetAgentId: "${p.agentId}" | project: "${safeProj}" | engine: "${p.engineType}"`;
+    });
+    const firstId = peers[0]?.agentId ?? '';
+    const actionLine =
+      peers.length === 1
+        ? `Call \`fugue_read_peer_context({ targetAgentId: "${firstId}" })\` directly to inspect their conversation, or \`fugue_send_peer_message({ targetAgentId: "${firstId}", message: "..." })\` to collaborate with them. Do NOT inspect other peer agents unless asked.`
+        : 'Call `fugue_read_peer_context({ targetAgentId: "..." })` directly to inspect their conversation, or `fugue_send_peer_message({ targetAgentId: "...", message: "..." })` to collaborate with them. Do NOT inspect other peer agents unless asked.';
+    return [
+      '<referenced_peer_agents>',
+      'The user explicitly attached the following peer conversation(s) to THIS message. When the user says "this chat / this agent / 这个聊天 / 这个agent", they mean THIS target (NOT earlier turns in this conversation):',
+      ...peerLines,
+      actionLine,
+      '</referenced_peer_agents>'
+    ].join('\n');
   }
 
   const sections: string[] = [
-    '[Fugue Referenced Peer Context (Read-Only Fallback — Engine lacks bidirectional MCP)]',
-    'You are running on a context-only engine. Below is the latest read-only StateCard and recent turns of referenced peer agent(s); you cannot send messages directly back to them.'
+    '<referenced_peer_agents>',
+    'The user explicitly attached the following peer conversation(s) to THIS message. When the user says "this chat / this agent / 这个聊天 / 这个agent", they mean THIS target (NOT earlier turns in this conversation).',
+    '[Fugue Referenced Peer Context (Read-Only Fallback — Engine lacks bidirectional MCP; you cannot send messages directly back to them.)]'
   ];
 
   for (const peer of peers) {
@@ -297,6 +318,7 @@ export async function buildPeerContextPrefixForBridge(params: {
     sections.push(peerLines.join('\n'));
   }
 
+  sections.push('</referenced_peer_agents>');
   let output = sections.join('\n\n');
   if (output.length > MAX_PEER_INJECTION_CHARS) {
     output = `${output.slice(0, MAX_PEER_INJECTION_CHARS - 28)}\n... [peer context truncated]`;

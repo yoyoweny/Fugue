@@ -20,13 +20,24 @@ export function stripTrailingSlash(url: string): string {
 }
 
 export function buildUserPromptWithFiles(msg: DirectTurnMessage): string {
-  if (!msg.fileAttachments || msg.fileAttachments.length === 0) {
+  const hasPeerContext = Boolean(msg.peerContextDirective?.trim());
+  const hasFiles = Boolean(msg.fileAttachments && msg.fileAttachments.length > 0);
+  if (!hasPeerContext && !hasFiles) {
     return msg.text;
   }
-  const fileSections = msg.fileAttachments.map(
-    (att) => `<attached_file name="${att.fileName}">\n${att.textContent}\n</attached_file>`
-  );
-  return `${fileSections.join('\n\n')}\n\n${msg.text}`.trim();
+  const sections: string[] = [];
+  if (hasPeerContext) {
+    sections.push(msg.peerContextDirective!.trim());
+  }
+  if (hasFiles) {
+    for (const att of msg.fileAttachments!) {
+      sections.push(`<attached_file name="${att.fileName}">\n${att.textContent}\n</attached_file>`);
+    }
+  }
+  if (msg.text) {
+    sections.push(msg.text);
+  }
+  return sections.join('\n\n').trim();
 }
 
 export async function fetchDirectVendorModels(

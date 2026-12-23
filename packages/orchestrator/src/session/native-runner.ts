@@ -44,7 +44,7 @@ import {
   resolveNativeRuntime
 } from './native-prep.js';
 import { consumeNativeRuntimeEvents, createIncrementalMessageUpdater } from './part-emitter.js';
-import { buildPeerReferencePrefixForNative } from './peer-context-injection.js';
+import { resolveReferencedPeerAgents, toReferencedPeerSnapshots } from './peer-context-injection.js';
 import { persistAgentSessionAllowRules } from './session-state.js';
 import type {
   AgentRunSummary,
@@ -174,26 +174,26 @@ export async function executeNativeRun(
       : sanitizedPriorMessages;
 
   const allowPeerCollab = deps.getGeneralPreferences?.().allowPeerAgentCollaboration !== false;
-  const nativePeerRef = buildPeerReferencePrefixForNative({
+  const resolvedPeerEntities = resolveReferencedPeerAgents({
     orchestrator: deps.orchestrator,
     projectId: project.projectId,
     callerAgentId: agent.agentId,
     prompt: params.prompt,
     ...(params.referencedPeerAgentIds !== undefined
       ? { referencedPeerAgentIds: params.referencedPeerAgentIds }
-      : {}),
-    allowPeerCollaboration: allowPeerCollab
+      : {})
   });
-  if (nativePeerRef.referencedPeers.length > 0 && !context.referencedPeers?.length) {
-    context.referencedPeers = nativePeerRef.referencedPeers;
+  const resolvedReferencedPeers =
+    resolvedPeerEntities.length > 0
+      ? toReferencedPeerSnapshots(resolvedPeerEntities, deps.orchestrator)
+      : (context.referencedPeers ?? []);
+  if (resolvedReferencedPeers.length > 0) {
+    context.referencedPeers = resolvedReferencedPeers;
   }
-  const effectiveCollabGroupSnapshot = [collabGroupSnapshot, nativePeerRef.prefix]
-    .filter((s): s is string => Boolean(s && s.trim().length > 0))
-    .join('\n\n');
   const effectiveUserPrompt =
-    params.prompt.trim().length > 0 || !nativePeerRef.referencedPeers.length
+    params.prompt.trim().length > 0 || resolvedReferencedPeers.length === 0
       ? params.prompt
-      : nativePeerRef.referencedPeers.map((p) => `@${p.displayName}`).join(' ');
+      : resolvedReferencedPeers.map((p) => `@${p.displayName}`).join(' ');
 
   const compactionState: { compacted: boolean; coveredThroughTurn?: number } = { compacted: false };
   const effectiveUserMessageId = context.prePersistedUserMessageId ?? params.clientMessageId;
@@ -223,6 +223,8 @@ export async function executeNativeRun(
     ...(params.fileAttachments && params.fileAttachments.length > 0
       ? { fileAttachments: params.fileAttachments }
       : {}),
+    ...(resolvedReferencedPeers.length > 0 ? { referencedPeers: resolvedReferencedPeers } : {}),
+    allowPeerCollaboration: allowPeerCollab,
     userMessageSource: context.userMessageSource === 'system' ? 'wakeup' : context.userMessageSource,
     ...(systemPromptOverride !== undefined ? { systemPrompt: systemPromptOverride } : {}),
     ...(customInstructions !== undefined ? { customInstructions } : {}),
@@ -235,9 +237,7 @@ export async function executeNativeRun(
     signal: controller.signal,
     ...(groupId !== undefined ? { groupId } : {}),
     ...(collabStaticTopology !== undefined ? { collabStaticTopology } : {}),
-    ...(effectiveCollabGroupSnapshot.length > 0
-      ? { collabGroupSnapshot: effectiveCollabGroupSnapshot }
-      : {}),
+    ...(collabGroupSnapshot !== undefined ? { collabGroupSnapshot } : {}),
     knowledgeAllowedTiers: allowedTiers,
     ...(outboundPriorMessages.length > 0 ? { initialMessages: outboundPriorMessages } : {}),
     ...(params.hardConstraints !== undefined ? { hardConstraints: params.hardConstraints } : {}),

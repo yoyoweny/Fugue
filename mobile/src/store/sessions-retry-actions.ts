@@ -14,6 +14,7 @@ import {
   replaceHostAgentMessagesSnapshot
 } from './host-retry-registry';
 import { switchStoreThreadToHostEngine } from './host-thread-bridge';
+import { buildReferencedPeersFallbackDirective } from './peer-fallback-context';
 import { generateShortId } from './selectors';
 import {
   ensureInitialVersions,
@@ -190,13 +191,23 @@ async function runInPlaceDirectRetry(
   const abortController = new AbortController();
   store.activeDirectAbortController = abortController;
   const wallStart = store.nowFn();
-  const historyForLlm = sess.messages.slice(0, precedingUserIdx + 1).map((m) => ({
-    role: m.role,
-    text: m.text,
-    thinking: m.thinking,
-    attachments: m.attachments,
-    fileAttachments: m.fileAttachments
-  }));
+  const historyForLlm = sess.messages.slice(0, precedingUserIdx + 1).map((m, idx) => {
+    const peerContextDirective =
+      idx === precedingUserIdx && m.role === 'user' && m.referencedPeers?.length
+        ? buildReferencedPeersFallbackDirective(
+            store,
+            m.referencedPeers.map((p) => p.agentId)
+          )
+        : undefined;
+    return {
+      role: m.role,
+      text: m.text,
+      thinking: m.thinking,
+      attachments: m.attachments,
+      fileAttachments: m.fileAttachments,
+      ...(peerContextDirective ? { peerContextDirective } : {})
+    };
+  });
 
   store.updateSnapshot({ activeDirectStreaming: true }, false);
   store.updateStandaloneSession(sessionId, (cur) => ({

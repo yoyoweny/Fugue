@@ -233,7 +233,14 @@ export async function buildToolsForAgent(
       ? { loadStateCard: (pId, aId) => deps.anchors!.loadStateCard!(pId, aId) }
       : {}),
     allowSendPeerMessage: () =>
-      deps.getGeneralPreferences?.().allowPeerAgentCollaboration !== false
+      deps.getGeneralPreferences?.().allowPeerAgentCollaboration !== false,
+    getExplicitReadPeerIds: (runId) => {
+      const activeRun = session.activeRun;
+      if (!activeRun || (activeRun.runId !== runId && activeRun.nativeRunId !== runId)) {
+        return undefined;
+      }
+      return activeRun.explicitReadPeerIds;
+    }
   });
 
   const swarmEngine = deps.getSwarmEngine();

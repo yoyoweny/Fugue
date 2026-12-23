@@ -3,6 +3,7 @@ import type {
   CanonicalMessage,
   ContentBlock,
   ModelProfile,
+  ReferencedPeerSnapshot,
   SystemPromptSegment,
   ToolCallContentBlock,
   ToolResultContentBlock
@@ -109,8 +110,80 @@ export function cloneMessagesSnapshot(messages: readonly CanonicalMessage[]): Ca
     ...(msg.originProvider !== undefined ? { originProvider: msg.originProvider } : {}),
     ...(msg.originModelId !== undefined ? { originModelId: msg.originModelId } : {}),
     ...(msg.originEngineType !== undefined ? { originEngineType: msg.originEngineType } : {}),
-    ...(msg.handoffSummary !== undefined ? { handoffSummary: { ...msg.handoffSummary } } : {})
+    ...(msg.handoffSummary !== undefined ? { handoffSummary: { ...msg.handoffSummary } } : {}),
+    ...(msg.peerOrigin !== undefined ? { peerOrigin: { ...msg.peerOrigin } } : {}),
+    ...(msg.referencedPeers !== undefined && msg.referencedPeers.length > 0
+      ? { referencedPeers: msg.referencedPeers.map((peer) => ({ ...peer })) }
+      : {})
   }));
+}
+
+function sanitizePeerXmlAttr(raw: string): string {
+  return raw.replace(/["\r\n]+/g, ' ').trim();
+}
+
+/**
+ * Formats a crisp, self-contained `<referenced_peer_agents>` XML directive placed directly
+ * inside the user turn that attached those peers (0-token distance from the user prompt and
+ * zero mutation to system `msg[0]` / KV cache).
+ */
+export function formatReferencedPeerAgentsXml(
+  peers: readonly ReferencedPeerSnapshot[],
+  allowPeerCollaboration = true
+): string {
+  const peerLines = peers.map((peer) => {
+    const displayName = sanitizePeerXmlAttr(peer.displayName);
+    const agentId = sanitizePeerXmlAttr(peer.agentId);
+    const projectLabel = sanitizePeerXmlAttr(
+      peer.projectName ??
+        (peer.projectId === '__general__'
+          ? 'Standalone Chats'
+          : (peer.projectId ?? 'Current Project'))
+    );
+    const engineType = sanitizePeerXmlAttr(peer.engineType);
+    return `- Display Name: "${displayName}" | targetAgentId: "${agentId}" | project: "${projectLabel}" | engine: "${engineType}"`;
+  });
+  const firstId = sanitizePeerXmlAttr(peers[0]?.agentId ?? '');
+  const actionLine = !allowPeerCollaboration
+    ? 'Peer agent collaboration is currently disabled in Settings (allowPeerAgentCollaboration=false); inform the user if they need peer access enabled.'
+    : peers.length === 1
+      ? `Call \`read_peer_context({ targetAgentId: "${firstId}" })\` directly to inspect their conversation, or \`send_peer_message({ targetAgentId: "${firstId}", message: "..." })\` to collaborate with them. Do NOT inspect other peer agents unless asked.`
+      : 'Call `read_peer_context({ targetAgentId: "..." })` directly to inspect their conversation, or `send_peer_message({ targetAgentId: "...", message: "..." })` to collaborate with them. Do NOT inspect other peer agents unless asked.';
+
+  return [
+    '<referenced_peer_agents>',
+    'The user explicitly attached the following peer conversation(s) to THIS message. When the user says "this chat / this agent / 这个聊天 / 这个agent", they mean THIS target (NOT earlier turns in this conversation):',
+    ...peerLines,
+    actionLine,
+    '</referenced_peer_agents>'
+  ].join('\n');
+}
+
+/**
+ * Prepares canonical messages for outbound LLM provider streaming without mutating stored
+ * canonical history: repairs orphan tool calls and projects any `referencedPeers` metadata
+ * directly into the owning `role: 'user'` message so `msg[0]` (system prompt) stays byte-stable.
+ */
+export function projectMessagesForInference(
+  messages: readonly CanonicalMessage[],
+  options?: { allowPeerCollaboration?: boolean }
+): CanonicalMessage[] {
+  const repaired = repairOrphanToolCalls(messages).messages;
+  const allowPeerCollab = options?.allowPeerCollaboration !== false;
+  for (const msg of repaired) {
+    if (msg.role !== 'user' || !msg.referencedPeers || msg.referencedPeers.length === 0) {
+      continue;
+    }
+    const alreadyProjected = msg.blocks.some(
+      (block) => block.type === 'text' && block.text.includes('<referenced_peer_agents>')
+    );
+    if (alreadyProjected) {
+      continue;
+    }
+    const xmlBlock = formatReferencedPeerAgentsXml(msg.referencedPeers, allowPeerCollab);
+    msg.blocks.unshift({ type: 'text', text: xmlBlock });
+  }
+  return repaired;
 }
 
 /**

@@ -148,7 +148,8 @@ export async function sendSessionPrompt(
         ...(params.referencedPeerAgentIds !== undefined
           ? { referencedPeerAgentIds: params.referencedPeerAgentIds }
           : {})
-      })
+      }),
+      deps.orchestrator
     );
 
     session.inbox.push({

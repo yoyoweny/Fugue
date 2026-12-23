@@ -291,7 +291,8 @@ export function toStoredSessionMessage(row: SqlRow): StoredSessionMessage {
             agentId: item.agentId,
             displayName: item.displayName,
             engineType: item.engineType,
-            ...(typeof item.projectId === 'string' ? { projectId: item.projectId } : {})
+            ...(typeof item.projectId === 'string' ? { projectId: item.projectId } : {}),
+            ...(typeof item.projectName === 'string' ? { projectName: item.projectName } : {})
           }));
         if (clean.length > 0) {
           referencedPeers = clean;

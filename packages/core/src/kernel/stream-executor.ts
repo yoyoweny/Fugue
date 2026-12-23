@@ -21,7 +21,7 @@ import type {
 } from '../context/state-card-merger.js';
 import {
   cloneSegmentsSnapshot,
-  repairOrphanToolCalls
+  projectMessagesForInference
 } from '../context-projector.js';
 import type { DynamicTokenEstimator } from '../token-estimator.js';
 import type { PendingToolCallAccumulator } from '../tool-scheduler.js';
@@ -102,8 +102,13 @@ export async function* executeInferenceWithHealing(params: {
     pendingToolCalls = new Map<number, PendingToolCallAccumulator>();
     toolCallOrder = [];
 
+    const wireMessages = projectMessagesForInference(state.projectedMessages, {
+      ...(input.allowPeerCollaboration !== undefined
+        ? { allowPeerCollaboration: input.allowPeerCollaboration }
+        : {})
+    });
     rawEstimatedTokens = tokenEstimator.estimateMessagesRaw(
-      state.projectedMessages,
+      wireMessages,
       state.activeSysCtx.flatPrompt,
       sortedToolDefinitions
     );
@@ -139,7 +144,7 @@ export async function* executeInferenceWithHealing(params: {
       model: input.model,
       systemPrompt: state.activeSysCtx.flatPrompt,
       systemSegments: cloneSegmentsSnapshot(state.activeSysCtx.segments),
-      messages: repairOrphanToolCalls(state.projectedMessages).messages,
+      messages: wireMessages,
       tools: [...sortedToolDefinitions],
       ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
       ...(input.maxOutputTokens !== undefined ? { maxOutputTokens: input.maxOutputTokens } : {}),
