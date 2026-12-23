@@ -2,7 +2,7 @@
   "expo": {
     "name": "Fugue Go",
     "slug": "fugue-go",
-    "version": "0.8.5",
+    "version": "0.9.0",
     "orientation": "default",
     "userInterfaceStyle": "automatic",
     "scheme": "fugue",
@@ -16,7 +16,7 @@
     "backgroundColor": "#111214",
     "ios": {
       "bundleIdentifier": "dev.fugue.go",
-      "buildNumber": "13",
+      "buildNumber": "14",
       "supportsTablet": true,
       "usesAppleSignIn": true,
       "infoPlist": {
@@ -36,7 +36,7 @@
     },
     "android": {
       "package": "dev.fugue.go",
-      "versionCode": 13,
+      "versionCode": 14,
       "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",

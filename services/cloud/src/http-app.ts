@@ -129,7 +129,7 @@ export async function handleCloudHttpRequest(
       ctx.sendJson(req, res, 200, {
         ok: true,
         service: '@fugue/cloud',
-        version: '0.8.4',
+        version: '0.9.0',
         providers: getEnabledAuthProviders(ctx.config),
         ...(storageStats ? { storageBytes: storageStats.storageBytes } : {})
       });
@@ -143,7 +143,7 @@ export async function handleCloudHttpRequest(
       ctx.sendJson(req, res, dbOk ? 200 : 503, {
         ok: dbOk,
         service: '@fugue/cloud',
-        version: '0.8.4',
+        version: '0.9.0',
         db: dbOk ? 'ok' : 'unavailable',
         relay: stats,
         ...(storageStats ? { storageBytes: storageStats.storageBytes } : {})

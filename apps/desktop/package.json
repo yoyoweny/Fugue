@@ -1,7 +1,7 @@
 {
   "name": "@fugue/desktop",
   "productName": "Fugue",
-  "version": "0.8.4",
+  "version": "0.9.0",
   "description": "Fugue — Local-First Multi-Agent Desktop Workbench",
   "author": "Fugue Contributors",
   "private": true,
