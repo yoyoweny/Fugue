@@ -5,6 +5,8 @@ import { extractDomainFromEmail } from './smtp-client.js';
 import type { CloudServerConfig } from './types.js';
 
 const PEM_HEADER_PREFIX = ['-----', 'BEGIN '].join('');
+const REVIEW_DEMO_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const REVIEW_DEMO_CODE_RE = /^\d{6}$/;
 
 function readPositiveInt(raw: string | undefined, fallback: number): number {
   if (!raw) {
@@ -100,6 +102,17 @@ export function loadCloudConfigFromEnv(
     ? false
     : readBoolean(env.CLOUD_DEV_CODE_HINT, !hasExternalEmailGateway);
 
+  const rawReviewDemoEmail = readOptionalTrimmed(
+    env.FUGUE_CLOUD_REVIEW_DEMO_EMAIL
+  )?.toLowerCase();
+  const rawReviewDemoCode = readOptionalTrimmed(env.FUGUE_CLOUD_REVIEW_DEMO_CODE);
+  const hasValidReviewDemo = Boolean(
+    rawReviewDemoEmail &&
+      rawReviewDemoCode &&
+      REVIEW_DEMO_EMAIL_RE.test(rawReviewDemoEmail) &&
+      REVIEW_DEMO_CODE_RE.test(rawReviewDemoCode)
+  );
+
   const tlsCertPem = normalizePrivateKeyPem(env.CLOUD_TLS_CERT, env.CLOUD_TLS_CERT_PATH);
   const tlsKeyPem = normalizePrivateKeyPem(env.CLOUD_TLS_KEY, env.CLOUD_TLS_KEY_PATH);
   const tlsCaPem = normalizePrivateKeyPem(env.CLOUD_TLS_CA, env.CLOUD_TLS_CA_PATH);
@@ -137,6 +150,9 @@ export function loadCloudConfigFromEnv(
       5
     ),
     allowDevCodeHint,
+    ...(hasValidReviewDemo
+      ? { reviewDemoEmail: rawReviewDemoEmail, reviewDemoCode: rawReviewDemoCode }
+      : {}),
     maxJsonBodyBytes: readPositiveInt(
       env.CLOUD_MAX_JSON_BODY_BYTES,
       4 * 1024 * 1024

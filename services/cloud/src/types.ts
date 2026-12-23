@@ -127,6 +127,8 @@ export interface CloudServerConfig {
   emailOtpMaxSendsPerWindow: number;
   emailOtpMaxVerifyAttempts: number;
   allowDevCodeHint: boolean;
+  reviewDemoEmail?: string;
+  reviewDemoCode?: string;
   maxJsonBodyBytes: number;
   maxWsPayloadBytes: number;
   wsHeartbeatIntervalMs: number;

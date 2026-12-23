@@ -11,6 +11,26 @@ import { CloudHttpError } from '../types.js';
 import type { CloudRouteContext } from './context.js';
 import { DEVICE_PLATFORM_SET, EMAIL_REGEX } from './validators.js';
 
+const REVIEW_DEMO_CODE_RE = /^\d{6}$/;
+const REVIEW_DEMO_DISPLAY_NAME = 'App Review Demo';
+
+function resolveReviewDemoCode(
+  ctx: CloudRouteContext,
+  normalizedEmail: string
+): string | null {
+  const demoEmail = ctx.config.reviewDemoEmail?.trim().toLowerCase();
+  const demoCode = ctx.config.reviewDemoCode?.trim();
+  if (
+    !demoEmail ||
+    !demoCode ||
+    !EMAIL_REGEX.test(demoEmail) ||
+    !REVIEW_DEMO_CODE_RE.test(demoCode)
+  ) {
+    return null;
+  }
+  return normalizedEmail === demoEmail ? demoCode : null;
+}
+
 export async function handleEmailRequestCode(
   ctx: CloudRouteContext,
   req: IncomingMessage,
@@ -20,6 +40,14 @@ export async function handleEmailRequestCode(
   const rawEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
   if (!EMAIL_REGEX.test(rawEmail)) {
     throw new CloudHttpError(400, 'invalid_email', 'Please provide a valid email address');
+  }
+
+  if (resolveReviewDemoCode(ctx, rawEmail) !== null) {
+    ctx.sendJson(req, res, 200, {
+      ok: true,
+      expiresInSec: ctx.config.emailOtpTtlSec
+    });
+    return;
   }
 
   const now = Date.now();
@@ -117,39 +145,50 @@ export async function handleEmailVerify(
   let user: CloudUserProfile;
 
   if (code) {
-    const otp = ctx.store.getEmailOtp(rawEmail);
-    if (!otp || otp.expiresAt <= now) {
-      if (otp) {
-        ctx.store.deleteEmailOtp(rawEmail);
+    const reviewDemoCode = resolveReviewDemoCode(ctx, rawEmail);
+    if (reviewDemoCode !== null) {
+      if (!timingSafeEqualStrings(code, reviewDemoCode)) {
+        throw new CloudHttpError(
+          401,
+          'invalid_or_expired_code',
+          'Verification code is invalid or expired'
+        );
       }
-      throw new CloudHttpError(
-        401,
-        'invalid_or_expired_code',
-        'Verification code is invalid or expired'
-      );
-    }
-    if (otp.attempts >= ctx.config.emailOtpMaxVerifyAttempts) {
-      ctx.store.deleteEmailOtp(rawEmail);
-      throw new CloudHttpError(
-        429,
-        'too_many_attempts',
-        'Too many invalid code attempts; please request a new code'
-      );
-    }
-    const candidateHash = sha256Hex(`${rawEmail}:${code}`);
-    if (!timingSafeEqualStrings(candidateHash, otp.codeHash)) {
-      const attempts = ctx.store.incrementEmailOtpAttempts(rawEmail, now);
-      if (attempts >= ctx.config.emailOtpMaxVerifyAttempts) {
-        ctx.store.deleteEmailOtp(rawEmail);
+    } else {
+      const otp = ctx.store.getEmailOtp(rawEmail);
+      if (!otp || otp.expiresAt <= now) {
+        if (otp) {
+          ctx.store.deleteEmailOtp(rawEmail);
+        }
+        throw new CloudHttpError(
+          401,
+          'invalid_or_expired_code',
+          'Verification code is invalid or expired'
+        );
       }
-      throw new CloudHttpError(
-        401,
-        'invalid_or_expired_code',
-        'Verification code is invalid or expired'
-      );
-    }
+      if (otp.attempts >= ctx.config.emailOtpMaxVerifyAttempts) {
+        ctx.store.deleteEmailOtp(rawEmail);
+        throw new CloudHttpError(
+          429,
+          'too_many_attempts',
+          'Too many invalid code attempts; please request a new code'
+        );
+      }
+      const candidateHash = sha256Hex(`${rawEmail}:${code}`);
+      if (!timingSafeEqualStrings(candidateHash, otp.codeHash)) {
+        const attempts = ctx.store.incrementEmailOtpAttempts(rawEmail, now);
+        if (attempts >= ctx.config.emailOtpMaxVerifyAttempts) {
+          ctx.store.deleteEmailOtp(rawEmail);
+        }
+        throw new CloudHttpError(
+          401,
+          'invalid_or_expired_code',
+          'Verification code is invalid or expired'
+        );
+      }
 
-    ctx.store.deleteEmailOtp(rawEmail);
+      ctx.store.deleteEmailOtp(rawEmail);
+    }
 
     if (password && password.length < 8) {
       throw new CloudHttpError(400, 'weak_password', 'Password must be at least 8 characters');
@@ -164,7 +203,7 @@ export async function handleEmailVerify(
     } else {
       user = ctx.store.createUserWithEmail({
         email: rawEmail,
-        displayName,
+        displayName: displayName || (reviewDemoCode !== null ? REVIEW_DEMO_DISPLAY_NAME : ''),
         ...(password ? { passwordHash: hashPassword(password) } : {}),
         now
       });

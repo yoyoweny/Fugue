@@ -691,4 +691,184 @@ describe('Fugue Cloud Production Features (SMTP Native Client & Guideline 5.1.1(
     expect(survivorSync.status).toBe(200);
     expect(((await survivorSync.json()) as { items: Record<string, unknown> }).items.preferences).toBeDefined();
   });
+
+  it('gates App Review Demo OTP strictly on valid env configuration and supports account-delete re-login recovery', async () => {
+    // 1) Disabled by default and requires BOTH valid email and 6-digit numeric code
+    const disabledCfg = loadCloudConfigFromEnv({});
+    expect(disabledCfg.reviewDemoEmail).toBeUndefined();
+    expect(disabledCfg.reviewDemoCode).toBeUndefined();
+
+    for (const badEnv of [
+      { FUGUE_CLOUD_REVIEW_DEMO_EMAIL: 'review@example.com' },
+      { FUGUE_CLOUD_REVIEW_DEMO_CODE: '246810' },
+      { FUGUE_CLOUD_REVIEW_DEMO_EMAIL: 'not-an-email', FUGUE_CLOUD_REVIEW_DEMO_CODE: '246810' },
+      { FUGUE_CLOUD_REVIEW_DEMO_EMAIL: 'review@example.com', FUGUE_CLOUD_REVIEW_DEMO_CODE: '12345' },
+      { FUGUE_CLOUD_REVIEW_DEMO_EMAIL: 'review@example.com', FUGUE_CLOUD_REVIEW_DEMO_CODE: 'abcdef' }
+    ]) {
+      const cfg = loadCloudConfigFromEnv(badEnv);
+      expect(cfg.reviewDemoEmail).toBeUndefined();
+      expect(cfg.reviewDemoCode).toBeUndefined();
+    }
+
+    const enabledCfg = loadCloudConfigFromEnv({
+      FUGUE_CLOUD_REVIEW_DEMO_EMAIL: '  Review.Demo@Example.COM  ',
+      FUGUE_CLOUD_REVIEW_DEMO_CODE: ' 246810 '
+    });
+    expect(enabledCfg.reviewDemoEmail).toBe('review.demo@example.com');
+    expect(enabledCfg.reviewDemoCode).toBe('246810');
+
+    // Server without review demo configured rejects unrequested verify cleanly with 401
+    const unconfiguredSrv = new FugueCloudServer({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        dbPath: ':memory:',
+        nodeEnv: 'development',
+        allowDevCodeHint: false,
+        jwtSigningKey: 'review-demo-disabled-secret-0123456789'
+      }
+    });
+    servers.push(unconfiguredSrv);
+    const unconfiguredInfo = await unconfiguredSrv.start();
+    const rejectWhenUnconfigured = await fetch(`${unconfiguredInfo.baseUrl}/v1/auth/email/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'review.demo@example.com', code: '246810' })
+    });
+    expect(rejectWhenUnconfigured.status).toBe(401);
+    expect(((await rejectWhenUnconfigured.json()) as { error: string }).error).toBe(
+      'invalid_or_expired_code'
+    );
+
+    // 2) Configured review demo server: skips emailSender/rate-limits, rejects wrong codes, isolates normal emails
+    const sentEmails: Array<{ email: string; code: string }> = [];
+    const srv = new FugueCloudServer({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        dbPath: ':memory:',
+        nodeEnv: 'development',
+        allowDevCodeHint: true,
+        jwtSigningKey: 'review-demo-enabled-secret-0123456789',
+        reviewDemoEmail: enabledCfg.reviewDemoEmail,
+        reviewDemoCode: enabledCfg.reviewDemoCode
+      },
+      emailSender: {
+        async sendOtp(msg) {
+          sentEmails.push({ email: msg.email, code: msg.code });
+        }
+      }
+    });
+    servers.push(srv);
+    const info = await srv.start();
+
+    // Repeated request-code calls skip emailSender & rate-limiting and never expose devCodeHint
+    for (let i = 0; i < 8; i += 1) {
+      const reqRes = await fetch(`${info.baseUrl}/v1/auth/email/request-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: '  REVIEW.DEMO@example.com ' })
+      });
+      expect(reqRes.status).toBe(200);
+      const reqJson = (await reqRes.json()) as { ok: boolean; expiresInSec: number; devCodeHint?: string };
+      expect(reqJson.ok).toBe(true);
+      expect(typeof reqJson.expiresInSec).toBe('number');
+      expect(reqJson.devCodeHint).toBeUndefined();
+    }
+    expect(sentEmails).toHaveLength(0);
+
+    // Wrong 6-digit or malformed codes must fail with 401 invalid_or_expired_code
+    for (const wrongCode of ['000000', '123', '246811']) {
+      const badVerify = await fetch(`${info.baseUrl}/v1/auth/email/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'review.demo@example.com', code: wrongCode })
+      });
+      expect(badVerify.status).toBe(401);
+      expect(((await badVerify.json()) as { error: string }).error).toBe('invalid_or_expired_code');
+    }
+
+    // Correct demo code signs in cleanly without needing prior request-code
+    const demoVerify1 = await fetch(`${info.baseUrl}/v1/auth/email/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'review.demo@example.com',
+        code: '246810',
+        deviceId: 'apple-review-iphone'
+      })
+    });
+    expect(demoVerify1.status).toBe(200);
+    const session1 = (await demoVerify1.json()) as CloudAuthSession;
+    expect(session1.user.email).toBe('review.demo@example.com');
+    expect(session1.user.displayName).toBe('App Review Demo');
+    expect(
+      (await fetch(`${info.baseUrl}/v1/me`, { headers: { Authorization: `Bearer ${session1.accessToken}` } }))
+        .status
+    ).toBe(200);
+
+    // Repeated sign-in returns same demo account cleanly
+    const demoVerifyRepeat = await fetch(`${info.baseUrl}/v1/auth/email/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'review.demo@example.com', code: '246810' })
+    });
+    expect(demoVerifyRepeat.status).toBe(200);
+    expect(((await demoVerifyRepeat.json()) as CloudAuthSession).user.userId).toBe(session1.user.userId);
+
+    // Normal email cannot use review demo code and still goes through real emailSender
+    const normalTryDemoCode = await fetch(`${info.baseUrl}/v1/auth/email/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'normal@example.com', code: '246810' })
+    });
+    expect(normalTryDemoCode.status).toBe(401);
+
+    const normalReq = await fetch(`${info.baseUrl}/v1/auth/email/request-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'normal@example.com' })
+    });
+    expect(normalReq.status).toBe(200);
+    expect(sentEmails).toHaveLength(1);
+    expect(sentEmails[0]?.email).toBe('normal@example.com');
+    const normalVerify = await fetch(`${info.baseUrl}/v1/auth/email/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'normal@example.com', code: sentEmails[0]!.code })
+    });
+    expect(normalVerify.status).toBe(200);
+
+    // 3) Deleting the demo account invalidates old tokens (401) and re-login rebuilds a fresh isolated account
+    const delRes = await fetch(`${info.baseUrl}/v1/account`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${session1.accessToken}` }
+    });
+    expect(delRes.status).toBe(200);
+    expect(
+      (await fetch(`${info.baseUrl}/v1/me`, { headers: { Authorization: `Bearer ${session1.accessToken}` } }))
+        .status
+    ).toBe(401);
+
+    const rebuildVerify = await fetch(`${info.baseUrl}/v1/auth/email/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'review.demo@example.com',
+        code: '246810',
+        deviceId: 'apple-review-ipad'
+      })
+    });
+    expect(rebuildVerify.status).toBe(200);
+    const rebuiltSession = (await rebuildVerify.json()) as CloudAuthSession;
+    expect(rebuiltSession.user.userId).not.toBe(session1.user.userId);
+    expect(rebuiltSession.user.displayName).toBe('App Review Demo');
+    expect(
+      (
+        await fetch(`${info.baseUrl}/v1/me`, {
+          headers: { Authorization: `Bearer ${rebuiltSession.accessToken}` }
+        })
+      ).status
+    ).toBe(200);
+  });
 });
