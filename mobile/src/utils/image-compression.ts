@@ -61,19 +61,22 @@ export function shouldCompressImageAttachment(
   return false;
 }
 
-function tryLoadOptionalManipulator(): ImageManipulatorLike | null {
-  try {
-    // Dynamic lookup ensures Expo prebuild / Node Vitest never fails when optional module is absent.
-    const moduleName = ['expo', 'image', 'manipulator'].join('-');
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const loaded = (typeof require === 'function' ? require(moduleName) : null) as
-      | ImageManipulatorLike
-      | null;
-    if (loaded && typeof loaded.manipulateAsync === 'function') {
-      return loaded;
-    }
-  } catch {
-    // Optional module not installed; picker quality=0.82 still applies on camera/gallery.
+let registeredManipulator: ImageManipulatorLike | null = null;
+
+/**
+ * Registers an optional runtime image manipulator without dynamic `require()` (Metro-safe).
+ */
+export function registerImageManipulator(manipulator: ImageManipulatorLike | null): void {
+  registeredManipulator = manipulator;
+}
+
+function resolveRuntimeManipulator(): ImageManipulatorLike | null {
+  if (registeredManipulator && typeof registeredManipulator.manipulateAsync === 'function') {
+    return registeredManipulator;
+  }
+  const hostGlobal = (globalThis as { __fugueImageManipulator?: ImageManipulatorLike }).__fugueImageManipulator;
+  if (hostGlobal && typeof hostGlobal.manipulateAsync === 'function') {
+    return hostGlobal;
   }
   return null;
 }
@@ -102,7 +105,7 @@ export async function compressImageAttachmentIfNeeded(
 
   const targetDims = computeImageResizeDimensions(attachment.width, attachment.height, maxLongSide);
   const manipulator =
-    options?.manipulator !== undefined ? options.manipulator : tryLoadOptionalManipulator();
+    options?.manipulator !== undefined ? options.manipulator : resolveRuntimeManipulator();
   const sourceUri = options?.uri ?? `data:${attachment.mimeType};base64,${attachment.dataBase64}`;
 
   if (manipulator) {
