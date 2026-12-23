@@ -308,6 +308,7 @@ export async function recordRunFailureFallback(params: {
             text: launchParams.prompt,
             source: recordedSource,
             localFailedRollback: true,
+            ...(launchParams.peerOrigin !== undefined ? { peerOrigin: launchParams.peerOrigin } : {}),
             ...(launchParams.attachments && launchParams.attachments.length > 0
               ? { attachments: launchParams.attachments.map((a) => ({ ...a })) }
               : {}),

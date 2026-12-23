@@ -25,6 +25,7 @@ export function reconstructToolSteps(
         toolName: payload.toolName,
         args: { ...payload.args },
         status: 'running',
+        ...(payload.peerHandoff !== undefined ? { peerHandoff: { ...payload.peerHandoff } } : {}),
         startedAt: env.timestamp
       };
       let list = toolStepsByRunId.get(env.runId);
@@ -42,6 +43,7 @@ export function reconstructToolSteps(
         existing.outputPreview = payload.outputPreview;
         if (payload.diffPreview !== undefined) existing.diffPreview = payload.diffPreview;
         if (payload.filePath !== undefined) existing.filePath = payload.filePath;
+        if (payload.peerHandoff !== undefined) existing.peerHandoff = { ...payload.peerHandoff };
         existing.durationMs = payload.durationMs;
         existing.finishedAt = env.timestamp;
       } else {
@@ -54,6 +56,7 @@ export function reconstructToolSteps(
           outputPreview: payload.outputPreview,
           ...(payload.diffPreview !== undefined ? { diffPreview: payload.diffPreview } : {}),
           ...(payload.filePath !== undefined ? { filePath: payload.filePath } : {}),
+          ...(payload.peerHandoff !== undefined ? { peerHandoff: { ...payload.peerHandoff } } : {}),
           durationMs: payload.durationMs,
           startedAt: Math.max(0, env.timestamp - payload.durationMs),
           finishedAt: env.timestamp

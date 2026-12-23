@@ -1,6 +1,7 @@
 import {
   normalizeExecutionPermissionMode,
   normalizeReasoningEffort,
+  resolveEnginePeerCollabCapability,
   type AgentInstanceSummary,
   type AgentLifecycleState,
   type AgentUpdateConfigRpcParams,
@@ -39,7 +40,11 @@ export class AgentsRepo {
         agent.lifecycleState,
         agent.createdAt
       );
-    return { ...agent };
+    return {
+      ...agent,
+      peerCollabCapability:
+        agent.peerCollabCapability ?? resolveEnginePeerCollabCapability(agent.engineType)
+    };
   }
 
   getAgent(agentId: string): AgentInstanceSummary | undefined {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentInstanceSummary, ProjectWorkspace } from '@fugue/protocol';
+import type { AgentInstanceSummary, PeerOriginMetadata, ProjectWorkspace } from '@fugue/protocol';
 import type { InteractionRegistry } from '../interaction-registry.js';
 import { OrchestratorNotFoundError, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type { PeerMessageDeliveryParams, PeerMessageDeliveryResult } from '../peer-tools.js';
@@ -11,6 +11,7 @@ export interface PeerMessengerDeps {
   readonly interactions: InteractionRegistry;
   readonly peerDispatchQueues: Map<string, Promise<unknown>>;
   readonly activePeerDepthByAgent: Map<string, number>;
+  readonly activePeerAncestorsByAgent?: Map<string, ReadonlySet<string>>;
   readonly isClosed: () => boolean;
   readonly getOrCreateSession: (agentId: string) => AgentSessionState;
   readonly waitForAgentIdle: (agentId: string) => Promise<void>;
@@ -43,6 +44,17 @@ export async function deliverPeerMessage(
     throw new OrchestratorNotFoundError(`Target peer project not found: ${targetAgent.projectId}`);
   }
 
+  const senderAgent = deps.orchestrator.store.getAgent(params.senderAgentId);
+  const peerOrigin: PeerOriginMetadata = {
+    senderAgentId: params.senderAgentId,
+    senderDisplayName: params.senderName,
+    senderEngineType: params.senderEngineType ?? senderAgent?.engineType ?? 'native',
+    ...(params.senderProjectId !== undefined
+      ? { senderProjectId: params.senderProjectId }
+      : senderAgent?.projectId !== undefined
+        ? { senderProjectId: senderAgent.projectId }
+        : {})
+  };
   const formattedPrompt = `[来自协作 Agent「${params.senderName}」(${params.senderAgentId}) 的消息]\n\n${params.message}`;
   const peerMsgId = `peer_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const correlatedRunId = `run_peer_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -70,7 +82,8 @@ export async function deliverPeerMessage(
             runId: correlatedRunId,
             prompt: formattedPrompt,
             clientMessageId: peerMsgId,
-            userMessageSource: 'wakeup'
+            userMessageSource: 'wakeup',
+            peerOrigin
           });
           await active.promise.catch((err) => {
             deps.onRunError?.(err, {
@@ -102,6 +115,18 @@ export async function deliverPeerMessage(
       targetName: targetAgent.displayName,
       runId: correlatedRunId,
       ...(wasInitiallyBusy ? { queued: true } : {})
+    };
+  }
+
+  const senderAncestors = deps.activePeerAncestorsByAgent?.get(params.senderAgentId);
+  if (senderAncestors?.has(targetAgent.agentId)) {
+    return {
+      delivered: false,
+      targetAgentId: targetAgent.agentId,
+      targetName: targetAgent.displayName,
+      runId: correlatedRunId,
+      status: 'failed',
+      note: `Peer communication cycle detected: "${params.senderName}" cannot synchronously message "${targetAgent.displayName}" while "${targetAgent.displayName}" is already waiting for a reply. Respond directly instead, or pass waitForReply: false.`
     };
   }
 
@@ -154,7 +179,11 @@ export async function deliverPeerMessage(
     }
 
     const prevDepth = deps.activePeerDepthByAgent.get(targetAgent.agentId);
+    const prevAncestors = deps.activePeerAncestorsByAgent?.get(targetAgent.agentId);
+    const nextAncestors = new Set<string>(senderAncestors ?? []);
+    nextAncestors.add(params.senderAgentId);
     deps.activePeerDepthByAgent.set(targetAgent.agentId, params.nextDepth);
+    deps.activePeerAncestorsByAgent?.set(targetAgent.agentId, nextAncestors);
 
     let lastFinishStatus: 'completed' | 'aborted' | 'failed' = 'completed';
     let lastFinishError: string | undefined;
@@ -174,7 +203,8 @@ export async function deliverPeerMessage(
         runId: correlatedRunId,
         prompt: formattedPrompt,
         clientMessageId: peerMsgId,
-        userMessageSource: 'wakeup'
+        userMessageSource: 'wakeup',
+        peerOrigin
       });
     } catch (launchErr) {
       unsubscribe();
@@ -182,6 +212,11 @@ export async function deliverPeerMessage(
         deps.activePeerDepthByAgent.delete(targetAgent.agentId);
       } else {
         deps.activePeerDepthByAgent.set(targetAgent.agentId, prevDepth);
+      }
+      if (prevAncestors === undefined) {
+        deps.activePeerAncestorsByAgent?.delete(targetAgent.agentId);
+      } else {
+        deps.activePeerAncestorsByAgent?.set(targetAgent.agentId, prevAncestors);
       }
       throw launchErr;
     }
@@ -201,6 +236,11 @@ export async function deliverPeerMessage(
           deps.activePeerDepthByAgent.delete(targetAgent.agentId);
         } else {
           deps.activePeerDepthByAgent.set(targetAgent.agentId, prevDepth);
+        }
+        if (prevAncestors === undefined) {
+          deps.activePeerAncestorsByAgent?.delete(targetAgent.agentId);
+        } else {
+          deps.activePeerAncestorsByAgent?.set(targetAgent.agentId, prevAncestors);
         }
         releaseTurnSlot();
       });

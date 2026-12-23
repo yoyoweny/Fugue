@@ -191,6 +191,18 @@ export function registerSystemAndCloudRpcMethods(ctx: SystemCloudRpcRegistration
       }
       shareCrossEngineMemory = params.shareCrossEngineMemory;
     }
+    let allowPeerAgentCollaboration: boolean | undefined;
+    if (
+      params.allowPeerAgentCollaboration !== undefined &&
+      params.allowPeerAgentCollaboration !== null
+    ) {
+      if (typeof params.allowPeerAgentCollaboration !== 'boolean') {
+        throw new OrchestratorValidationError(
+          'RPC parameter "allowPeerAgentCollaboration" must be a boolean.'
+        );
+      }
+      allowPeerAgentCollaboration = params.allowPeerAgentCollaboration;
+    }
     const patch: PreferencesUpdateRpcParams = {
       ...(customInstructions !== undefined ? { customInstructions } : {}),
       ...(defaultExpandThinking !== undefined ? { defaultExpandThinking } : {}),
@@ -199,7 +211,8 @@ export function registerSystemAndCloudRpcMethods(ctx: SystemCloudRpcRegistration
       ...(updateChannel !== undefined ? { updateChannel } : {}),
       ...(anonymousDiagnosticsEnabled !== undefined ? { anonymousDiagnosticsEnabled } : {}),
       ...(autoProbeLocalAcpOnBoot !== undefined ? { autoProbeLocalAcpOnBoot } : {}),
-      ...(shareCrossEngineMemory !== undefined ? { shareCrossEngineMemory } : {})
+      ...(shareCrossEngineMemory !== undefined ? { shareCrossEngineMemory } : {}),
+      ...(allowPeerAgentCollaboration !== undefined ? { allowPeerAgentCollaboration } : {})
     };
     let flippedShareOff = false;
     const preferences = await runtimeSettings.updateGeneralPreferences(patch, (next, prev) => {

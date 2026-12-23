@@ -44,7 +44,8 @@ export interface StrictPreferencePatch {
 const VALID_PREFERENCE_SUB_KEYS = new Set<string>(['general', 'permissions', 'embedding']);
 const GENERAL_PREF_KEYS = new Set<string>([
   'customInstructions', 'defaultExpandThinking', 'desktopNotifications', 'swarmMaxWorkers',
-  'updateChannel', 'anonymousDiagnosticsEnabled', 'autoProbeLocalAcpOnBoot', 'shareCrossEngineMemory'
+  'updateChannel', 'anonymousDiagnosticsEnabled', 'autoProbeLocalAcpOnBoot', 'shareCrossEngineMemory',
+  'allowPeerAgentCollaboration'
 ]);
 const PERMISSION_POLICY_KEYS = new Set<string>([
   'mode', 'workspaceWritePolicy', 'allowSafeReadOnlyShell', 'allowedCommandPrefixes', 'deniedCommandPatterns'
@@ -62,6 +63,7 @@ function isValidGeneralPreferenceField(key: string, value: unknown): boolean {
     case 'anonymousDiagnosticsEnabled':
     case 'autoProbeLocalAcpOnBoot':
     case 'shareCrossEngineMemory':
+    case 'allowPeerAgentCollaboration':
       return typeof value === 'boolean';
     case 'swarmMaxWorkers':
       return typeof value === 'number' && Number.isInteger(value) && value >= 3 && value <= 8;

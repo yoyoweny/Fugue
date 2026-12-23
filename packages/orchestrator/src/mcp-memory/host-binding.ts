@@ -8,6 +8,7 @@ import {
   type CanonicalMessage,
   type ModelTrustDomain
 } from '@fugue/protocol';
+import type { PeerToolsHostBridge } from '../peer-tools.js';
 import { sessionHasExceedingClearanceTaint } from '../session/clearance-anchors.js';
 import {
   mergeClearanceTier,
@@ -16,6 +17,7 @@ import {
 import type { SessionHostState } from '../session/host-state.js';
 import { cloneCanonicalMessages } from '../session/message-helpers.js';
 import { resolveEffectiveWorkspaceRoot } from '../session/session-state.js';
+import { createMcpPeerHostDeps } from './peer-tool-handlers.js';
 import type { McpMemoryHttpHandlerDeps } from './protocol-handler.js';
 import { buildMemoryMcpServerSpec, resolveDefaultMcpBridgeScriptPath } from './server-spec.js';
 import { sanitizeStateCardForClearance } from './session-extractors.js';
@@ -234,7 +236,8 @@ export async function revokeAndEvictForModel(state: SessionHostState, modelId: s
 
 export function createMcpMemoryHostContext(
   state: SessionHostState,
-  serverVersion?: string
+  serverVersion?: string,
+  peerBridge?: PeerToolsHostBridge
 ): McpMemoryHttpHandlerDeps {
   return {
     tokenRegistry: state.mcpMemoryTokens,
@@ -260,7 +263,8 @@ export function createMcpMemoryHostContext(
           docClearances: session?.observedDocClearance ?? new Map(),
           lineageClearances: session?.observedLineageClearance ?? new Map()
         };
-      }
+      },
+      ...(peerBridge !== undefined ? { peer: createMcpPeerHostDeps(state, peerBridge) } : {})
     },
     validateLiveScope: (scope: McpMemoryTokenScope): boolean => {
       if (state.closed) return false;

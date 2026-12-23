@@ -202,6 +202,13 @@ export function createSessionHostCoordinator(
             executeNativeRun: (c, nr) => executeNativeRun(nativeDeps, c, nr),
             planMemoryMcpMount: (mountParams) => planAcpMemoryMcpMount(state, mountParams),
             sanitizeHandoffInputs: (handoffParams) => sanitizeHandoffInputsForEngine(state, handoffParams),
+            getAgentMessages: (targetAgentId) => peerBridge.getAgentMessages(targetAgentId),
+            ...(peerBridge.ensureCrossProjectPeerAccess
+              ? {
+                  ensureCrossProjectPeerAccess: (req) =>
+                    peerBridge.ensureCrossProjectPeerAccess!(req)
+                }
+              : {}),
             evictBridgeSessions: async (agentId, targetEngine) => {
               state.mcpMemoryTokens.revokeForAgent(agentId, targetEngine);
               await state.acpProcessPool.evict(agentId, targetEngine).catch(() => undefined);
@@ -285,6 +292,7 @@ export function createSessionHostCoordinator(
       interactions: state.interactions,
       peerDispatchQueues: state.peerDispatchQueues,
       activePeerDepthByAgent: state.activePeerDepthByAgent,
+      activePeerAncestorsByAgent: state.activePeerAncestorsByAgent,
       isClosed: () => state.closed,
       getOrCreateSession,
       waitForAgentIdle,

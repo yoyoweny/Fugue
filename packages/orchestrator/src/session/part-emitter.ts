@@ -7,6 +7,7 @@ import type {
 } from '@fugue/protocol';
 import type { InteractionRegistry } from '../interaction-registry.js';
 import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
+import { extractNativePeerHandoffFromEvent } from '../peer-tools/helpers.js';
 import { cloneCanonicalBlock, cloneCanonicalMessages } from './message-helpers.js';
 import { detectProviderAuthHttpStatus } from './model-helpers.js';
 import type { ProviderAuthErrorContext, RunContext } from './types.js';
@@ -355,11 +356,24 @@ export async function consumeNativeRuntimeEvents(params: {
       }
     }
 
+    let enrichedPayload = env.payload;
+    if (env.payload.type === 'message.user' && context.peerOrigin && !env.payload.peerOrigin) {
+      enrichedPayload = { ...env.payload, peerOrigin: context.peerOrigin };
+    } else if (
+      (env.payload.type === 'tool.started' || env.payload.type === 'tool.finished') &&
+      !env.payload.peerHandoff
+    ) {
+      const handoff = extractNativePeerHandoffFromEvent(env.payload, (id) =>
+        orchestrator.store.getAgent(id)
+      );
+      if (handoff) enrichedPayload = { ...env.payload, peerHandoff: handoff };
+    }
+
     const recorded = orchestrator.recordEvent({
       projectId: env.projectId,
       agentId: env.agentId,
       runId: env.runId,
-      payload: env.payload,
+      payload: enrichedPayload,
       timestamp: env.timestamp,
       ...(env.groupId !== undefined
         ? { groupId: env.groupId }

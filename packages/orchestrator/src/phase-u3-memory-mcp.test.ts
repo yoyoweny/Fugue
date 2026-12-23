@@ -1062,7 +1062,7 @@ describe('Phase U3: Built-in fugue-session-memory MCP Server (HTTP Priority, Ele
       expect(report.notifStatus).toBe(202);
       expect(report.pingRes.body.result).toEqual({});
 
-      // 5 read-only tools advertised
+      // 5 read-only memory tools + 3 peer collaboration tools (2 read-only + 1 controlled send) advertised
       const tools = report.listRes.body.result.tools as Array<{
         name: string;
         annotations?: { readOnlyHint?: boolean };
@@ -1072,9 +1072,19 @@ describe('Phase U3: Built-in fugue-session-memory MCP Server (HTTP Priority, Ele
         'fugue_search_history',
         'fugue_read_turns',
         'fugue_read_artifact',
-        'fugue_list_workspace_changes'
+        'fugue_list_workspace_changes',
+        'fugue_list_peer_agents',
+        'fugue_read_peer_context',
+        'fugue_send_peer_message'
       ]);
-      expect(tools.every((t) => t.annotations?.readOnlyHint === true)).toBe(true);
+      expect(
+        tools
+          .filter((t) => t.name !== 'fugue_send_peer_message')
+          .every((t) => t.annotations?.readOnlyHint === true)
+      ).toBe(true);
+      expect(
+        tools.find((t) => t.name === 'fugue_send_peer_message')?.annotations?.readOnlyHint
+      ).toBe(false);
 
       // 1. fugue_get_session_brief
       const briefPayload = JSON.parse(report.briefRes.body.result.content[0].text);
@@ -1223,7 +1233,7 @@ describe('Phase U3: Built-in fugue-session-memory MCP Server (HTTP Priority, Ele
       expect(report.exitCode).toBe(0);
       expect(report.parsedLineCount).toBe(3); // initialize + tools/list + tools/call (0 lines for notification)
       expect(report.initRes.result.serverInfo.name).toBe(MCP_MEMORY_SERVER_NAME);
-      expect(report.listRes.result.tools).toHaveLength(5);
+      expect(report.listRes.result.tools).toHaveLength(8);
       expect(report.searchRes.result.content[0].text).toContain('ALPHA_SECRET_PORT=7419');
       // Verify every single line on raw stdout parses as valid JSON-RPC 2.0 (zero beacons/logs)
       const stdoutLines = (report.rawStdout as string).trim().split('\n');
@@ -1256,7 +1266,7 @@ describe('Phase U3: Built-in fugue-session-memory MCP Server (HTTP Priority, Ele
       expect((bundleSmoke.initRes['result'] as { serverInfo: { name: string } }).serverInfo.name).toBe(
         MCP_MEMORY_SERVER_NAME
       );
-      expect((bundleSmoke.listRes['result'] as { tools: unknown[] }).tools).toHaveLength(5);
+      expect((bundleSmoke.listRes['result'] as { tools: unknown[] }).tools).toHaveLength(8);
       expect(
         (bundleSmoke.searchRes['result'] as { content: Array<{ text: string }> }).content[0]!.text
       ).toContain('ALPHA_SECRET_PORT=7419');

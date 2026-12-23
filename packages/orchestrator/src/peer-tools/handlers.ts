@@ -169,6 +169,13 @@ export function createPeerTools(
     },
     execute: async (args, ctx) => {
       try {
+        if (scope.allowSendPeerMessage?.() === false) {
+          return {
+            ok: false,
+            output:
+              'PermissionDenied: Peer agent collaboration is disabled (allowPeerAgentCollaboration=false).'
+          };
+        }
         const targetAgentId = readRequiredString(args, 'targetAgentId');
         const rawLimit = readOptionalInt(args, 'limit') ?? 8;
         const limit = Math.min(20, Math.max(1, rawLimit));
@@ -287,6 +294,13 @@ export function createPeerTools(
     },
     execute: async (args, ctx) => {
       try {
+        if (scope.allowSendPeerMessage?.() === false) {
+          return {
+            ok: false,
+            output:
+              'PermissionDenied: Peer agent collaboration is disabled (allowPeerAgentCollaboration=false).'
+          };
+        }
         const targetAgentId = readRequiredString(args, 'targetAgentId');
         const message = readRequiredString(args, 'message');
         const waitForReply = readOptionalBoolean(args, 'waitForReply') ?? true;
@@ -345,6 +359,8 @@ export function createPeerTools(
         const result = await host.sendPeerMessage({
           senderAgentId: scope.agentId,
           senderName: scope.displayName,
+          ...(scope.engineType !== undefined ? { senderEngineType: scope.engineType } : {}),
+          senderProjectId: scope.projectId,
           targetAgentId: targetAgent.agentId,
           message,
           waitForReply,
@@ -363,5 +379,7 @@ export function createPeerTools(
     }
   };
 
-  return [listPeerAgentsTool, readPeerContextTool, sendPeerMessageTool];
+  return scope.allowSendPeerMessage?.() === false
+    ? [listPeerAgentsTool, readPeerContextTool]
+    : [listPeerAgentsTool, readPeerContextTool, sendPeerMessageTool];
 }

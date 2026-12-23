@@ -158,6 +158,7 @@ export function registerSessionRpcMethods(ctx: SessionRpcRegistrationContext): v
     const compactFocus = readRpcOptionalString(params, 'compactFocus');
     const reasoningEffort = readRpcOptionalReasoningEffort(params);
     const permissionMode = readRpcOptionalPermissionMode(params);
+    const referencedPeerAgentIds = readRpcOptionalStringArray(params, 'referencedPeerAgentIds');
 
     let executionMode: ExecutionMode | undefined;
     if (params.executionMode !== undefined && params.executionMode !== null) {
@@ -206,6 +207,9 @@ export function registerSessionRpcMethods(ctx: SessionRpcRegistrationContext): v
       ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}),
       ...(fileAttachments !== undefined && fileAttachments.length > 0
         ? { fileAttachments }
+        : {}),
+      ...(referencedPeerAgentIds !== undefined && referencedPeerAgentIds.length > 0
+        ? { referencedPeerAgentIds }
         : {})
     };
     return sessionHost.sendPrompt(sendParams);

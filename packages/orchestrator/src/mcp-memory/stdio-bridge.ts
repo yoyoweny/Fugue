@@ -6,6 +6,7 @@ export const MCP_MEMORY_BRIDGE_FLAG = '--mcp-memory-bridge';
 const MAX_STDIO_LINE_BYTES = 1024 * 1024;
 const MAX_PENDING_FRAMES = 64;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_PEER_CALL_TIMEOUT_MS = 630_000;
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
 export interface McpMemoryStdioBridgeOptions {
@@ -56,6 +57,15 @@ function extractJsonRpcId(parsed: unknown): string | number | null | undefined {
   return undefined;
 }
 
+function isPeerSendToolCallFrame(parsed: unknown): boolean {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false;
+  const rec = parsed as Record<string, unknown>;
+  if (rec['method'] !== 'tools/call') return false;
+  const params = rec['params'];
+  if (typeof params !== 'object' || params === null || Array.isArray(params)) return false;
+  return (params as Record<string, unknown>)['name'] === 'fugue_send_peer_message';
+}
+
 /**
  * Lightweight MCP stdio-to-loopback-HTTP JSON-RPC 2.0 relay invoked via
  * `--mcp-memory-bridge` (or standalone `mcp-memory-bridge.mjs`).
@@ -84,12 +94,13 @@ export async function runMcpMemoryStdioBridge(
   const stdout = options.stdout ?? process.stdout;
   const stderr = options.stderr ?? process.stderr;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  const timeoutMs =
+  const explicitTimeoutMs =
     typeof options.requestTimeoutMs === 'number' &&
     Number.isFinite(options.requestTimeoutMs) &&
     options.requestTimeoutMs > 0
       ? Math.floor(options.requestTimeoutMs)
-      : DEFAULT_REQUEST_TIMEOUT_MS;
+      : undefined;
+  const timeoutMs = explicitTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
   const shutdownController = new AbortController();
   let stopped = false;
@@ -127,9 +138,13 @@ export async function runMcpMemoryStdioBridge(
       return;
     }
     shutdownController.signal.addEventListener('abort', onShutdown, { once: true });
+    const effectiveTimeoutMs =
+      explicitTimeoutMs ?? (isPeerSendToolCallFrame(parsed) ? DEFAULT_PEER_CALL_TIMEOUT_MS : timeoutMs);
     const timer = setTimeout(() => {
-      reqController.abort(new Error(`MCP memory HTTP request timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      reqController.abort(
+        new Error(`MCP memory HTTP request timed out after ${effectiveTimeoutMs}ms`)
+      );
+    }, effectiveTimeoutMs);
     timer.unref?.();
 
     try {

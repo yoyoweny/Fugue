@@ -219,7 +219,10 @@ export async function buildToolsForAgent(
   const peerTools = createPeerTools(deps.orchestrator, deps.peerBridge, {
     projectId: project.projectId,
     agentId: agent.agentId,
-    displayName: agent.displayName
+    displayName: agent.displayName,
+    engineType: agent.engineType,
+    allowSendPeerMessage: () =>
+      deps.getGeneralPreferences?.().allowPeerAgentCollaboration !== false
   });
 
   const swarmEngine = deps.getSwarmEngine();

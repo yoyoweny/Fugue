@@ -1,4 +1,4 @@
-import type { AcpPresetId, AgentEngineType } from './collaboration.js';
+import type { AcpPresetId, AgentEngineType, PeerCollabCapability } from './collaboration.js';
 import type { CrossEngineHandoffMode } from './messages.js';
 import type { ExplicitReasoningEffort } from './models.js';
 import type { BridgeRuntimeCapabilities } from './rpc.js';
@@ -348,6 +348,8 @@ export interface AcpAgentDescriptor {
   detail?: string;
   discoveredModels?: AcpSessionModelInfo[];
   discoveredConfigOptions?: AcpSessionConfigOption[];
+  /** Declares whether this ACP engine supports bidirectional peer collaboration MCP or context-only fallback. */
+  peerCollabCapability?: PeerCollabCapability;
   capabilities: BridgeRuntimeCapabilities;
 }
 

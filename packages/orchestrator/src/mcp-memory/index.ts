@@ -38,10 +38,22 @@ export {
   type McpMemoryTokenScope
 } from './token-registry.js';
 export {
+  MCP_PEER_LIST_TOOL_NAME,
+  MCP_PEER_READ_ONLY_TOOL_DEFINITIONS,
+  MCP_PEER_READ_TOOL_NAME,
+  MCP_PEER_SEND_TOOL_DEFINITION,
+  MCP_PEER_SEND_TOOL_NAME,
+  MCP_PEER_TOOL_DEFINITIONS,
+  MCP_PEER_TOOL_NAMES
+} from './peer-tool-schemas.js';
+export {
   executeMcpMemoryTool,
   MCP_MEMORY_SERVER_NAME,
   MCP_MEMORY_TOOL_DEFINITIONS,
+  resolveActiveMcpMemoryToolDefinitions,
   type McpMemoryToolDeps,
+  type McpPeerActiveRunContext,
+  type McpPeerToolDeps,
   type McpToolDefinition,
   type McpToolExecutionResult
 } from './tool-handlers.js';

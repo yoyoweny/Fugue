@@ -5,17 +5,19 @@ import type {
   AcpBridgeSessionDispatchHint, AcpBridgeSessionStateUpdate, BridgeDispatchParams
 } from '@fugue/bridges';
 import {
-  normalizeExecutionPermissionMode, type AgentEngineType, type AnchoredStateCard,
-  type CanonicalMessage, type CrossEngineContextHandoff, type CrossEngineHandoffMode,
-  type EngineHandleTransportKind, type ExecutionPermissionPolicy, type GeneralUserPreferences,
-  type PersistedHandoffSummary
+  normalizeExecutionPermissionMode, resolveEnginePeerCollabCapability, type AgentEngineType,
+  type AnchoredStateCard, type CanonicalMessage, type CrossEngineContextHandoff,
+  type CrossEngineHandoffMode, type EngineHandleTransportKind, type ExecutionPermissionPolicy,
+  type GeneralUserPreferences, type PersistedHandoffSummary
 } from '@fugue/protocol';
 import { REMOTE_SYNC_EVENT_RUN_PREFIX } from '../cloud/types.js';
 import { sanitizeHandoffFallback, type AcpMemoryMountPlan } from '../mcp-memory/index.js';
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
+import type { CrossProjectPeerAccessRequest } from '../peer-tools.js';
 import type { SessionBridgeRegistry } from './bridge-registry.js';
 import type { BridgeTerminalStatus } from './bridge-transcript.js';
 import { resolveBridgeDispatchModel } from './model-helpers.js';
+import { buildPeerContextPrefixForBridge } from './peer-context-injection.js';
 import type {
   BridgedAgentEngineType,
   ExtendedBridgeDispatchParams,
@@ -130,11 +132,16 @@ export async function planBridgeHandoffAndSessionHint(params: {
     projectId: string; agentId: string; engineType: BridgedAgentEngineType;
     workspaceRoot: string; messages: readonly CanonicalMessage[]; stateCard?: AnchoredStateCard;
   }) => Promise<{ messages: CanonicalMessage[]; stateCard?: AnchoredStateCard }>;
+  getAgentMessages?: (agentId: string) => CanonicalMessage[];
+  ensureCrossProjectPeerAccess?: (
+    req: CrossProjectPeerAccessRequest
+  ) => Promise<{ allowed: boolean; reason?: string }>;
 }): Promise<PlannedBridgeDispatch> {
   const {
     orchestrator, bridges, bridge, engineType, context, scope,
     effectiveReasoningEffort, getPermissionPolicy, getGeneralPreferences,
-    loadStateCard, approvalHandler, planMemoryMcpMount, sanitizeHandoffInputs
+    loadStateCard, approvalHandler, planMemoryMcpMount, sanitizeHandoffInputs,
+    getAgentMessages, ensureCrossProjectPeerAccess
   } = params;
   const { project, agent, session, controller, effectiveWorkspaceRoot, priorCanonicalMessages } = context;
 
@@ -290,10 +297,34 @@ export async function planBridgeHandoffAndSessionHint(params: {
       }
     : undefined;
 
+  const effectivePeerCollabCapability =
+    bridge.capabilities?.peerCollabCapability ??
+    resolveEnginePeerCollabCapability(engineType, { mcpSupported: memoryMount.canMount });
+  const peerContextPrefix = await buildPeerContextPrefixForBridge({
+    orchestrator,
+    project,
+    agent,
+    engineType,
+    workspaceRoot: effectiveWorkspaceRoot,
+    runId: scope.runId,
+    prompt: context.params.prompt,
+    ...(context.params.referencedPeerAgentIds !== undefined
+      ? { referencedPeerAgentIds: context.params.referencedPeerAgentIds }
+      : {}),
+    peerCollabCapability: effectivePeerCollabCapability,
+    signal: controller.signal,
+    getAgentMessages: getAgentMessages ?? ((id) => orchestrator.store.listAgentMessages(id)),
+    loadStateCard,
+    sanitizeForTarget,
+    ...(ensureCrossProjectPeerAccess !== undefined ? { ensureCrossProjectPeerAccess } : {})
+  });
+  const basePromptText = peerContextPrefix
+    ? `${peerContextPrefix}\n\n---\n\n${context.params.prompt}`
+    : context.params.prompt;
   const dispatchPromptText =
     !isAcpEngine && context.executionMode === 'plan'
-      ? `${BRIDGE_PLAN_MODE_PREFIX}\n\n${context.params.prompt}`
-      : context.params.prompt;
+      ? `${BRIDGE_PLAN_MODE_PREFIX}\n\n${basePromptText}`
+      : basePromptText;
 
   return {
     dispatchParams: {

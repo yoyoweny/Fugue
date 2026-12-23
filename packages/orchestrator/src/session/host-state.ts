@@ -68,6 +68,7 @@ export interface SessionHostState {
   readonly agentModelOverrides: Map<string, ModelProfile>;
   readonly agentReasoningEfforts: Map<string, ReasoningEffortLevel>;
   readonly activePeerDepthByAgent: Map<string, number>;
+  readonly activePeerAncestorsByAgent: Map<string, ReadonlySet<string>>;
   readonly baseToolsOption?: SandboxedTool[] | ToolSetFactory;
   readonly generalToolsOption?: SandboxedTool[] | ToolSetFactory;
   swarmEngine?: SwarmEngine;
@@ -165,6 +166,7 @@ export function createSessionHostState(options: AgentSessionHostOptions): Sessio
     agentModelOverrides: new Map<string, ModelProfile>(),
     agentReasoningEfforts: new Map<string, ReasoningEffortLevel>(),
     activePeerDepthByAgent: new Map<string, number>(),
+    activePeerAncestorsByAgent: new Map<string, ReadonlySet<string>>(),
     baseToolsOption: options.baseTools,
     generalToolsOption: options.generalTools,
     swarmEngine: options.swarmEngine,

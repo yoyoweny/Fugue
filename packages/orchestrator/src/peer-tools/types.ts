@@ -1,4 +1,4 @@
-import type { CanonicalMessage } from '@fugue/protocol';
+import type { AgentEngineType, CanonicalMessage } from '@fugue/protocol';
 
 export const DEFAULT_PEER_MAX_DEPTH = 3;
 export const DEFAULT_PEER_REPLY_TIMEOUT_MS = 600_000;
@@ -8,6 +8,8 @@ export const MAX_PEER_TURN_CHARS = 1_200;
 export interface PeerMessageDeliveryParams {
   senderAgentId: string;
   senderName: string;
+  senderEngineType?: AgentEngineType;
+  senderProjectId?: string;
   targetAgentId: string;
   message: string;
   waitForReply: boolean;
@@ -53,6 +55,8 @@ export interface PeerToolScope {
   projectId: string;
   agentId: string;
   displayName: string;
+  engineType?: AgentEngineType;
+  allowSendPeerMessage?: () => boolean;
   maxDepth?: number;
   defaultTimeoutMs?: number;
 }

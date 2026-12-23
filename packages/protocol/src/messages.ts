@@ -1,4 +1,4 @@
-import type { AgentEngineType } from './collaboration.js';
+import type { AgentEngineType, PeerOriginMetadata } from './collaboration.js';
 import type { ProviderFamily } from './models.js';
 
 export type MessageOriginEngineType = AgentEngineType | 'direct';
@@ -121,6 +121,8 @@ export interface CanonicalMessage {
   originEngineType?: MessageOriginEngineType;
   /** Optional concise summary when cross-engine handoff projected context into this turn. */
   handoffSummary?: PersistedHandoffSummary;
+  /** Optional structured origin metadata when this user turn arrived from a peer agent. */
+  peerOrigin?: PeerOriginMetadata;
 }
 
 export interface TokenUsage {

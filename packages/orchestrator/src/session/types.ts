@@ -29,6 +29,7 @@ import type {
   GeneralUserPreferences,
   ModelProfile,
   ModelProviderAdapter,
+  PeerOriginMetadata,
   PostToolVerificationHook,
   ProjectWorkspace,
   ProviderDialect,
@@ -237,6 +238,7 @@ export interface AutoResumeInterruptedAgentsResult {
 export interface LaunchRunParams extends SessionSendRpcParams {
   userMessageSource?: 'user' | 'wakeup' | 'system';
   suppressUserMessageEvent?: boolean;
+  peerOrigin?: PeerOriginMetadata;
 }
 
 export interface RunContext {
@@ -249,6 +251,7 @@ export interface RunContext {
   executionMode?: ExecutionMode;
   userMessageSource: 'user' | 'wakeup' | 'system';
   suppressUserMessageEvent: boolean;
+  peerOrigin?: PeerOriginMetadata;
   userMessageRecorded: boolean;
   priorCanonicalMessages: CanonicalMessage[];
   prePersistedUserMessageId?: string;

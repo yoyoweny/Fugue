@@ -52,6 +52,8 @@ export interface GeneralUserPreferences {
   autoProbeLocalAcpOnBoot?: boolean;
   /** When true, shares session state and recent history across engine switches (default: true). */
   shareCrossEngineMemory?: boolean;
+  /** When true, allows peer agents (Native and MCP-capable ACP) to message each other (default: true). */
+  allowPeerAgentCollaboration?: boolean;
 }
 
 export const DEFAULT_GENERAL_USER_PREFERENCES: Readonly<GeneralUserPreferences> = {

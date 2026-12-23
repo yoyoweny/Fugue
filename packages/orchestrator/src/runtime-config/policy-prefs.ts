@@ -118,6 +118,9 @@ export function cloneGeneralPreferences(prefs: GeneralUserPreferences): GeneralU
       : {}),
     ...(typeof prefs.shareCrossEngineMemory === 'boolean'
       ? { shareCrossEngineMemory: prefs.shareCrossEngineMemory }
+      : {}),
+    ...(typeof prefs.allowPeerAgentCollaboration === 'boolean'
+      ? { allowPeerAgentCollaboration: prefs.allowPeerAgentCollaboration }
       : {})
   };
 }
@@ -167,6 +170,10 @@ export function normalizeGeneralPreferences(raw: unknown): GeneralUserPreference
     typeof obj.shareCrossEngineMemory === 'boolean'
       ? obj.shareCrossEngineMemory
       : undefined;
+  const allowPeerAgentCollaboration =
+    typeof obj.allowPeerAgentCollaboration === 'boolean'
+      ? obj.allowPeerAgentCollaboration
+      : undefined;
   return {
     customInstructions,
     defaultExpandThinking,
@@ -175,7 +182,8 @@ export function normalizeGeneralPreferences(raw: unknown): GeneralUserPreference
     ...(updateChannel !== undefined ? { updateChannel } : {}),
     ...(anonymousDiagnosticsEnabled !== undefined ? { anonymousDiagnosticsEnabled } : {}),
     ...(autoProbeLocalAcpOnBoot !== undefined ? { autoProbeLocalAcpOnBoot } : {}),
-    ...(shareCrossEngineMemory !== undefined ? { shareCrossEngineMemory } : {})
+    ...(shareCrossEngineMemory !== undefined ? { shareCrossEngineMemory } : {}),
+    ...(allowPeerAgentCollaboration !== undefined ? { allowPeerAgentCollaboration } : {})
   };
 }
 
@@ -235,6 +243,10 @@ export function applyGeneralPreferencesPatch(
     typeof patch.shareCrossEngineMemory === 'boolean'
       ? patch.shareCrossEngineMemory
       : current.shareCrossEngineMemory;
+  const nextAllowPeerAgentCollaboration =
+    typeof patch.allowPeerAgentCollaboration === 'boolean'
+      ? patch.allowPeerAgentCollaboration
+      : current.allowPeerAgentCollaboration;
   return {
     customInstructions:
       typeof patch.customInstructions === 'string'
@@ -258,6 +270,9 @@ export function applyGeneralPreferencesPatch(
       : {}),
     ...(nextShareCrossEngineMemory !== undefined
       ? { shareCrossEngineMemory: nextShareCrossEngineMemory }
+      : {}),
+    ...(nextAllowPeerAgentCollaboration !== undefined
+      ? { allowPeerAgentCollaboration: nextAllowPeerAgentCollaboration }
       : {})
   };
 }

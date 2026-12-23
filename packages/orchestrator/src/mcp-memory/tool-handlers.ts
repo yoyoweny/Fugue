@@ -31,6 +31,13 @@ import {
   sanitizeAgentPlanForMcp,
   sanitizeStateCardForClearance
 } from './session-extractors.js';
+import {
+  executeMcpPeerTool,
+  resolveActiveMcpMemoryToolDefinitions,
+  type McpPeerActiveRunContext,
+  type McpPeerToolDeps
+} from './peer-tool-handlers.js';
+import { MCP_PEER_TOOL_NAMES } from './peer-tool-schemas.js';
 import type { McpMemoryTokenScope } from './token-registry.js';
 import {
   MCP_MEMORY_SERVER_NAME,
@@ -38,7 +45,14 @@ import {
   type McpToolDefinition
 } from './tool-schemas.js';
 
-export { MCP_MEMORY_SERVER_NAME, MCP_MEMORY_TOOL_DEFINITIONS, type McpToolDefinition };
+export {
+  MCP_MEMORY_SERVER_NAME,
+  MCP_MEMORY_TOOL_DEFINITIONS,
+  resolveActiveMcpMemoryToolDefinitions,
+  type McpPeerActiveRunContext,
+  type McpPeerToolDeps,
+  type McpToolDefinition
+};
 
 const MAX_READ_TURNS_SPAN = 100;
 const SAFE_ARTIFACT_ID_RE = /^[a-zA-Z0-9._-]+$/;
@@ -61,6 +75,7 @@ export interface McpMemoryToolDeps {
     docClearances: ReadonlyMap<string, AccessClearanceTier>;
     lineageClearances: ReadonlyMap<string, AccessClearanceTier>;
   };
+  readonly peer?: McpPeerToolDeps;
 }
 
 export interface McpToolExecutionResult {
@@ -143,6 +158,25 @@ export async function executeMcpMemoryTool(
   toolName: string,
   rawArgs: Record<string, unknown>
 ): Promise<McpToolExecutionResult> {
+  if (MCP_PEER_TOOL_NAMES.has(toolName)) {
+    return executeMcpPeerTool({
+      deps,
+      scope,
+      toolName,
+      rawArgs,
+      loadClearanceContext: async () => {
+        const liveTiers = deps.resolveEffectiveClearanceTiers?.(
+          scope.projectId,
+          scope.agentId,
+          scope.engineType
+        );
+        const allowedTiers = intersectClearanceTiers(scope.allowedClearanceTiers, liveTiers);
+        const { docClearances, lineageClearances } = await buildMergedClearanceMaps(deps, scope);
+        return { allowedTiers, docClearances, lineageClearances };
+      }
+    });
+  }
+
   if (toolName === 'fugue_get_session_brief') {
     const ctx = await loadScopedSessionData(deps, scope);
     const rawCard = ctx.hasTaint ? undefined : await deps.loadStateCard(scope.projectId, scope.agentId).catch(() => undefined);

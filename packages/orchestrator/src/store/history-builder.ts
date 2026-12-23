@@ -7,6 +7,8 @@ import type {
   EventEnvelope,
   ImageAttachmentMimeType,
   MessageOriginEngineType,
+  PeerHandoffMetadata,
+  PeerOriginMetadata,
   PersistedChatItem,
   PersistedHandoffSummary,
   PersistedPendingApproval,
@@ -66,6 +68,7 @@ function appendChatItemsFromStoredMessages(params: {
   modelByRunId: ReadonlyMap<string, string>;
   lastRewindSeq: number;
   fileAttachmentsByMessageId: ReadonlyMap<string, readonly ChatFileAttachment[]>;
+  peerOriginByMessageId: ReadonlyMap<string, PeerOriginMetadata>;
   checkpointMessageIds: ReadonlySet<string>;
   toolStepsByRunId: ReadonlyMap<string, PersistedToolStep[]>;
   toolStepByCallId: ReadonlyMap<string, PersistedToolStep>;
@@ -79,6 +82,7 @@ function appendChatItemsFromStoredMessages(params: {
     modelByRunId,
     lastRewindSeq,
     fileAttachmentsByMessageId,
+    peerOriginByMessageId,
     checkpointMessageIds,
     toolStepsByRunId,
     toolStepByCallId,
@@ -87,6 +91,15 @@ function appendChatItemsFromStoredMessages(params: {
 
   const pendingByRunId = new Map<string, PendingAssistantCarry>();
   const attachedCallIds = new Set<string>();
+
+  const resolveLatestPeerHandoff = (
+    steps: readonly PersistedToolStep[]
+  ): PeerHandoffMetadata | undefined => {
+    for (let i = steps.length - 1; i >= 0; i -= 1) {
+      if (steps[i]?.peerHandoff) return { ...steps[i]!.peerHandoff! };
+    }
+    return undefined;
+  };
 
   const flushPendingAssistantForRun = (
     targetRunId: string,
@@ -101,6 +114,7 @@ function appendChatItemsFromStoredMessages(params: {
     pendingByRunId.delete(targetRunId);
     const combinedThinking = pending.thinkingParts.join('\n\n');
     const resolvedModelId = pending.modelId ?? fallbackModelId;
+    const peerHandoff = resolveLatestPeerHandoff(pending.steps);
     chatItems.push({
       id: pending.lastMessageId || `${targetRunId}_tools_${pending.lastTurn || fallbackTurn}`,
       projectId,
@@ -115,6 +129,7 @@ function appendChatItemsFromStoredMessages(params: {
       ...(resolvedModelId !== undefined ? { modelId: resolvedModelId } : {}),
       ...(pending.originEngineType !== undefined ? { originEngineType: pending.originEngineType } : {}),
       ...(pending.handoffSummary !== undefined ? { handoffSummary: pending.handoffSummary } : {}),
+      ...(peerHandoff !== undefined ? { peerHandoff } : {}),
       createdAt: pending.createdAt || pending.steps[0]?.startedAt || fallbackCreatedAt
     });
   };
@@ -155,6 +170,7 @@ function appendChatItemsFromStoredMessages(params: {
           (fileAttachments !== undefined && fileAttachments.length > 0)) &&
         !isInternalSystemUserPromptText(text)
       ) {
+        const peerOrigin = msg.peerOrigin ?? peerOriginByMessageId.get(msg.id);
         chatItems.push({
           id: msg.id,
           projectId,
@@ -167,6 +183,18 @@ function appendChatItemsFromStoredMessages(params: {
           ...(imageAttachments.length > 0 ? { attachments: imageAttachments } : {}),
           ...(fileAttachments && fileAttachments.length > 0
             ? { fileAttachments: [...fileAttachments] }
+            : {}),
+          ...(peerOrigin !== undefined
+            ? {
+                peerOrigin: { ...peerOrigin },
+                peerHandoff: {
+                  direction: 'incoming' as const,
+                  peerAgentId: peerOrigin.senderAgentId,
+                  peerDisplayName: peerOrigin.senderDisplayName,
+                  peerEngineType: peerOrigin.senderEngineType,
+                  status: 'replied' as const
+                }
+              }
             : {}),
           ...(checkpointMessageIds.has(msg.id) ? { hasCheckpoint: true } : {}),
           createdAt: msg.createdAt
@@ -203,6 +231,7 @@ function appendChatItemsFromStoredMessages(params: {
           thinking.length > 0 ? [...carriedThinking, thinking] : carriedThinking;
         const combinedThinking = combinedThinkingParts.join('\n\n');
         const combinedSteps = [...carriedSteps, ...matchedSteps];
+        const peerHandoff = resolveLatestPeerHandoff(combinedSteps);
         chatItems.push({
           id: msg.id,
           projectId,
@@ -217,6 +246,7 @@ function appendChatItemsFromStoredMessages(params: {
           ...(modelId !== undefined ? { modelId } : {}),
           ...(resolvedOriginEngine !== undefined ? { originEngineType: resolvedOriginEngine } : {}),
           ...(resolvedHandoffSummary !== undefined ? { handoffSummary: resolvedHandoffSummary } : {}),
+          ...(peerHandoff !== undefined ? { peerHandoff } : {}),
           createdAt: pending?.createdAt ?? msg.createdAt
         });
       } else if (matchedSteps.length > 0 || thinking.length > 0) {
@@ -263,9 +293,12 @@ function appendChatItemsFromStoredMessages(params: {
       .find((item) => item.runId === runId && item.role === 'assistant');
     if (existingAssistant) {
       existingAssistant.toolSteps = [...(existingAssistant.toolSteps ?? []), ...unattached];
+      const latestHandoff = resolveLatestPeerHandoff(existingAssistant.toolSteps);
+      if (latestHandoff) existingAssistant.peerHandoff = latestHandoff;
     } else {
       const lastTurn = chatItems.reduce((m, item) => Math.max(m, item.turn), 0) || 1;
       const runModelId = modelByRunId.get(runId);
+      const latestHandoff = resolveLatestPeerHandoff(unattached);
       chatItems.push({
         id: `${runId}_tools_${lastTurn}`,
         projectId,
@@ -277,6 +310,7 @@ function appendChatItemsFromStoredMessages(params: {
         text: '',
         toolSteps: unattached,
         ...(runModelId !== undefined ? { modelId: runModelId } : {}),
+        ...(latestHandoff !== undefined ? { peerHandoff: latestHandoff } : {}),
         createdAt: unattached[0]?.startedAt ?? Date.now()
       });
     }
@@ -329,13 +363,15 @@ export function buildAgentHistory(
   );
 
   const fileAttachmentsByMessageId = new Map<string, readonly ChatFileAttachment[]>();
+  const peerOriginByMessageId = new Map<string, PeerOriginMetadata>();
   for (const env of agentEvents) {
-    if (
-      env.payload.type === 'message.user' &&
-      env.payload.fileAttachments &&
-      env.payload.fileAttachments.length > 0
-    ) {
-      fileAttachmentsByMessageId.set(env.payload.messageId, env.payload.fileAttachments);
+    if (env.payload.type === 'message.user') {
+      if (env.payload.fileAttachments && env.payload.fileAttachments.length > 0) {
+        fileAttachmentsByMessageId.set(env.payload.messageId, env.payload.fileAttachments);
+      }
+      if (env.payload.peerOrigin) {
+        peerOriginByMessageId.set(env.payload.messageId, env.payload.peerOrigin);
+      }
     }
   }
   const checkpointMessageIds = deps.checkpoints.listAgentCheckpointMessageIds(agentId);
@@ -352,6 +388,7 @@ export function buildAgentHistory(
       modelByRunId,
       lastRewindSeq,
       fileAttachmentsByMessageId,
+      peerOriginByMessageId,
       checkpointMessageIds,
       toolStepsByRunId,
       toolStepByCallId,

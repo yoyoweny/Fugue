@@ -50,6 +50,47 @@ export function isValidAgentEngineType(engineType: string): engineType is AgentE
   return engineType === 'native' || isExternalEngineType(engineType);
 }
 
+/**
+ * Declares whether an engine can execute bidirectional peer-agent MCP tools
+ * (`fugue_list_peer_agents`, `fugue_read_peer_context`, `fugue_send_peer_message`)
+ * or operates in honest read-only context injection mode (`context_only`).
+ */
+export type PeerCollabCapability = 'bidirectional' | 'context_only';
+
+export type PeerHandoffDirection = 'outgoing' | 'incoming';
+
+export type PeerHandoffStatus = 'pending' | 'replied' | 'failed';
+
+export interface PeerHandoffMetadata {
+  direction: PeerHandoffDirection;
+  peerAgentId: string;
+  peerDisplayName: string;
+  peerEngineType: AgentEngineType;
+  status: PeerHandoffStatus;
+  summary?: string;
+  targetRunId?: string;
+}
+
+export interface PeerOriginMetadata {
+  senderAgentId: string;
+  senderDisplayName: string;
+  senderEngineType: AgentEngineType;
+  senderProjectId?: string;
+}
+
+export function resolveEnginePeerCollabCapability(
+  engineType: AgentEngineType,
+  options?: { mcpSupported?: boolean }
+): PeerCollabCapability {
+  if (engineType === 'native') {
+    return 'bidirectional';
+  }
+  if (isAcpEngineType(engineType)) {
+    return options?.mcpSupported === false ? 'context_only' : 'bidirectional';
+  }
+  return 'context_only';
+}
+
 export type WorkspaceIsolationMode = 'shared_tree' | 'git_worktree';
 
 export type AgentLifecycleState = 'WAITING' | 'WORKING' | 'AWAITING_APPROVAL' | 'PAUSED';
@@ -68,6 +109,8 @@ export interface AgentInstanceSummary {
   projectId: string;
   displayName: string;
   engineType: AgentEngineType;
+  /** Optional collaboration capability for this engine (`bidirectional` vs read-only `context_only`). */
+  peerCollabCapability?: PeerCollabCapability;
   modelId: string;
   isolationMode: WorkspaceIsolationMode;
   /** Base Git branch associated with this agent when created inside a Git project. */

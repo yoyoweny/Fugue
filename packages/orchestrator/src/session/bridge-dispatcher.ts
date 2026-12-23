@@ -9,6 +9,7 @@ import type { AcpMemoryMountPlan } from '../mcp-memory/index.js';
 import {
   OrchestratorNotFoundError, OrchestratorValidationError, type LocalWorkspaceOrchestrator
 } from '../orchestrator.js';
+import type { CrossProjectPeerAccessRequest } from '../peer-tools.js';
 import {
   classifyBridgeFailure, createBridgeTranscriptAccumulator, finalizeBridgeSessionTranscript,
   hasSubstantiveBridgeAssistantOutput, persistBridgeTurnHandleState, planBridgeHandoffAndSessionHint,
@@ -61,6 +62,10 @@ export interface BridgeDispatcherDeps {
     projectId: string; agentId: string; engineType: BridgedAgentEngineType;
     workspaceRoot: string; messages: readonly CanonicalMessage[]; stateCard?: AnchoredStateCard;
   }) => Promise<{ messages: CanonicalMessage[]; stateCard?: AnchoredStateCard }>;
+  readonly getAgentMessages?: (agentId: string) => CanonicalMessage[];
+  readonly ensureCrossProjectPeerAccess?: (
+    req: CrossProjectPeerAccessRequest
+  ) => Promise<{ allowed: boolean; reason?: string }>;
   readonly evictBridgeSessions?: (
     agentId: string,
     engineType?: BridgedAgentEngineType
@@ -137,7 +142,8 @@ export async function executeBridgeRun(
     role: 'user',
     turnIndex: baseTurn,
     blocks: buildUserContentBlocksForHost(params.prompt, params.attachments, params.fileAttachments),
-    createdAt: deps.nowFn()
+    createdAt: deps.nowFn(),
+    ...(context.peerOrigin !== undefined ? { peerOrigin: context.peerOrigin } : {})
   };
 
   const ensureUserMessageRecorded = async (): Promise<void> => {
@@ -150,6 +156,7 @@ export async function executeBridgeRun(
       turn: baseTurn,
       text: params.prompt,
       source: context.userMessageSource === 'wakeup' ? 'wakeup' : 'user',
+      ...(context.peerOrigin !== undefined ? { peerOrigin: context.peerOrigin } : {}),
       ...(params.attachments && params.attachments.length > 0
         ? { attachments: params.attachments.map((a) => ({ ...a })) }
         : {}),
@@ -233,7 +240,11 @@ export async function executeBridgeRun(
         loadStateCard: (pId, aId) => deps.anchors.loadStateCard?.(pId, aId) ?? Promise.resolve(undefined),
         approvalHandler: bridgeApprovalHandler,
         ...(deps.planMemoryMcpMount !== undefined ? { planMemoryMcpMount: deps.planMemoryMcpMount } : {}),
-        ...(deps.sanitizeHandoffInputs !== undefined ? { sanitizeHandoffInputs: deps.sanitizeHandoffInputs } : {})
+        ...(deps.sanitizeHandoffInputs !== undefined ? { sanitizeHandoffInputs: deps.sanitizeHandoffInputs } : {}),
+        ...(deps.getAgentMessages !== undefined ? { getAgentMessages: deps.getAgentMessages } : {}),
+        ...(deps.ensureCrossProjectPeerAccess !== undefined
+          ? { ensureCrossProjectPeerAccess: deps.ensureCrossProjectPeerAccess }
+          : {})
       });
 
       for await (const env of streamBridgePrompt(bridge, plannedDispatch.dispatchParams)) {

@@ -1,4 +1,10 @@
-import type { AgentEngineType, BlackboardTask, BoardMessage } from './collaboration.js';
+import type {
+  AgentEngineType,
+  BlackboardTask,
+  BoardMessage,
+  PeerHandoffMetadata,
+  PeerOriginMetadata
+} from './collaboration.js';
 import type { AnchoredStateCard } from './context.js';
 import type { ChatFileAttachment, ChatImageAttachment, TokenUsage } from './messages.js';
 import type { SwarmSessionSnapshot } from './swarm.js';
@@ -31,6 +37,8 @@ export type AgentEventPayload =
       fileAttachments?: readonly ChatFileAttachment[];
       /** True when emitted for local failed-run display after SQLite session rollback (never sync to Cloud). */
       localFailedRollback?: boolean;
+      /** Optional structured peer origin metadata when this message arrived from another agent. */
+      peerOrigin?: PeerOriginMetadata;
     }
   | {
       type: 'turn.llm_request';
@@ -67,7 +75,13 @@ export type AgentEventPayload =
       approved: boolean;
       feedback?: string;
     }
-  | { type: 'tool.started'; callId: string; toolName: string; args: Record<string, unknown> }
+  | {
+      type: 'tool.started';
+      callId: string;
+      toolName: string;
+      args: Record<string, unknown>;
+      peerHandoff?: PeerHandoffMetadata;
+    }
   | {
       type: 'tool.finished';
       callId: string;
@@ -79,6 +93,8 @@ export type AgentEventPayload =
       /** Optional unified diff & target path metadata for Layer 1 multi-agent Diff Review. */
       filePath?: string;
       diffPreview?: string;
+      /** Optional structured peer-agent collaboration handoff metadata. */
+      peerHandoff?: PeerHandoffMetadata;
       /** Optional untruncated tool output for bridge transcript archival (stripped before event_log/SSE persistence). */
       fullOutput?: string;
       /** Optional multi-file diff list aggregated from ACP tool updates (stripped before event_log/SSE persistence). */

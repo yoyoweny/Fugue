@@ -1,6 +1,9 @@
 import type {
+  AgentInstanceSummary,
   CanonicalMessage,
   ContentBlock,
+  EventEnvelope,
+  PeerHandoffMetadata,
   ToolExecutionResult
 } from '@fugue/protocol';
 
@@ -77,4 +80,59 @@ export function formatPeerToolError(err: unknown): ToolExecutionResult {
     return { ok: false, output: `${err.name}: ${err.message}` };
   }
   return { ok: false, output: `Error: ${String(err)}` };
+}
+
+export function extractNativePeerHandoffFromEvent(
+  payload: EventEnvelope['payload'],
+  getAgent: (agentId: string) => AgentInstanceSummary | undefined
+): PeerHandoffMetadata | undefined {
+  if (payload.type === 'tool.started' && payload.toolName === 'send_peer_message') {
+    const targetId =
+      typeof payload.args['targetAgentId'] === 'string' ? payload.args['targetAgentId'].trim() : '';
+    const target = targetId ? getAgent(targetId) : undefined;
+    if (!target) return undefined;
+    return {
+      direction: 'outgoing',
+      peerAgentId: target.agentId,
+      peerDisplayName: target.displayName,
+      peerEngineType: target.engineType,
+      status: 'pending'
+    };
+  }
+  if (payload.type === 'tool.finished' && payload.toolName === 'send_peer_message') {
+    try {
+      const parsed = JSON.parse(payload.outputPreview) as {
+        targetAgentId?: string;
+        targetName?: string;
+        delivered?: boolean;
+        async?: boolean;
+        status?: string;
+        reply?: string;
+        note?: string;
+        runId?: string;
+      };
+      const target = parsed.targetAgentId ? getAgent(parsed.targetAgentId) : undefined;
+      if (!target) return undefined;
+      const failed =
+        !payload.ok ||
+        parsed.delivered === false ||
+        parsed.status === 'failed' ||
+        parsed.status === 'aborted' ||
+        parsed.status === 'timeout';
+      const pending = !failed && (parsed.async === true || parsed.status === 'still_running');
+      const summary = (parsed.reply ?? parsed.note)?.trim()?.slice(0, 320);
+      return {
+        direction: 'outgoing',
+        peerAgentId: target.agentId,
+        peerDisplayName: parsed.targetName ?? target.displayName,
+        peerEngineType: target.engineType,
+        status: failed ? 'failed' : pending ? 'pending' : 'replied',
+        ...(summary ? { summary } : {}),
+        ...(parsed.runId ? { targetRunId: parsed.runId } : {})
+      };
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }

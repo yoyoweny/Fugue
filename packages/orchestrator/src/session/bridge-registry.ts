@@ -1,5 +1,5 @@
 import type { AcpBridgeDiscoveredMetadata } from '@fugue/bridges';
-import type { BridgeStatusSummary } from '@fugue/protocol';
+import { resolveEnginePeerCollabCapability, type BridgeStatusSummary } from '@fugue/protocol';
 import { ALL_BRIDGED_ENGINES } from './model-helpers.js';
 import type {
   BridgeFailure,
@@ -235,7 +235,13 @@ export class SessionBridgeRegistry {
       if (model !== undefined) status.model = model;
       if (reasoningEffort !== undefined) status.reasoningEffort = reasoningEffort;
       if (fallbackModelId !== undefined) status.fallbackModelId = fallbackModelId;
-      if (capabilities !== undefined) status.capabilities = { ...capabilities };
+      if (capabilities !== undefined) {
+        status.capabilities = {
+          ...capabilities,
+          peerCollabCapability:
+            capabilities.peerCollabCapability ?? resolveEnginePeerCollabCapability(engineType)
+        };
+      }
 
       status.quotaExhausted = this.isQuotaExhausted(engineType, bridge);
       if (probeNow) {

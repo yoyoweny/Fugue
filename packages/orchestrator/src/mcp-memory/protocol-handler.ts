@@ -12,19 +12,19 @@ import {
   JSON_RPC_METHOD_NOT_FOUND,
   JSON_RPC_PARSE_ERROR
 } from '../gateway/types.js';
+import { MCP_PEER_SEND_TOOL_NAME } from './peer-tool-schemas.js';
 import type { McpMemoryTokenRegistry, McpMemoryTokenScope } from './token-registry.js';
 import {
   executeMcpMemoryTool,
   MCP_MEMORY_SERVER_NAME,
-  MCP_MEMORY_TOOL_DEFINITIONS,
+  resolveActiveMcpMemoryToolDefinitions,
   type McpMemoryToolDeps
 } from './tool-handlers.js';
 
 export const MCP_MEMORY_HTTP_PATH = '/mcp/memory';
 export const MCP_MEMORY_DEFAULT_PROTOCOL_VERSION = '2025-03-26';
-const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
 const MAX_MCP_MEMORY_BODY_BYTES = 256 * 1024;
-const KNOWN_TOOL_NAMES = new Set(MCP_MEMORY_TOOL_DEFINITIONS.map((tool) => tool.name));
 
 export interface McpMemoryHttpHandlerDeps {
   readonly tokenRegistry: McpMemoryTokenRegistry;
@@ -123,7 +123,7 @@ export async function handleMcpMemoryJsonRpc(
 
   if (method === 'tools/list') {
     return rpcResult(id, {
-      tools: MCP_MEMORY_TOOL_DEFINITIONS
+      tools: resolveActiveMcpMemoryToolDefinitions(deps.toolDeps)
     });
   }
 
@@ -132,7 +132,18 @@ export async function handleMcpMemoryJsonRpc(
     if (!toolName) {
       return rpcError(id, JSON_RPC_INVALID_PARAMS, 'Missing required "name" in tools/call.');
     }
-    if (!KNOWN_TOOL_NAMES.has(toolName)) {
+    if (
+      toolName === MCP_PEER_SEND_TOOL_NAME &&
+      deps.toolDeps.peer?.isPeerCollaborationAllowed?.() === false
+    ) {
+      return rpcError(
+        id,
+        JSON_RPC_INVALID_PARAMS,
+        `Tool "${toolName}" is disabled (allowPeerAgentCollaboration is false).`
+      );
+    }
+    const activeTools = resolveActiveMcpMemoryToolDefinitions(deps.toolDeps);
+    if (!activeTools.some((tool) => tool.name === toolName)) {
       return rpcError(id, JSON_RPC_INVALID_PARAMS, `Unknown tool: "${toolName}".`);
     }
     const rawToolArgs = params?.['arguments'];

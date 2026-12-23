@@ -221,6 +221,18 @@ export function appendTrailingFailedOrAbortedRun(
       ...(latestUserPayload.fileAttachments && latestUserPayload.fileAttachments.length > 0
         ? { fileAttachments: latestUserPayload.fileAttachments.map((f) => ({ ...f })) }
         : {}),
+      ...(latestUserPayload.peerOrigin !== undefined
+        ? {
+            peerOrigin: { ...latestUserPayload.peerOrigin },
+            peerHandoff: {
+              direction: 'incoming' as const,
+              peerAgentId: latestUserPayload.peerOrigin.senderAgentId,
+              peerDisplayName: latestUserPayload.peerOrigin.senderDisplayName,
+              peerEngineType: latestUserPayload.peerOrigin.senderEngineType,
+              status: 'replied' as const
+            }
+          }
+        : {}),
       createdAt: latestUserEv.timestamp
     });
   }

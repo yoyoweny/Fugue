@@ -1,4 +1,4 @@
-import type { AgentEngineType } from '../collaboration.js';
+import type { AgentEngineType, PeerCollabCapability } from '../collaboration.js';
 import type { ModelTrustDomain } from '../knowledge.js';
 import type {
   ExplicitReasoningEffort,
@@ -69,6 +69,7 @@ export interface BridgeRuntimeCapabilities {
   supportsSessionHistory: boolean;
   supportsMidRunModelSwitch: boolean;
   supportsTokenUsage: boolean;
+  peerCollabCapability?: PeerCollabCapability;
 }
 
 export interface BridgeStatusSummary {

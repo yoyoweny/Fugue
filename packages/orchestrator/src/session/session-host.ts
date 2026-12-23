@@ -170,7 +170,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   }
 
   attachMcpMemoryEndpoint(endpoint: McpMemoryEndpointConfig | undefined): void { this.state.mcpMemoryEndpoint = endpoint; }
-  getMcpMemoryHostContext(serverVersion?: string): McpMemoryHttpHandlerDeps { return createMcpMemoryHostContext(this.state, serverVersion); }
+  getMcpMemoryHostContext(serverVersion?: string): McpMemoryHttpHandlerDeps { return createMcpMemoryHostContext(this.state, serverVersion, this); }
   async invalidateShareCrossEngineMemory(): Promise<void> { await revokeAndEvictForShareMemoryDisabled(this.state); }
   async invalidateModelClearance(modelId: string): Promise<void> { await revokeAndEvictForModel(this.state, modelId); }
   async onAgentModelChanged(agentId: string, prevModelId: string, nextModelId: string): Promise<void> { await revokeAndEvictOnAgentModelChange(this.state, agentId, prevModelId, nextModelId); }
@@ -246,6 +246,7 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
   }
 
   async cleanupAgentSession(agentId: string): Promise<void> {
+    this.state.activePeerAncestorsByAgent.delete(agentId);
     return cleanupAgentSessionState({
       agentId,
       orchestrator: this.orchestrator,

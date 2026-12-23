@@ -1,5 +1,9 @@
 import type { AcpSessionHandleState } from '../acp.js';
-import type { AgentEngineType } from '../collaboration.js';
+import type {
+  AgentEngineType,
+  PeerHandoffMetadata,
+  PeerOriginMetadata
+} from '../collaboration.js';
 import type { ContextProjectionTelemetry, RedactedRequestSnapshot } from '../events.js';
 import type {
   ChatFileAttachment,
@@ -41,6 +45,8 @@ export interface SessionSendRpcParams {
   attachments?: readonly ChatImageAttachment[];
   /** Optional extracted text/code/document attachments submitted with this user turn. */
   fileAttachments?: readonly ChatFileAttachment[];
+  /** Optional explicit peer agent IDs referenced by the user for read-only fallback injection or handoff hints. */
+  referencedPeerAgentIds?: string[];
 }
 
 export interface PersistedToolStep {
@@ -52,6 +58,8 @@ export interface PersistedToolStep {
   outputPreview?: string;
   diffPreview?: string;
   filePath?: string;
+  /** Optional structured metadata when this tool step represents a peer-agent handoff. */
+  peerHandoff?: PeerHandoffMetadata;
   durationMs?: number;
   startedAt: number;
   finishedAt?: number;
@@ -79,6 +87,10 @@ export interface PersistedChatItem {
   originEngineType?: MessageOriginEngineType;
   /** Optional concise summary when cross-engine handoff projected context into this turn. */
   handoffSummary?: PersistedHandoffSummary;
+  /** Optional structured peer-agent collaboration handoff metadata (outgoing or incoming). */
+  peerHandoff?: PeerHandoffMetadata;
+  /** Optional structured peer origin header metadata when this user message arrived from another agent. */
+  peerOrigin?: PeerOriginMetadata;
   errorDetail?: string;
   fallbackNotice?: {
     fromEngine: Exclude<AgentEngineType, 'native'>;

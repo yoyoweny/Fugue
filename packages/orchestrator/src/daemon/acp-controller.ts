@@ -1,7 +1,13 @@
 import { ACP_BRIDGE_CAPABILITIES, diagnoseAcpAgentHealth, getAcpPresetSpec, type AcpHealthDiagnostic } from '@fugue/bridges';
-import type {
-  AcpAgentDescriptor, AcpAgentHealthStatus, AcpConfigureAgentRpcParams,
-  AcpListAgentsRpcParams, AcpProbeAgentsRpcParams, AcpProbeAgentsRpcResult, AcpRemoveCustomAgentRpcResult
+import {
+  resolveEnginePeerCollabCapability,
+  type AcpAgentDescriptor,
+  type AcpAgentHealthStatus,
+  type AcpConfigureAgentRpcParams,
+  type AcpListAgentsRpcParams,
+  type AcpProbeAgentsRpcParams,
+  type AcpProbeAgentsRpcResult,
+  type AcpRemoveCustomAgentRpcResult
 } from '@fugue/protocol';
 import type { GatewayAcpController } from '../gateway.js';
 import { OrchestratorValidationError } from '../orchestrator.js';
@@ -94,6 +100,11 @@ export function createDaemonAcpController(deps: {
           ? diagHealth
           : 'error';
 
+    const baseCapabilities = status.capabilities
+      ? { ...status.capabilities }
+      : { ...ACP_BRIDGE_CAPABILITIES };
+    const peerCollabCapability =
+      baseCapabilities.peerCollabCapability ?? resolveEnginePeerCollabCapability(cfg.engineType);
     return {
       engineType: cfg.engineType,
       presetId: cfg.presetId,
@@ -116,9 +127,11 @@ export function createDaemonAcpController(deps: {
         : {}),
       ...(status.quotaExhausted !== undefined ? { quotaExhausted: status.quotaExhausted } : {}),
       ...(resolvedDetail !== undefined ? { detail: resolvedDetail } : {}),
-      capabilities: status.capabilities
-        ? { ...status.capabilities }
-        : { ...ACP_BRIDGE_CAPABILITIES }
+      peerCollabCapability,
+      capabilities: {
+        ...baseCapabilities,
+        peerCollabCapability
+      }
     };
   };
 

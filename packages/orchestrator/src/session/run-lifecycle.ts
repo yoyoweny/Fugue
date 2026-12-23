@@ -291,6 +291,7 @@ async function executeAgentRun(
       userMessageSource: effectiveSource,
       suppressUserMessageEvent:
         params.suppressUserMessageEvent === true || effectiveSource === 'system',
+      ...(params.peerOrigin !== undefined ? { peerOrigin: params.peerOrigin } : {}),
       userMessageRecorded: false,
       priorCanonicalMessages,
       ...(prePersistedUserMessageId !== undefined ? { prePersistedUserMessageId } : {}),
