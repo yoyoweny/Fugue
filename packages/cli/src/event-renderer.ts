@@ -75,5 +75,9 @@ export function formatEventLine(envelope: EventEnvelope): string {
       const completed = payload.plan.steps.filter((s) => s.status === 'completed').length;
       return `${prefix} plan.updated steps=${completed}/${payload.plan.steps.length}${payload.plan.awaitingApproval ? ' awaitingApproval=true' : ''}${payload.plan.title ? ` title=${JSON.stringify(payload.plan.title)}` : ''}`;
     }
+    case 'acp.lifecycle.progress': {
+      const p = payload.progress;
+      return `${prefix} acp.lifecycle.progress agent=${p.agentId} op=${p.operation} phase=${p.phase}${p.percent !== undefined ? ` percent=${p.percent}%` : ''}${p.error ? ` error=${JSON.stringify(p.error)}` : ''}`;
+    }
   }
 }
