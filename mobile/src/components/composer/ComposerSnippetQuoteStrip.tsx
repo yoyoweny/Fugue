@@ -97,7 +97,7 @@ export function ComposerSnippetQuoteStrip({
                     <Text
                       numberOfLines={1}
                       maxFontSizeMultiplier={maxMult}
-                      style={[styles.readOnlySuffix, { color: palette.inkMuted }]}
+                      style={[styles.readOnlySuffix, { color: palette.inkSecondary }]}
                     >
                       {t.peerMentionReadOnlySuffix}
                     </Text>

@@ -7,7 +7,7 @@ import {
   TextInput,
   View
 } from 'react-native';
-import type { MobileStoreSnapshot } from '../core';
+import { resolveSnapshotScenario, type MobileStoreSnapshot } from '../core';
 import type { MobileStrings } from '../i18n/mobile-i18n';
 import { STUDIO_METRICS, STUDIO_SPACING, type StudioPalette } from '../theme/monochrome-studio';
 import { triggerSelectionHaptic } from '../utils/native-bridge';
@@ -57,6 +57,9 @@ export function CommandPaletteModal({
   useEffect(() => {
     if (visible) {
       setQuery('');
+      if (resolveSnapshotScenario() === 'command_palette') {
+        return undefined;
+      }
       const timer = setTimeout(() => {
         inputRef.current?.focus();
       }, 60);
@@ -121,6 +124,8 @@ export function CommandPaletteModal({
       onClose={onClose}
       palette={palette}
       dialogKind="command"
+      fillHeightOnDialog
+      sheetStyle={{ height: '72%' }}
       showGrabberOnPhone={false}
     >
       <View style={styles.container}>

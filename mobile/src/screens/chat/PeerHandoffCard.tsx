@@ -1,6 +1,6 @@
 import type { PeerHandoffMetadata } from '@fugue/protocol';
 import React, { useState } from 'react';
-import { LayoutAnimation, Pressable, StyleSheet, Text, View } from 'react-native';
+import { LayoutAnimation, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -46,6 +46,7 @@ export function PeerHandoffCard({
 }: PeerHandoffCardProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [sentExpanded, setSentExpanded] = useState(false);
+  const { width: viewportWidth } = useWindowDimensions();
   const maxMult = STUDIO_METRICS.maxChromeFontMultiplier;
 
   const statusColor =
@@ -64,10 +65,11 @@ export function PeerHandoffCard({
   const resolvedSent = sentText?.trim() || handoff.summary?.trim() || '';
   const resolvedReply = replyText?.trim() || (handoff.status === 'replied' ? handoff.summary?.trim() : '') || '';
   const canExpand = Boolean(resolvedSent || resolvedReply);
-  const headerTitle = t.peerHandoffDelegatedTo(
-    handoff.peerDisplayName,
-    formatEngineBadgeLabel(handoff.peerEngineType)
-  );
+  const engineLabel = formatEngineBadgeLabel(handoff.peerEngineType);
+  const headerTitle =
+    viewportWidth < 520
+      ? `→ ${handoff.peerDisplayName} (${engineLabel})`
+      : t.peerHandoffDelegatedTo(handoff.peerDisplayName, engineLabel);
 
   const toggleExpand = () => {
     if (!canExpand) return;
