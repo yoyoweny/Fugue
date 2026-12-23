@@ -61,7 +61,11 @@ export function mergeHydratedWithLiveMessages(
       }
     }
     if (msg.role === 'user') {
-      hydratedUserFingerprints.add(`${msg.runId ?? ''}:${msg.text}`);
+      const peerFp = (msg.referencedPeers ?? []).map((p) => p.agentId).join(',');
+      hydratedUserFingerprints.add(`${msg.runId ?? ''}:${msg.text}:${peerFp}`);
+      if (msg.text.length > 0) {
+        hydratedUserFingerprints.add(`${msg.runId ?? ''}:${msg.text}`);
+      }
     } else if (msg.kind && msg.kind !== 'chat') {
       hydratedSystemFingerprints.add(`${msg.runId ?? ''}:${msg.kind}:${msg.text}`);
     }
@@ -74,7 +78,11 @@ export function mergeHydratedWithLiveMessages(
     }
 
     if (item.role === 'user') {
-      if (hydratedUserFingerprints.has(`${item.runId ?? ''}:${item.text}`)) {
+      const peerFp = (item.referencedPeers ?? []).map((p) => p.agentId).join(',');
+      if (
+        hydratedUserFingerprints.has(`${item.runId ?? ''}:${item.text}:${peerFp}`) ||
+        (item.text.length > 0 && hydratedUserFingerprints.has(`${item.runId ?? ''}:${item.text}`))
+      ) {
         continue;
       }
       unpersistedTail.push(item);
@@ -156,6 +164,9 @@ export function persistedItemsToChatMessages(items: readonly PersistedChatItem[]
       ...(item.handoffSummary !== undefined ? { handoffSummary: item.handoffSummary } : {}),
       ...(item.peerHandoff !== undefined ? { peerHandoff: item.peerHandoff } : {}),
       ...(item.peerOrigin !== undefined ? { peerOrigin: item.peerOrigin } : {}),
+      ...(item.referencedPeers && item.referencedPeers.length > 0
+        ? { referencedPeers: item.referencedPeers.map((peer) => ({ ...peer })) }
+        : {}),
       role: item.role,
       ...(item.kind !== undefined ? { kind: item.kind } : {}),
       turn: item.turn,

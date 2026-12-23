@@ -60,6 +60,18 @@ export function AssistantFooterBar({
   const hasMultipleVersions = versions.length > 1;
   const activeIdx = Math.max(0, Math.min(versions.length - 1, item.activeVersionIndex ?? versions.length - 1));
   const currentVersion = versions[activeIdx];
+  let prevWorkingIdx = -1;
+  for (let i = versions.length - 1; i >= 0; i -= 1) {
+    if (i !== activeIdx && !versions[i]?.failedDetail) {
+      prevWorkingIdx = i;
+      break;
+    }
+  }
+  if (prevWorkingIdx < 0 && hasMultipleVersions) {
+    prevWorkingIdx = activeIdx > 0 ? activeIdx - 1 : 0;
+  }
+  const showErrorRecoveryStrip = hasMultipleVersions && item.kind === 'error' && Boolean(onSelectVersion) && !isRunning;
+  const retryHandler = onRetryWithEngine ?? (canRegenerate ? onRegenerate : undefined);
   const versionEngineLabel =
     currentVersion?.engineLabel ??
     (currentVersion?.originEngineType === 'direct'
@@ -70,6 +82,12 @@ export function AssistantFooterBar({
 
   return (
     <View style={localStyles.footerCol}>
+      {item.retryStatusNotice === 'cancelled' ? (
+        <Text maxFontSizeMultiplier={maxMult} style={[localStyles.cancelledNotice, { color: palette.inkMuted }]}>
+          {t.retryCancelledNotice}
+        </Text>
+      ) : null}
+
       {hasMultipleVersions && onSelectVersion ? (
         <View style={[localStyles.versionBar, { backgroundColor: palette.field, borderColor: palette.hairline }]}>
           <Pressable
@@ -106,6 +124,53 @@ export function AssistantFooterBar({
           >
             <ChevronRightIcon size={13} color={palette.inkPrimary} />
           </Pressable>
+        </View>
+      ) : null}
+
+      {showErrorRecoveryStrip && onSelectVersion ? (
+        <View style={localStyles.recoveryRow}>
+          <Pressable
+            onPress={() => {
+              triggerSelectionHaptic(hapticsEnabled);
+              onSelectVersion(prevWorkingIdx);
+            }}
+            hitSlop={6}
+            accessibilityRole="button"
+            style={({ pressed }) => [
+              localStyles.recoveryBtn,
+              {
+                backgroundColor: palette.field,
+                borderColor: palette.hairline,
+                opacity: pressed ? 0.72 : 1
+              }
+            ]}
+          >
+            <Text maxFontSizeMultiplier={maxMult} style={[localStyles.recoveryBtnText, { color: palette.inkPrimary }]}>
+              {t.retryBackToPreviousVersion(prevWorkingIdx + 1, versions.length)}
+            </Text>
+          </Pressable>
+          {retryHandler ? (
+            <Pressable
+              onPress={() => {
+                triggerSelectionHaptic(hapticsEnabled);
+                retryHandler();
+              }}
+              hitSlop={6}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                localStyles.recoveryBtn,
+                {
+                  backgroundColor: 'transparent',
+                  borderColor: palette.hairline,
+                  opacity: pressed ? 0.72 : 1
+                }
+              ]}
+            >
+              <Text maxFontSizeMultiplier={maxMult} style={[localStyles.recoveryBtnText, { color: palette.inkSecondary }]}>
+                {t.retryRetryAgain}
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
 
@@ -225,5 +290,27 @@ const localStyles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: '500',
     paddingHorizontal: STUDIO_SPACING.xs
+  },
+  cancelledNotice: {
+    fontSize: 11.5,
+    fontWeight: '400'
+  },
+  recoveryRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8
+  },
+  recoveryBtn: {
+    height: 26,
+    borderRadius: 999,
+    borderWidth: STUDIO_METRICS.hairlineWidth,
+    paddingHorizontal: 10,
+    justifyContent: 'center',
+    alignItems: 'center'
+  },
+  recoveryBtnText: {
+    fontSize: 11.5,
+    fontWeight: '500'
   }
 });

@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentPlanSnapshot, EventEnvelope, SyncedConversationMessagePayload } from '@fugue/protocol';
+import type {
+  AgentPlanSnapshot, EventEnvelope, PeerHandoffMetadata, PeerOriginMetadata,
+  ReferencedPeerSnapshot, SyncedConversationMessagePayload
+} from '@fugue/protocol';
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import { withStateCardLock } from '../session/deterministic-state-card.js';
 import { isInternalSystemUserPromptText } from '../store.js';
@@ -22,12 +25,15 @@ export interface DeferredStandaloneUserMessage {
   messageId: string;
   text: string;
   attachmentsMeta?: NonNullable<SyncedConversationMessagePayload['attachmentsMeta']>;
+  referencedPeers?: ReferencedPeerSnapshot[];
+  peerOrigin?: PeerOriginMetadata;
 }
 
 export interface ActiveStandaloneRunEntry {
   agentId: string;
   text: string;
   deferredUsers?: DeferredStandaloneUserMessage[];
+  lastPeerHandoff?: PeerHandoffMetadata;
 }
 
 export interface ObserverSyncScope {
@@ -136,13 +142,15 @@ export function observeLocalStandaloneConversationEvent(
   }
 
   if (payload.type === 'message.user') {
-    if (payload.source === 'wakeup' || payload.localFailedRollback === true || isInternalSystemUserPromptText(payload.text)) return;
+    if ((payload.source === 'wakeup' && !payload.peerOrigin) || payload.localFailedRollback === true || isInternalSystemUserPromptText(payload.text)) return;
     const agent = ctx.orchestrator.store.getAgent(envelope.agentId);
     if (!agent) return;
     const attachmentsMeta: NonNullable<SyncedConversationMessagePayload['attachmentsMeta']> = [
       ...(payload.attachments ?? []).map((img) => ({ id: img.id ?? randomUUID(), ...(img.fileName ? { fileName: img.fileName } : {}), mimeType: img.mimeType })),
       ...(payload.fileAttachments ?? []).map((file) => ({ id: file.id ?? randomUUID(), fileName: file.fileName, ...(file.mimeType ? { mimeType: file.mimeType } : {}) }))
     ];
+    const referencedPeers = payload.referencedPeers?.length ? payload.referencedPeers.map((p) => ({ ...p })) : undefined;
+    const peerOrigin = payload.peerOrigin ? { ...payload.peerOrigin } : undefined;
 
     // P0-2: Defer mid-run `message.user` (initial active run prompt or ACP/Native `inbox-steerer`
     // interjection) until `run.finished` after all `tool_result`s persist, so incomplete DB state
@@ -165,7 +173,9 @@ export function observeLocalStandaloneConversationEvent(
         targetEntry.deferredUsers.push({
           messageId: payload.messageId,
           text: payload.text,
-          ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {})
+          ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {}),
+          ...(referencedPeers !== undefined ? { referencedPeers } : {}),
+          ...(peerOrigin !== undefined ? { peerOrigin } : {})
         });
       }
       return;
@@ -194,7 +204,9 @@ export function observeLocalStandaloneConversationEvent(
         const userSyncPayload: SyncedConversationMessagePayload = {
           messageId: payload.messageId, conversationId: freshAgent.agentId, role: 'user',
           text: safeText, modelId: freshAgent.modelId, calibratedTsMs: ts, sourceDeviceId: deviceId,
-          ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {})
+          ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {}),
+          ...(referencedPeers !== undefined ? { referencedPeers } : {}),
+          ...(peerOrigin !== undefined ? { peerOrigin } : {})
         };
         stageConversationEvent(ctx.stateStore, ctx.outbox, {
           eventId: payload.messageId, conversationId: freshAgent.agentId,
@@ -203,6 +215,13 @@ export function observeLocalStandaloneConversationEvent(
         ctx.flushRealtimeOutboxIfUnlocked();
       })
       .catch(() => undefined);
+    return;
+  }
+
+  if (payload.type === 'tool.finished' && payload.peerHandoff) {
+    const current = ctx.activeStandaloneRunText.get(envelope.runId);
+    if (current) current.lastPeerHandoff = { ...payload.peerHandoff };
+    else ctx.activeStandaloneRunText.set(envelope.runId, { agentId: envelope.agentId, text: '', lastPeerHandoff: { ...payload.peerHandoff } });
     return;
   }
 
@@ -303,24 +322,40 @@ export function observeLocalStandaloneConversationEvent(
           const persistedMessageIds = new Set(strippedRunMessages.map((m) => m.messageId));
           const toStageUsers = strippedRunMessages
             .filter((m) => m.role === 'user' && !ctx.stateStore.hasAppliedEventId(m.messageId))
-            .map((m) => ({
-              messageId: m.messageId, text: m.text,
-              ...(deferredById.get(m.messageId)?.attachmentsMeta ? { attachmentsMeta: deferredById.get(m.messageId)!.attachmentsMeta } : {})
-            }));
+            .map((m) => {
+              const def = deferredById.get(m.messageId);
+              const refs = m.referencedPeers ?? def?.referencedPeers;
+              const origin = m.peerOrigin ?? def?.peerOrigin;
+              return {
+                messageId: m.messageId, text: m.text,
+                ...(def?.attachmentsMeta ? { attachmentsMeta: def.attachmentsMeta } : {}),
+                ...(refs?.length ? { referencedPeers: refs } : {}),
+                ...(origin !== undefined ? { peerOrigin: origin } : {})
+              };
+            });
           if (!supersededByNewerRun) {
             for (const deferred of deferredUsers) {
               if (!persistedMessageIds.has(deferred.messageId) && !ctx.stateStore.hasAppliedEventId(deferred.messageId)) {
                 const safeText = sanitizeStandaloneUserTextForCloud(deferred.text, allWithMeta.map((e) => e.message), clearance);
-                toStageUsers.push({ messageId: deferred.messageId, text: safeText, ...(deferred.attachmentsMeta ? { attachmentsMeta: deferred.attachmentsMeta } : {}) });
+                toStageUsers.push({
+                  messageId: deferred.messageId, text: safeText,
+                  ...(deferred.attachmentsMeta ? { attachmentsMeta: deferred.attachmentsMeta } : {}),
+                  ...(deferred.referencedPeers ? { referencedPeers: deferred.referencedPeers } : {}),
+                  ...(deferred.peerOrigin ? { peerOrigin: deferred.peerOrigin } : {})
+                });
               }
             }
           }
+          const runPeerHandoff = mergedTracked?.lastPeerHandoff;
           const strippedRunAssistants = strippedRunMessages.filter((m) => m.role === 'assistant');
           const toStageAssistants = strippedRunAssistants.length > 0
-            ? strippedRunAssistants.map((m) => ({
+            ? strippedRunAssistants.map((m, idx) => ({
                 messageId: m.messageId, text: m.text,
                 originEngineType: m.originEngineType ?? freshAgent.engineType, originModelId: m.originModelId ?? freshAgent.modelId,
-                ...(m.handoffSummary !== undefined ? { handoffSummary: m.handoffSummary } : {})
+                ...(m.handoffSummary !== undefined ? { handoffSummary: m.handoffSummary } : {}),
+                ...(idx === strippedRunAssistants.length - 1 && runPeerHandoff !== undefined
+                  ? { peerHandoff: runPeerHandoff }
+                  : {})
               }))
             : !supersededByNewerRun && mergedTracked?.text.trim()
               ? [{
@@ -328,7 +363,8 @@ export function observeLocalStandaloneConversationEvent(
                   text: audit.highestTaintedTier !== undefined
                     ? `[REDACTED: requires "${audit.highestTaintedTier}" clearance]`
                     : sanitizeStandaloneUserTextForCloud(mergedTracked.text.trim(), [], clearance),
-                  originEngineType: freshAgent.engineType, originModelId: freshAgent.modelId
+                  originEngineType: freshAgent.engineType, originModelId: freshAgent.modelId,
+                  ...(runPeerHandoff !== undefined ? { peerHandoff: runPeerHandoff } : {})
                 }]
               : [];
 
@@ -344,7 +380,9 @@ export function observeLocalStandaloneConversationEvent(
               const userSyncPayload: SyncedConversationMessagePayload = {
                 messageId: item.messageId, conversationId: freshAgent.agentId, role: 'user',
                 text: item.text, modelId: freshAgent.modelId, calibratedTsMs: eventTs, sourceDeviceId: deviceId,
-                ...(item.attachmentsMeta ? { attachmentsMeta: item.attachmentsMeta } : {})
+                ...(item.attachmentsMeta ? { attachmentsMeta: item.attachmentsMeta } : {}),
+                ...(item.referencedPeers ? { referencedPeers: item.referencedPeers } : {}),
+                ...(item.peerOrigin ? { peerOrigin: item.peerOrigin } : {})
               };
               stageConversationEvent(ctx.stateStore, ctx.outbox, {
                 eventId: item.messageId, conversationId: freshAgent.agentId, eventType: 'message.user',
@@ -357,6 +395,7 @@ export function observeLocalStandaloneConversationEvent(
                 messageId: item.messageId, conversationId: freshAgent.agentId, role: 'assistant',
                 text: item.text, modelId: item.originModelId, originEngineType: item.originEngineType, originModelId: item.originModelId,
                 ...('handoffSummary' in item && item.handoffSummary !== undefined ? { handoffSummary: item.handoffSummary } : {}),
+                ...('peerHandoff' in item && item.peerHandoff !== undefined ? { peerHandoff: item.peerHandoff } : {}),
                 calibratedTsMs: eventTs, sourceDeviceId: deviceId
               };
               stageConversationEvent(ctx.stateStore, ctx.outbox, {

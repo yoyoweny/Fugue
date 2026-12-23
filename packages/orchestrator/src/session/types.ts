@@ -20,6 +20,8 @@ import type {
   AgentLifecycleState,
   BridgeRuntimeCapabilities,
   CanonicalMessage,
+  ChatFileAttachment,
+  ChatImageAttachment,
   CrossEngineHandoffMode,
   EventEnvelope,
   ExecutionMode,
@@ -35,6 +37,7 @@ import type {
   ProviderDialect,
   ProviderFamily,
   ReasoningEffortLevel,
+  ReferencedPeerSnapshot,
   SandboxedTool,
   SessionSendRpcParams,
   Tier0AnchorStore,
@@ -239,6 +242,7 @@ export interface LaunchRunParams extends SessionSendRpcParams {
   userMessageSource?: 'user' | 'wakeup' | 'system';
   suppressUserMessageEvent?: boolean;
   peerOrigin?: PeerOriginMetadata;
+  referencedPeers?: ReferencedPeerSnapshot[];
 }
 
 export interface RunContext {
@@ -252,6 +256,7 @@ export interface RunContext {
   userMessageSource: 'user' | 'wakeup' | 'system';
   suppressUserMessageEvent: boolean;
   peerOrigin?: PeerOriginMetadata;
+  referencedPeers?: ReferencedPeerSnapshot[];
   userMessageRecorded: boolean;
   priorCanonicalMessages: CanonicalMessage[];
   prePersistedUserMessageId?: string;
@@ -295,6 +300,10 @@ export interface PendingSteeringOptions {
   executionMode?: ExecutionMode;
   swarmMode?: boolean;
   clientMessageId?: string;
+  attachments?: ChatImageAttachment[];
+  fileAttachments?: ChatFileAttachment[];
+  referencedPeerAgentIds?: string[];
+  suppressUserMessageEvent?: boolean;
 }
 
 export interface AgentSessionState {

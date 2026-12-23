@@ -53,6 +53,7 @@ export function App() {
     anyDialogOpen: shell.anyDialogOpen,
     settingsDialogOpen: shell.settingsDialogOpen,
     projectDialogOpen: shell.projectDialogOpen,
+    accountSyncDialogOpen: shell.accountSyncDialogOpen,
     hasSettingsProject: Boolean(shell.settingsProject),
     hasActiveCitation: Boolean(chrome.activeCitation),
     mainRef,
@@ -170,9 +171,13 @@ export function App() {
         onOpenUpdateSettings={() => shell.openSettings('general')}
         cloudStatus={chrome.cloudStatus}
         dismissedRelayDeviceIds={chrome.dismissedRelayDeviceIds}
-        onTakeOverRemoteDevice={() => {
-          void store.syncCloudNow().catch(() => undefined);
-          shell.openAccountSync();
+        onTakeOverRemoteDevice={(device) => {
+          void store
+            .takeOverRemoteDevice(device)
+            .then((taken) => {
+              if (!taken) shell.openAccountSync();
+            })
+            .catch(() => shell.openAccountSync());
         }}
         onDismissRelayDevice={(deviceId) => store.dismissRelayDevice(deviceId)}
         onOpenAccountSync={shell.openAccountSync}

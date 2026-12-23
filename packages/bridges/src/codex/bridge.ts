@@ -5,6 +5,7 @@ import {
   type EventEnvelope
 } from '@fugue/protocol';
 import { applyCrossEngineHandoffToPrompt } from '../acp/presets-registry.js';
+import { discoverAcpBinary } from '../acp/binary-discovery.js';
 import {
   BridgeEventSequencer,
   classifyBridgeFailureReason,
@@ -14,6 +15,7 @@ import {
   sanitizeBridgeChildEnv,
   truncatePreview
 } from '../bridge-utils.js';
+import { spawnBridgeProcess } from '../win32-spawn.js';
 import type {
   AcpBridgeDiscoveredMetadata,
   BridgeDispatchParams,
@@ -75,18 +77,27 @@ export class CodexBridge implements ExternalRuntimeBridge {
   private readonly availabilityTimeoutMs: number;
   private readonly extraEnv: Record<string, string>;
   private readonly spawnImpl: SpawnLike;
+  private readonly platform: NodeJS.Platform;
   private readonly availabilityCheck?: () => Promise<boolean>;
   private readonly killProcessGroupImpl: ProcessGroupKiller;
   private quotaExhausted = false;
 
   constructor(options: CodexBridgeOptions = {}) {
     this.extraEnv = options.env ? { ...options.env } : {};
-    this.binaryPath = resolveCodexBinaryPath({
+    this.platform = options.platform ?? process.platform;
+    const resolvedEnv = { ...process.env, ...this.extraEnv };
+    let resolvedBinary = resolveCodexBinaryPath({
       binaryPath: options.binaryPath,
-      env: { ...process.env, ...this.extraEnv },
-      platform: options.platform,
+      env: resolvedEnv,
+      platform: this.platform,
       existsSyncImpl: options.existsSyncImpl
     });
+    if (!options.spawnImpl && this.platform === 'win32' && resolvedBinary === 'codex') {
+      resolvedBinary =
+        discoverAcpBinary(resolvedBinary, { env: resolvedEnv, platform: this.platform }) ??
+        resolvedBinary;
+    }
+    this.binaryPath = resolvedBinary;
     const rawConfiguredModel = options.model?.trim();
     this.hasExplicitModel = Boolean(rawConfiguredModel && !isCodexGenericModelAlias(rawConfiguredModel));
     this.model = this.hasExplicitModel ? rawConfiguredModel! : DEFAULT_CODEX_MODEL;
@@ -154,7 +165,8 @@ export class CodexBridge implements ExternalRuntimeBridge {
       env: this.buildEnv(),
       timeoutMs: this.availabilityTimeoutMs,
       spawnImpl: this.spawnImpl,
-      killProcessGroupImpl: this.killProcessGroupImpl
+      killProcessGroupImpl: this.killProcessGroupImpl,
+      platform: this.platform
     });
   }
 
@@ -236,7 +248,7 @@ export class CodexBridge implements ExternalRuntimeBridge {
       return;
     }
 
-    const isWindows = process.platform === 'win32';
+    const isWindows = this.platform === 'win32';
     const spawnArgs = this.buildSpawnArgs(params, effectiveModel);
     const spawnOptions: SpawnOptions = {
       cwd: params.workspaceRoot,
@@ -248,7 +260,13 @@ export class CodexBridge implements ExternalRuntimeBridge {
 
     let child: ChildProcess;
     try {
-      child = this.spawnImpl(this.binaryPath, spawnArgs, spawnOptions);
+      child = spawnBridgeProcess(
+        this.spawnImpl,
+        this.binaryPath,
+        spawnArgs,
+        spawnOptions,
+        this.platform
+      );
     } catch (err) {
       const { formattedError } = this.classifyAndTrackFailure(
         `Failed to spawn Codex CLI (${this.binaryPath}): ${formatErrorMessage(err)}`

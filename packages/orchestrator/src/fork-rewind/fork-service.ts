@@ -249,6 +249,7 @@ export async function executeForkAgent(
       displayName,
       engineType: source.engineType,
       modelId: source.modelId,
+      ...(source.providerId !== undefined ? { providerId: source.providerId } : {}),
       isolationMode: targetIsolationMode,
       ...(baseBranch !== undefined ? { baseBranch } : {}),
       ...(worktreePath !== undefined ? { worktreePath } : {}),
@@ -274,17 +275,24 @@ export async function executeForkAgent(
     throw err;
   }
 
-  const clonedMessages: CanonicalMessage[] = stored.slice(0, sliceEnd).map((entry, idx) => ({
-    ...structuredClone(entry.message),
-    id: `fork_${forkTag}_${idx}_${entry.message.role}`
-  }));
+  const clonedMessages: CanonicalMessage[] = stored.slice(0, sliceEnd).map((entry, idx) => {
+    const cloned = structuredClone(entry.message);
+    const turnTag = Number.isFinite(cloned.turnIndex) && cloned.turnIndex > 0 ? cloned.turnIndex : idx + 1;
+    const resolvedModelId = cloned.originModelId ?? (cloned.role === 'assistant' ? entry.modelId : undefined);
+    const resolvedEngine = cloned.originEngineType ?? entry.originEngineType;
+    return {
+      ...cloned,
+      id: `fork_${forkTag}_t${turnTag}_msg_${cloned.role}_${idx}`,
+      ...(resolvedModelId !== undefined ? { originModelId: resolvedModelId } : {}),
+      ...(resolvedEngine !== undefined ? { originEngineType: resolvedEngine } : {})
+    };
+  });
 
   if (clonedMessages.length > 0) {
     orchestrator.store.replaceAgentMessages({
       projectId: forked.projectId,
       agentId: forked.agentId,
       messages: clonedMessages,
-      runId: `fork_${forkTag}`,
       modelId: forked.modelId
     });
   }

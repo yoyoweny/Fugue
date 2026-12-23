@@ -219,4 +219,7 @@ export interface MobileChatStrings {
   peerHandoffSentHeading: string;
   peerHandoffReplyHeading: string;
   peerOriginFrom: (name: string, engine: string) => string;
+  retryBackToPreviousVersion: (versionNumber: number, total: number) => string;
+  retryRetryAgain: string;
+  retryCancelledNotice: string;
 }

@@ -1,5 +1,6 @@
-import { FileText, FolderSimple, Robot } from '@phosphor-icons/react';
+import { FileText, FolderSimple } from '@phosphor-icons/react';
 import type { EffectiveLocale, Messages } from '../../../i18n';
+import { EngineBrandIcon } from '../../ui/EngineBrandIcon';
 import type { SlashCommandItem } from './constants';
 import type { UnifiedMentionCandidate } from './mentions';
 
@@ -59,7 +60,11 @@ export function ComposerPopovers({
         }`}
       >
         {candidate.kind === 'agent' ? (
-          <Robot size={14} weight="regular" className="shrink-0 text-[var(--accent-ink)]" aria-hidden="true" />
+          <EngineBrandIcon
+            engine={candidate.engineType}
+            size={14}
+            className="shrink-0 text-[var(--accent-ink)]"
+          />
         ) : candidate.entry.type === 'directory' ? (
           <FolderSimple size={14} weight="regular" className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
         ) : (

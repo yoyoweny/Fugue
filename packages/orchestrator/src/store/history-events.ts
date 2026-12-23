@@ -221,6 +221,9 @@ export function appendTrailingFailedOrAbortedRun(
       ...(latestUserPayload.fileAttachments && latestUserPayload.fileAttachments.length > 0
         ? { fileAttachments: latestUserPayload.fileAttachments.map((f) => ({ ...f })) }
         : {}),
+      ...(latestUserPayload.referencedPeers && latestUserPayload.referencedPeers.length > 0
+        ? { referencedPeers: latestUserPayload.referencedPeers.map((p) => ({ ...p })) }
+        : {}),
       ...(latestUserPayload.peerOrigin !== undefined
         ? {
             peerOrigin: { ...latestUserPayload.peerOrigin },

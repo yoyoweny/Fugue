@@ -17,6 +17,8 @@ export interface UseComposerChipsParams {
   composerKey: string;
   activeAgentId?: string;
   allAgents: readonly AgentInstanceSummary[];
+  persistedChipsByKey?: Readonly<Record<string, ComposerChipState>>;
+  onPersistChips?: (composerKey: string, next: ComposerChipState | null) => void;
   onExpandSnippetIntoDraft: (text: string) => void;
 }
 
@@ -24,11 +26,25 @@ export function useComposerChips({
   composerKey,
   activeAgentId,
   allAgents,
+  persistedChipsByKey,
+  onPersistChips,
   onExpandSnippetIntoDraft
 }: UseComposerChipsParams) {
-  const [chipsByKey, setChipsByKey] = useState<Record<string, ComposerChipState>>({});
+  const [chipsByKey, setChipsByKey] = useState<Record<string, ComposerChipState>>(() => ({
+    ...(persistedChipsByKey ?? {})
+  }));
   const [highlightedPeerId, setHighlightedPeerId] = useState<string | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!persistedChipsByKey) return;
+    const persisted = ownRecordGet(persistedChipsByKey, composerKey);
+    if (persisted && !Object.hasOwn(chipsByKey, composerKey)) {
+      setChipsByKey((prev) =>
+        Object.hasOwn(prev, composerKey) ? prev : withOwnRecordValue(prev, composerKey, persisted)
+      );
+    }
+  }, [chipsByKey, composerKey, persistedChipsByKey]);
 
   useEffect(() => {
     return () => {
@@ -48,18 +64,19 @@ export function useComposerChips({
         const current = ownRecordGet(prev, targetKey) ?? EMPTY_COMPOSER_CHIPS;
         const next = updater(current);
         if (next === current) return prev;
-        if (
+        const isEmpty =
           next.peers.length === 0 &&
           next.filePaths.length === 0 &&
           next.pastedSnippets.length === 0 &&
-          next.quotes.length === 0
-        ) {
+          next.quotes.length === 0;
+        onPersistChips?.(targetKey, isEmpty ? null : next);
+        if (isEmpty) {
           return omitRecordKey(prev, targetKey);
         }
         return withOwnRecordValue(prev, targetKey, next);
       });
     },
-    []
+    [onPersistChips]
   );
 
   const pulsePeerHighlight = useCallback((agentId: string) => {
@@ -132,7 +149,7 @@ export function useComposerChips({
 
   const addFilePathChip = useCallback(
     (file: WorkspaceFileDragPayload, targetKey = composerKey) => {
-      const cleanPath = file.path.trim().replace(/^@+/, '');
+      const cleanPath = file.path.trim().replace(/^@+/, '').replace(/\\/g, '/');
       if (!cleanPath) return;
       updateChipsForKey(targetKey, (prev) => {
         if (prev.filePaths.some((f) => f.path === cleanPath)) {
@@ -244,9 +261,13 @@ export function useComposerChips({
     }
   }, [removeFilePathChip, removePastedSnippet, removePeerChip, removeQuoteChip]);
 
-  const clearChipsForKey = useCallback((targetKey: string) => {
-    setChipsByKey((prev) => omitRecordKey(prev, targetKey));
-  }, []);
+  const clearChipsForKey = useCallback(
+    (targetKey: string) => {
+      onPersistChips?.(targetKey, null);
+      setChipsByKey((prev) => omitRecordKey(prev, targetKey));
+    },
+    [onPersistChips]
+  );
 
   return {
     chips,

@@ -115,6 +115,47 @@ export function hasAnyComposerChips(chips: ComposerChipState): boolean {
 }
 
 /**
+ * Formats quoted text as a Markdown blockquote while tracking fenced code blocks
+ * (` ``` ` or `~~~`) so unbalanced fences inside a quoted snippet are closed safely
+ * and never swallow the user's prose below.
+ */
+export function formatFenceAwareBlockquote(text: string): string {
+  const normalized = text.replace(/\r\n/g, '\n').trim();
+  if (!normalized) {
+    return '';
+  }
+  const lines = normalized.split('\n');
+  let openFenceChar: '`' | '~' | null = null;
+  let openFenceLen = 0;
+
+  for (const line of lines) {
+    const trimmedStart = line.trimStart();
+    if (!openFenceChar) {
+      const openMatch = /^(`{3,}|~{3,})/.exec(trimmedStart);
+      if (openMatch) {
+        const marker = openMatch[1]!;
+        openFenceChar = marker[0] as '`' | '~';
+        openFenceLen = marker.length;
+      }
+    } else {
+      const closeMatch =
+        openFenceChar === '`'
+          ? /^(`{3,})\s*$/.exec(trimmedStart)
+          : /^(~{3,})\s*$/.exec(trimmedStart);
+      if (closeMatch && closeMatch[1]!.length >= openFenceLen) {
+        openFenceChar = null;
+        openFenceLen = 0;
+      }
+    }
+  }
+
+  const safeLines = openFenceChar
+    ? [...lines, openFenceChar.repeat(Math.max(3, openFenceLen))]
+    : lines;
+  return safeLines.map((line) => (line.length > 0 ? `> ${line}` : '>')).join('\n');
+}
+
+/**
  * Formats draft text + structured chips into a clean prompt string & referenced peer ID list
  * without losing any quote, workspace path, or collapsed large paste content.
  */
@@ -125,18 +166,14 @@ export function assemblePromptWithChips(
   const parts: string[] = [];
 
   for (const quote of chips.quotes) {
-    const clean = quote.text.trim();
-    if (!clean) continue;
-    const quotedLines = clean
-      .split('\n')
-      .map((line) => `> ${line}`)
-      .join('\n');
+    const quotedLines = formatFenceAwareBlockquote(quote.text);
+    if (!quotedLines) continue;
     parts.push(quotedLines);
   }
 
   if (chips.filePaths.length > 0) {
     const refs = chips.filePaths
-      .map((item) => `@${item.path.trim()}`)
+      .map((item) => `@${item.path.trim().replace(/\\/g, '/')}`)
       .filter((ref) => ref.length > 1);
     if (refs.length > 0) {
       parts.push(refs.join(' '));
@@ -159,12 +196,6 @@ export function assemblePromptWithChips(
     new Set(chips.peers.map((peer) => peer.agentId.trim()).filter(Boolean))
   );
 
-  // If user dragged peer(s) and wrote a message (or only dragged peers without extra text),
-  // keep explicit peer context cleanly referenced.
-  let promptText = parts.join('\n\n').trim();
-  if (promptText.length === 0 && chips.peers.length > 0) {
-    promptText = chips.peers.map((p) => `@${p.displayName}`).join(' ');
-  }
-
+  const promptText = parts.join('\n\n').trim();
   return { promptText, referencedPeerAgentIds };
 }

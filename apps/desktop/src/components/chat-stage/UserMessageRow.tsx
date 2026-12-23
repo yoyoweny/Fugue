@@ -1,4 +1,9 @@
 import { ArrowLeft, ArrowUUpLeft, Check, Copy, FileText } from '@phosphor-icons/react';
+import {
+  resolveEnginePeerCollabCapability,
+  type AgentEngineType,
+  type AgentInstanceSummary
+} from '@fugue/protocol';
 import type { EffectiveLocale, Messages } from '../../i18n';
 import type { ChatTurnMessage } from '../../state/workbench-types';
 import { formatEngineShortLabel } from '../chat/composer/composer-chips-types';
@@ -10,6 +15,8 @@ export interface UserMessageRowProps {
   locale?: EffectiveLocale;
   m: Messages;
   userTurnIndex?: number;
+  activeAgentEngineType?: AgentEngineType;
+  allAgents?: readonly AgentInstanceSummary[];
   settledClass: string;
   timeLabel: string;
   copied: boolean;
@@ -27,6 +34,8 @@ export function UserMessageRow({
   locale = 'en',
   m,
   userTurnIndex,
+  activeAgentEngineType,
+  allAgents,
   settledClass,
   timeLabel,
   copied,
@@ -42,6 +51,17 @@ export function UserMessageRow({
   const richUserContent = hasRichMarkdownOrMath(msg.text);
   const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
   const hasFileAttachments = Boolean(msg.fileAttachments && msg.fileAttachments.length > 0);
+  const referencedPeers = msg.referencedPeers ?? [];
+  const hasReferencedPeers = referencedPeers.length > 0;
+  const activeEngineCap = activeAgentEngineType
+    ? resolveEnginePeerCollabCapability(activeAgentEngineType)
+    : undefined;
+  const trimmedText = msg.text.trim();
+  const isPeerOnlyDuplicateText =
+    hasReferencedPeers &&
+    (trimmedText.length === 0 ||
+      trimmedText === referencedPeers.map((peer) => `@${peer.displayName}`).join(' ').trim());
+  const showTextBubble = trimmedText.length > 0 && !isPeerOnlyDuplicateText;
   const copyLabel = copied ? m.chat.copiedMessage : m.chat.copyMessage;
 
   if (msg.peerOrigin) {
@@ -144,7 +164,64 @@ export function UserMessageRow({
         </div>
       )}
 
-      {msg.text.length > 0 && (
+      {hasReferencedPeers && (
+        <div
+          data-testid="user-msg-referenced-peers"
+          className="mb-1.5 flex max-w-[85%] flex-wrap justify-end gap-1.5"
+        >
+          {referencedPeers.map((peer) => {
+            const livePeer = allAgents?.find((a) => a.agentId === peer.agentId);
+            const isReadOnly =
+              activeEngineCap === 'context_only' ||
+              livePeer?.peerCollabCapability === 'context_only';
+            const canJump = Boolean(onJumpToPeerAgent) && (!allAgents || Boolean(livePeer));
+            const pillContent = (
+              <>
+                <EngineBrandIcon
+                  engine={peer.engineType}
+                  size={12}
+                  className={`shrink-0 ${
+                    isReadOnly ? 'text-[var(--ink-secondary)]' : 'text-[var(--accent-ink)]'
+                  }`}
+                />
+                <span className="truncate font-medium">@{peer.displayName}</span>
+                {isReadOnly && (
+                  <span className="shrink-0 text-[10.5px] text-[var(--ink-muted)]">
+                    {zh ? '只读' : 'Read-only'}
+                  </span>
+                )}
+              </>
+            );
+            const basePillClass =
+              'inline-flex h-6 max-w-[220px] items-center gap-1.5 rounded-full bg-[var(--surface-rail)] px-[9px] text-[12px] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)]';
+            return canJump ? (
+              <button
+                key={peer.agentId}
+                type="button"
+                data-testid={`user-msg-peer-chip-${peer.agentId}`}
+                data-collab-capability={isReadOnly ? 'context_only' : 'bidirectional'}
+                title={`@${peer.displayName}`}
+                onClick={() => onJumpToPeerAgent?.(peer.agentId)}
+                className={`${basePillClass} hover:bg-[var(--surface-hover)] transition-colors cursor-pointer`}
+              >
+                {pillContent}
+              </button>
+            ) : (
+              <span
+                key={peer.agentId}
+                data-testid={`user-msg-peer-chip-${peer.agentId}`}
+                data-collab-capability={isReadOnly ? 'context_only' : 'bidirectional'}
+                title={`@${peer.displayName}`}
+                className={`${basePillClass} opacity-65`}
+              >
+                {pillContent}
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      {showTextBubble && (
         <article
           data-testid="user-message-bubble"
           className={`${
@@ -172,7 +249,7 @@ export function UserMessageRow({
         <span className="mr-0.5 text-[11.5px] tabular-nums text-[var(--ink-muted)]">
           {timeLabel}
         </span>
-        {msg.text.length > 0 && (
+        {showTextBubble && (
           <button
             type="button"
             aria-label={copyLabel}

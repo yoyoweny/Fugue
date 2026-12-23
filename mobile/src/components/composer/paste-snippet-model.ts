@@ -64,8 +64,7 @@ export function detectLargePasteChange(
   prevDraft: string,
   nextDraft: string
 ): { collapsedSnippet: PastedTextSnippet; remainingDraft: string } | null {
-  const deltaLen = nextDraft.length - prevDraft.length;
-  if (deltaLen < PASTE_DELTA_DETECT_THRESHOLD) return null;
+  if (nextDraft.length <= prevDraft.length) return null;
 
   let prefixLen = 0;
   const maxPrefix = Math.min(prevDraft.length, nextDraft.length);
@@ -84,6 +83,12 @@ export function detectLargePasteChange(
   }
 
   const inserted = nextDraft.slice(prefixLen, nextDraft.length - suffixLen);
+  if (
+    inserted.length < PASTE_DELTA_DETECT_THRESHOLD &&
+    countLinesInText(inserted) <= LARGE_PASTE_LINE_THRESHOLD
+  ) {
+    return null;
+  }
   if (!shouldCollapsePastedText(inserted)) return null;
 
   const remainingDraft = prevDraft.slice(0, prefixLen) + prevDraft.slice(prevDraft.length - suffixLen);

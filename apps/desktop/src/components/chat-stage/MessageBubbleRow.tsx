@@ -3,6 +3,7 @@ import { Check, Copy, GitFork } from '@phosphor-icons/react';
 import type {
   AcpAgentDescriptor,
   AgentEngineType,
+  AgentInstanceSummary,
   ProviderModelConfigItem
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../i18n';
@@ -31,6 +32,8 @@ export interface MessageBubbleRowProps {
   userTurnIndex?: number;
   assistantModelLabel: string;
   assistantEngineType?: AgentEngineType;
+  activeAgentEngineType?: AgentEngineType;
+  allAgents?: readonly AgentInstanceSummary[];
   showAttributionHeader?: boolean;
   isLatestAssistant: boolean;
   isActivelyThinking: boolean;
@@ -54,7 +57,8 @@ export interface MessageBubbleRowProps {
   onRetryWithEngine?: (
     assistantMessageId: string,
     targetEngineType: AgentEngineType,
-    targetModelId: string
+    targetModelId: string,
+    targetProviderId?: string
   ) => void;
   onSelectTurnVersion?: (versionKey: string, nextIndex: number) => void;
   onForkFromMessage: (
@@ -71,6 +75,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
     userTurnIndex,
     assistantModelLabel,
     assistantEngineType,
+    activeAgentEngineType,
+    allAgents,
     showAttributionHeader = true,
     isLatestAssistant,
     isActivelyThinking,
@@ -154,6 +160,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
         locale={locale}
         m={m}
         userTurnIndex={userTurnIndex}
+        activeAgentEngineType={activeAgentEngineType}
+        allAgents={allAgents}
         settledClass={settledClass}
         timeLabel={timeLabel}
         copied={copied}
@@ -182,6 +190,17 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
       ? msg.peerHandoff
       : undefined;
 
+  const zh = locale === 'zh-CN';
+  const showRetryFailedBar = Boolean(
+    !activeSnapshot &&
+      !msg.streaming &&
+      msg.errorDetail &&
+      displayedText.length === 0 &&
+      versionGroup &&
+      versionKey &&
+      versionGroup.versions.length > 0
+  );
+  const showRetryCancelNote = Boolean(!activeSnapshot && !msg.streaming && msg.retryCancelNote);
   const assistantCopyLabel = copied ? m.chat.copiedMessage : m.chat.copyMessage;
 
   return (
@@ -265,6 +284,47 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
         <ResolvedChoicesStrip locale={locale} choices={resolvedChoices} />
       )}
 
+      {showRetryFailedBar && versionGroup && versionKey && (
+        <div
+          role="alert"
+          data-testid="retry-failed-recovery-bar"
+          className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--surface-rail)] px-3 py-2 text-[12.5px] ring-1 ring-inset ring-[var(--edge-whisper)]"
+        >
+          <span className="min-w-0 flex-1 truncate text-[var(--tone-rose)]">
+            {msg.errorDetail}
+          </span>
+          {onSelectTurnVersion && (
+            <button
+              type="button"
+              data-testid="retry-back-to-prev-btn"
+              onClick={() => onSelectTurnVersion(versionKey, 0)}
+              className="shrink-0 rounded-md bg-[var(--surface-field)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+            >
+              {zh
+                ? `回到原回复 (1/${versionGroup.versions.length + 1})`
+                : `Back to reply (1/${versionGroup.versions.length + 1})`}
+            </button>
+          )}
+          {onRetryWithEngine && msg.retryFailedTarget && (
+            <button
+              type="button"
+              data-testid="retry-again-btn"
+              onClick={() =>
+                onRetryWithEngine(
+                  msg.id,
+                  msg.retryFailedTarget!.engineType,
+                  msg.retryFailedTarget!.modelId,
+                  msg.retryFailedTarget!.providerId
+                )
+              }
+              className="shrink-0 rounded-md px-2 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
+            >
+              {zh ? '重试' : 'Retry'}
+            </button>
+          )}
+        </div>
+      )}
+
       {displayedText.length > 0 && (
         <div
           data-assistant-selectable-body="true"
@@ -280,6 +340,16 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
             copyLabel={m.common.copy}
             copiedLabel={m.common.copied}
           />
+        </div>
+      )}
+
+      {showRetryCancelNote && (
+        <div
+          role="status"
+          data-testid="retry-cancel-note"
+          className="text-[11.5px] text-[var(--ink-muted)] select-none"
+        >
+          {zh ? '已取消重试，已保留原回复' : 'Retry canceled · kept previous reply'}
         </div>
       )}
 
@@ -317,8 +387,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
               currentModelId={msg.modelId}
               versionGroup={versionGroup}
               versionKey={versionKey}
-              onRetryWithEngine={(engineType, modelId) =>
-                onRetryWithEngine(msg.id, engineType, modelId)
+              onRetryWithEngine={(engineType, modelId, providerId) =>
+                onRetryWithEngine(msg.id, engineType, modelId, providerId)
               }
               onSelectTurnVersion={onSelectTurnVersion}
             />

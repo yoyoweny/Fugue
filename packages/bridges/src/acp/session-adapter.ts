@@ -1,4 +1,5 @@
 import type {
+  AcpContentBlock,
   AcpFsReadTextFileParams,
   AcpFsWriteTextFileParams,
   AcpPermissionRequestParams,
@@ -300,6 +301,21 @@ export async function* streamAcpInitializedSession(options: {
         resolved.effectiveHandoff
       );
 
+      const promptBlocks: AcpContentBlock[] = [{ type: 'text', text: effectivePrompt }];
+      const supportsAcpImages =
+        entry.transport.initializeResult.agentCapabilities?.promptCapabilities?.image === true;
+      if (supportsAcpImages && params.attachments && params.attachments.length > 0) {
+        for (const attachment of params.attachments) {
+          if (attachment.mimeType && attachment.dataBase64) {
+            promptBlocks.push({
+              type: 'image',
+              mimeType: attachment.mimeType,
+              data: attachment.dataBase64
+            });
+          }
+        }
+      }
+
       notifyAcpSessionSnapshot(entry, params, { promptDispatched: true, warm: true }, onDiscoveredMetadata);
       promptActive = true;
       promptInFlight = true;
@@ -307,7 +323,7 @@ export async function* streamAcpInitializedSession(options: {
         'session/prompt',
         {
           sessionId: activeSessionId,
-          prompt: [{ type: 'text', text: effectivePrompt }]
+          prompt: promptBlocks
         },
         timeoutMs
       );

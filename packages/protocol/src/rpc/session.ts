@@ -1,8 +1,10 @@
 import type { AcpSessionHandleState } from '../acp.js';
 import type {
   AgentEngineType,
+  AgentLifecycleState,
   PeerHandoffMetadata,
-  PeerOriginMetadata
+  PeerOriginMetadata,
+  ReferencedPeerSnapshot
 } from '../collaboration.js';
 import type { ContextProjectionTelemetry, RedactedRequestSnapshot } from '../events.js';
 import type {
@@ -91,6 +93,8 @@ export interface PersistedChatItem {
   peerHandoff?: PeerHandoffMetadata;
   /** Optional structured peer origin header metadata when this user message arrived from another agent. */
   peerOrigin?: PeerOriginMetadata;
+  /** Optional structured peer references explicitly attached or mentioned on this user turn. */
+  referencedPeers?: ReferencedPeerSnapshot[];
   errorDetail?: string;
   fallbackNotice?: {
     fromEngine: Exclude<AgentEngineType, 'native'>;
@@ -160,6 +164,10 @@ export interface SessionGetHistoryRpcResult {
   activePlan?: AgentPlanSnapshot;
   /** Optional live/persisted ACP handle state for the agent's active external engine. */
   acpHandleState?: AcpSessionHandleState;
+  /** Optional current agent lifecycle state for live remote polling accuracy. */
+  agentLifecycleState?: AgentLifecycleState;
+  /** True when the daemon currently has an active in-flight run for this agent. */
+  isRunning?: boolean;
 }
 
 export interface SessionSendRpcResult {

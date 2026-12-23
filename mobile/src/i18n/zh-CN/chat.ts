@@ -220,5 +220,8 @@ export const ZH_CN_CHAT: MobileChatStrings = {
   peerHandoffOpenLink: '↗ 查看对话',
   peerHandoffSentHeading: '发出委托',
   peerHandoffReplyHeading: '同伴回复',
-  peerOriginFrom: (name, engine) => `← 来自 ${name} (${engine})`
+  peerOriginFrom: (name, engine) => `← 来自 ${name} (${engine})`,
+  retryBackToPreviousVersion: (ver, total) => `回到原回复 (${ver}/${total})`,
+  retryRetryAgain: '重试',
+  retryCancelledNotice: '已取消重试，已保留原回复'
 };

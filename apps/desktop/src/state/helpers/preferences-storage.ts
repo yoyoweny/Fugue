@@ -11,6 +11,7 @@ import {
   type ReasoningEffortLevel
 } from '@fugue/protocol';
 import { RIGHT_PANEL_DEFAULT_WIDTH, clampRightPanelWidth } from '../workbench-tabs-state';
+import type { TurnVersionGroup, TurnVersionSnapshot } from '../workbench-types';
 
 export type ThemePreference = 'system' | 'dark' | 'light';
 export type LocalePreference = 'system' | 'zh-CN' | 'en';
@@ -24,7 +25,8 @@ export const STORAGE_KEYS = {
   autoDownloadUpdates: 'fugue.pref.autoDownloadUpdates',
   rightPanelWidth: 'fugue.pref.rightPanelWidth',
   pinnedAgentIds: 'fugue.pref.pinnedAgentIds',
-  anonymousDiagnosticsEnabled: 'fugue.pref.anonymousDiagnosticsEnabled'
+  anonymousDiagnosticsEnabled: 'fugue.pref.anonymousDiagnosticsEnabled',
+  turnVersionsByKey: 'fugue.turnVersionsByKey'
 } as const;
 
 export const VALID_THEMES: ReadonlySet<string> = new Set<ThemePreference>(['system', 'dark', 'light']);
@@ -272,6 +274,84 @@ export function readStoredPinnedAgentIds(): string[] {
   } catch {
     return [];
   }
+}
+
+const MAX_STORED_TURN_VERSION_GROUPS = 30;
+const MAX_STORED_VERSION_TEXT_CHARS = 24_000;
+
+export function readStoredTurnVersions(): Record<string, TurnVersionGroup> {
+  const storage = getSafeStorage();
+  if (!storage) {
+    return {};
+  }
+  try {
+    const raw = storage.getItem(STORAGE_KEYS.turnVersionsByKey);
+    if (!raw) {
+      return {};
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: Record<string, TurnVersionGroup> = {};
+    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (isUnsafeRecordKey(key) || typeof val !== 'object' || val === null) continue;
+      const rec = val as { versions?: unknown; activeIndex?: unknown };
+      if (!Array.isArray(rec.versions) || rec.versions.length === 0) continue;
+      const versions: TurnVersionSnapshot[] = [];
+      for (const item of rec.versions) {
+        if (typeof item !== 'object' || item === null) continue;
+        const snap = item as Partial<TurnVersionSnapshot>;
+        if (typeof snap.id !== 'string' || typeof snap.text !== 'string') continue;
+        versions.push({
+          id: snap.id,
+          text: snap.text,
+          ...(typeof snap.thinking === 'string' ? { thinking: snap.thinking } : {}),
+          ...(Array.isArray(snap.toolSteps) ? { toolSteps: snap.toolSteps } : {}),
+          ...(typeof snap.modelId === 'string' ? { modelId: snap.modelId } : {}),
+          ...(snap.originEngineType !== undefined ? { originEngineType: snap.originEngineType } : {}),
+          createdAt: typeof snap.createdAt === 'number' ? snap.createdAt : 0
+        });
+      }
+      if (versions.length === 0) continue;
+      const rawIdx =
+        typeof rec.activeIndex === 'number' && Number.isFinite(rec.activeIndex)
+          ? Math.trunc(rec.activeIndex)
+          : versions.length;
+      out[key] = {
+        versions,
+        activeIndex: Math.max(0, Math.min(versions.length, rawIdx))
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function writeStoredTurnVersions(groups: Readonly<Record<string, TurnVersionGroup>>): void {
+  const entries = Object.entries(groups).filter(
+    ([key, group]) => !isUnsafeRecordKey(key) && group.versions.length > 0
+  );
+  const trimmedEntries = entries.slice(-MAX_STORED_TURN_VERSION_GROUPS);
+  const compact: Record<string, TurnVersionGroup> = {};
+  for (const [key, group] of trimmedEntries) {
+    compact[key] = {
+      activeIndex: group.activeIndex,
+      versions: group.versions.slice(-6).map((snap) => ({
+        id: snap.id,
+        text: snap.text.slice(0, MAX_STORED_VERSION_TEXT_CHARS),
+        ...(snap.thinking !== undefined ? { thinking: snap.thinking.slice(0, 8_000) } : {}),
+        ...(snap.toolSteps && snap.toolSteps.length > 0
+          ? { toolSteps: snap.toolSteps.slice(0, 12) }
+          : {}),
+        ...(snap.modelId !== undefined ? { modelId: snap.modelId } : {}),
+        ...(snap.originEngineType !== undefined ? { originEngineType: snap.originEngineType } : {}),
+        createdAt: snap.createdAt
+      }))
+    };
+  }
+  writeStoredValue(STORAGE_KEYS.turnVersionsByKey, JSON.stringify(compact));
 }
 
 export function sortAgentsWithPinnedFirst(

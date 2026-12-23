@@ -73,6 +73,7 @@ export interface AgentCreateRpcParams {
   displayName: string;
   engineType: AgentEngineType;
   modelId: string;
+  providerId?: string;
   isolationMode: WorkspaceIsolationMode;
   baseBranch?: string;
   worktreeBranch?: string;
@@ -85,6 +86,7 @@ export interface AgentUpdateConfigRpcParams {
   displayName?: string;
   engineType?: AgentEngineType;
   modelId?: string;
+  providerId?: string;
   isolationMode?: WorkspaceIsolationMode;
   /** When true, allows removing a git_worktree with uncommitted changes or unmerged commits when switching back to shared_tree. */
   forceWorktreeRemoval?: boolean;

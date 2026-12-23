@@ -3,6 +3,7 @@ import type {
   EventEnvelope,
   ExecutionMode,
   ExecutionPermissionPolicy,
+  PeerHandoffMetadata,
   PostToolVerificationHook,
   SandboxedTool,
   ToolDefinition,
@@ -60,6 +61,7 @@ export interface ToolCallExecutionOutcome {
   toolResult: ToolResultContentBlock;
   durationMs: number;
   doomArgs: Record<string, unknown>;
+  peerHandoff?: PeerHandoffMetadata;
 }
 
 export interface ScheduleToolCallsParams {

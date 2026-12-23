@@ -9,6 +9,7 @@ import {
 import type {
   AcpAgentDescriptor,
   AgentEngineType,
+  AgentInstanceSummary,
   ModelProfile,
   ProviderModelConfigItem
 } from '@fugue/protocol';
@@ -51,6 +52,7 @@ export interface VirtualMessageListProps {
   locale: EffectiveLocale;
   activeAgentEngineType?: AgentEngineType;
   activeAgentModelId?: string;
+  allAgents?: readonly AgentInstanceSummary[];
   enabledModels: readonly ProviderModelConfigItem[];
   models: readonly ModelProfile[];
   acpAgents?: readonly AcpAgentDescriptor[];
@@ -74,7 +76,8 @@ export interface VirtualMessageListProps {
   onRetryWithEngine?: (
     assistantMessageId: string,
     targetEngineType: AgentEngineType,
-    targetModelId: string
+    targetModelId: string,
+    targetProviderId?: string
   ) => void;
   onSelectTurnVersion?: (versionKey: string, nextIndex: number) => void;
   onForkFromMessage: (
@@ -91,6 +94,7 @@ export function VirtualMessageList({
   locale,
   activeAgentEngineType,
   activeAgentModelId,
+  allAgents,
   enabledModels,
   models,
   acpAgents,
@@ -344,6 +348,8 @@ export function VirtualMessageList({
                 userTurnIndex={userTurnIndexByMsgId.get(msg.id)}
                 assistantModelLabel={assistantModelLabel}
                 assistantEngineType={handoffDisplay.originEngineByMsgId.get(msg.id) ?? activeAgentEngineType}
+                activeAgentEngineType={activeAgentEngineType}
+                allAgents={allAgents}
                 showAttributionHeader={showAttributionHeader}
                 isLatestAssistant={msg.id === latestCompletedAssistantMsgId}
                 isActivelyThinking={Boolean(msg.streaming && isActivelyThinking)}

@@ -42,6 +42,7 @@ export class CloudConnector {
   private lastError?: string;
   private closed = false;
   private authEpoch = 0;
+  private runCountHelloTimer?: ReturnType<typeof setTimeout>;
   private readonly unsubscribeOrchestratorEvents: () => void;
 
   constructor(options: CloudConnectorOptions) {
@@ -64,7 +65,7 @@ export class CloudConnector {
         return new GlobalWs(url);
       });
 
-    this.appVersion = options.appVersion ?? '0.9.0';
+    this.appVersion = options.appVersion ?? '0.9.1';
     this.getDeviceEnginesFn = options.getDeviceEngines;
     this.getActiveRunCountFn = options.getActiveRunCount;
     this.getLanPairingInfoFn = options.getLanPairingInfo;
@@ -165,6 +166,13 @@ export class CloudConnector {
     this.unsubscribeOrchestratorEvents = options.orchestrator.onEvent((envelope) => {
       this.relayTunnel.forwardLiveEventOverRelay(envelope);
       this.syncEngine.observeLocalEvent(envelope);
+      if (
+        envelope.payload.type === 'run.started' ||
+        envelope.payload.type === 'run.finished' ||
+        envelope.payload.type === 'run.paused'
+      ) {
+        this.scheduleRelayPresenceBroadcast();
+      }
     });
 
     const vaultState = options.providerVault.getVaultState();
@@ -376,6 +384,20 @@ export class CloudConnector {
     };
   }
 
+  private scheduleRelayPresenceBroadcast(): void {
+    if (this.closed || !this.relayTunnel.isConnected()) return;
+    if (this.runCountHelloTimer !== undefined) {
+      clearTimeout(this.runCountHelloTimer);
+    }
+    this.runCountHelloTimer = setTimeout(() => {
+      this.runCountHelloTimer = undefined;
+      if (!this.closed && this.relayTunnel.isConnected()) {
+        void this.relayTunnel.sendRelayHello().catch(() => undefined);
+      }
+    }, 250);
+    this.runCountHelloTimer.unref?.();
+  }
+
   async notifyCapabilitiesChanged(): Promise<void> {
     return this.relayTunnel.notifyCapabilitiesChanged();
   }
@@ -387,6 +409,10 @@ export class CloudConnector {
   close(): void {
     this.closed = true;
     this.authEpoch += 1;
+    if (this.runCountHelloTimer !== undefined) {
+      clearTimeout(this.runCountHelloTimer);
+      this.runCountHelloTimer = undefined;
+    }
     this.unsubscribeOrchestratorEvents();
     this.relayTunnel.disconnectRelay();
     this.syncEngine.clearUnlockedOnClose();

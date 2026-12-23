@@ -90,6 +90,9 @@ export function toAcpSessionHandleState(
     ...(handle.currentModeId !== undefined ? { currentModeId: handle.currentModeId } : {}),
     ...(live?.availableModels !== undefined ? { availableModels: live.availableModels } : {}),
     ...(handle.configOptions !== undefined ? { configOptions: handle.configOptions } : {}),
+    ...(handle.capabilities?.promptCapabilities !== undefined
+      ? { promptCapabilities: { ...handle.capabilities.promptCapabilities } }
+      : {}),
     warm: live?.warm ?? false,
     ...(live?.lastHandoffMode !== undefined ? { lastHandoffMode: live.lastHandoffMode } : {}),
     lastSyncedTurn: handle.lastSyncedTurn,

@@ -1299,6 +1299,7 @@ describe('Phase U3: Built-in fugue-session-memory MCP Server (HTTP Priority, Ele
     const resultFile = path.join(root, 'optout-result.json');
 
     let shareMemory = false;
+    let allowPeerCollab = false;
     const store = new OrchestratorStore(':memory:');
     const orchestrator = new LocalWorkspaceOrchestrator({ store });
     const pool = new AcpProcessPool({ maxWarmProcesses: 4, sweepIntervalMs: 0 });
@@ -1307,7 +1308,8 @@ describe('Phase U3: Built-in fugue-session-memory MCP Server (HTTP Priority, Ele
       acpProcessPool: pool,
       getGeneralPreferences: () => ({
         ...DEFAULT_GENERAL_USER_PREFERENCES,
-        shareCrossEngineMemory: shareMemory
+        shareCrossEngineMemory: shareMemory,
+        allowPeerAgentCollaboration: allowPeerCollab
       })
     });
     const gateway = new LocalDaemonGateway(orchestrator, {
@@ -1405,6 +1407,53 @@ describe('Phase U3: Built-in fugue-session-memory MCP Server (HTTP Priority, Ele
       const toggledOffReport = JSON.parse(await readFile(resultFile, 'utf8'));
       expect(toggledOffReport.mountedCount).toBe(0);
       expect(host.mcpMemoryTokens.activeCount()).toBe(0);
+
+      // 4. Decoupled Peer-Only MCP: shareCrossEngineMemory=false + allowPeerAgentCollaboration=true
+      //    MUST still mount MCP with ONLY peer tools (zero memory tools, zero secret leak).
+      allowPeerCollab = true;
+      await host.runAgent({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        prompt: 'Turn with peer collab ON but cross-engine memory OFF'
+      });
+      const peerOnlyReport = JSON.parse(await readFile(resultFile, 'utf8'));
+      expect(peerOnlyReport.mountedCount).toBe(1);
+      expect(peerOnlyReport.promptText).not.toContain('SECRET_NATIVE_FACT');
+      const peerOnlyToken = (peerOnlyReport.spec.headers[0].value as string).replace(/^Bearer\s+/, '');
+      const toolsListRes = await rawHttpPost({
+        host: '127.0.0.1',
+        port: started.port,
+        path: '/mcp/memory',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${peerOnlyToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
+      });
+      expect(toolsListRes.status).toBe(200);
+      const listedTools = (JSON.parse(toolsListRes.body).result?.tools ?? []).map(
+        (t: { name: string }) => t.name
+      );
+      expect(listedTools).toEqual([
+        'fugue_list_peer_agents',
+        'fugue_read_peer_context',
+        'fugue_send_peer_message'
+      ]);
+      const blockedMemCall = await rawHttpPost({
+        host: '127.0.0.1',
+        port: started.port,
+        path: '/mcp/memory',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${peerOnlyToken}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'fugue_read_session_history', arguments: {} }
+        })
+      });
+      const blockedMemParsed = JSON.parse(blockedMemCall.body) as {
+        result?: { isError?: boolean };
+        error?: { code?: number; message?: string };
+      };
+      expect(blockedMemParsed.result).toBeUndefined();
+      expect(blockedMemParsed.error?.code).toBe(-32602);
     } finally {
       await gateway.stop();
       host.close();

@@ -4,7 +4,11 @@ import {
   type AcpBridgeDiscoveredMetadata
 } from '@fugue/bridges';
 import { isGenericEngineModelAlias } from '@fugue/client-core';
-import type { AcpSessionConfigOption, AcpSessionModelInfo } from '@fugue/protocol';
+import type {
+  AcpAgentCapabilities,
+  AcpSessionConfigOption,
+  AcpSessionModelInfo
+} from '@fugue/protocol';
 import type { StoredAcpAgentConfig, StoredAcpProbeMetadataPatch } from '../runtime-config/index.js';
 import type { AgentSessionHost } from '../session-host.js';
 
@@ -29,6 +33,7 @@ export function resolveDescriptorMetadata(
   defaultModel?: string;
   discoveredModels?: AcpSessionModelInfo[];
   discoveredConfigOptions?: AcpSessionConfigOption[];
+  promptCapabilities?: AcpAgentCapabilities['promptCapabilities'];
 } {
   const discoveredModels =
     live?.models && live.models.length > 0
@@ -56,7 +61,10 @@ export function resolveDescriptorMetadata(
   return {
     ...(defaultModel !== undefined ? { defaultModel } : {}),
     ...(discoveredModels !== undefined ? { discoveredModels } : {}),
-    ...(discoveredConfigOptions !== undefined ? { discoveredConfigOptions } : {})
+    ...(discoveredConfigOptions !== undefined ? { discoveredConfigOptions } : {}),
+    ...(live?.capabilities?.promptCapabilities !== undefined
+      ? { promptCapabilities: { ...live.capabilities.promptCapabilities } }
+      : {})
   };
 }
 

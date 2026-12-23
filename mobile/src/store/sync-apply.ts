@@ -7,10 +7,12 @@ import type {
 } from '@fugue/protocol';
 import {
   GENERAL_WORKSPACE_PROJECT_ID,
+  type ExtendedSyncedConversationMessagePayload,
   type MobileChatMessage,
   type StandaloneMobileSession
 } from '../core/mobile-types';
 import { createInitialStandaloneSession, rebuildSessionArtifacts, sortMessagesDeterministically } from './selectors';
+import { extractRichSyncFields } from './sync-message-mapper';
 import { applyProviderModelSkillMemoryPrefLwwItem } from './sync-apply-settings';
 import {
   isSafeSyncSegment,
@@ -259,7 +261,7 @@ export function applyDecryptedConversationEventToStore(
 
   if (store.deletedConversationIds.has(convId)) return;
 
-  const payload = rawPayload as Partial<SyncedConversationMessagePayload> | undefined;
+  const payload = rawPayload as Partial<ExtendedSyncedConversationMessagePayload> | undefined;
   if (!payload || typeof payload.text !== 'string') return;
 
   const msgId = payload.messageId || record.eventId;
@@ -294,7 +296,10 @@ export function applyDecryptedConversationEventToStore(
   }
 
   const targetSession = nextSessions[sessionIdx]!;
-  if (!targetSession.messages.some((m) => m.id === msgId)) {
+  const existingMsgIdx = targetSession.messages.findIndex((m) => m.id === msgId);
+  const richFields = extractRichSyncFields(payload);
+
+  if (existingMsgIdx < 0) {
     const syncedMsg: MobileChatMessage = {
       id: msgId,
       projectId: targetSession.boundProjectId ?? GENERAL_WORKSPACE_PROJECT_ID,
@@ -307,6 +312,7 @@ export function applyDecryptedConversationEventToStore(
       ...(payload.originEngineType ? { originEngineType: payload.originEngineType } : {}),
       ...(payload.originModelId ? { originModelId: payload.originModelId } : {}),
       ...(payload.handoffSummary ? { handoffSummary: payload.handoffSummary } : {}),
+      ...richFields,
       createdAt: ts,
       calibratedTsMs: ts,
       sourceDeviceId: srcDevice
@@ -334,6 +340,37 @@ export function applyDecryptedConversationEventToStore(
     store.updateSnapshot({ onboardingDismissed: true, standaloneSessions: nextSessions, remoteGeneratingBySessionId: nextRemoteGen }, false);
     mirrorUpdatedSessionToBoundHost(store, updatedSession);
     return;
+  }
+
+  if (richFields.responseVersions && richFields.responseVersions.length > 0) {
+    const prevMsg = targetSession.messages[existingMsgIdx]!;
+    if (richFields.responseVersions.length >= (prevMsg.responseVersions?.length ?? 0)) {
+      const mergedMessages = targetSession.messages.map((m, idx) =>
+        idx === existingMsgIdx
+          ? {
+              ...m,
+              text: payload.text || m.text,
+              ...(payload.modelId || payload.originModelId
+                ? { modelId: payload.originModelId || payload.modelId }
+                : {}),
+              ...(payload.originEngineType ? { originEngineType: payload.originEngineType } : {}),
+              ...(payload.originModelId ? { originModelId: payload.originModelId } : {}),
+              ...(payload.handoffSummary ? { handoffSummary: payload.handoffSummary } : {}),
+              ...richFields
+            }
+          : m
+      );
+      const updatedSession: StandaloneMobileSession = {
+        ...targetSession,
+        messages: mergedMessages,
+        artifacts: rebuildSessionArtifacts(mergedMessages),
+        updatedAt: Math.max(targetSession.updatedAt, ts)
+      };
+      nextSessions[sessionIdx] = updatedSession;
+      store.markConversationDirty(convId);
+      store.updateSnapshot({ onboardingDismissed: true, standaloneSessions: nextSessions, remoteGeneratingBySessionId: nextRemoteGen }, false);
+      return;
+    }
   }
 
   nextSessions.sort((a, b) => b.updatedAt - a.updatedAt);

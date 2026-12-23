@@ -101,7 +101,8 @@ export function stripCanonicalMessagesForSync(
         .map((b) => b.text)
         .join('\n')
         .trim();
-      if (!userText || isInternalSystemUserPromptText(userText)) {
+      const hasReferencedPeers = Boolean(msg.referencedPeers && msg.referencedPeers.length > 0);
+      if ((!userText && !hasReferencedPeers) || isInternalSystemUserPromptText(userText)) {
         continue;
       }
       result.push({
@@ -109,7 +110,11 @@ export function stripCanonicalMessagesForSync(
         role: 'user',
         text: userText,
         createdAtMs: msg.createdAt,
-        ...(msg.originEngineType !== undefined ? { originEngineType: msg.originEngineType } : {})
+        ...(msg.originEngineType !== undefined ? { originEngineType: msg.originEngineType } : {}),
+        ...(hasReferencedPeers
+          ? { referencedPeers: msg.referencedPeers!.map((p) => ({ ...p })) }
+          : {}),
+        ...(msg.peerOrigin !== undefined ? { peerOrigin: { ...msg.peerOrigin } } : {})
       });
       continue;
     }

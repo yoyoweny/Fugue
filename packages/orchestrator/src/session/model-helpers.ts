@@ -140,7 +140,11 @@ export async function resolveAgentModelProfile(params: {
     externalModelRegistry
   } = params;
   const explicit = agentModelOverrides.get(agent.agentId);
-  if (explicit && explicit.id === agent.modelId) {
+  if (
+    explicit &&
+    explicit.id === agent.modelId &&
+    (!agent.providerId || !explicit.providerId || explicit.providerId === agent.providerId)
+  ) {
     return explicit;
   }
   if (resolveModelFn) {
@@ -148,6 +152,14 @@ export async function resolveAgentModelProfile(params: {
   }
   for (const id of [agent.modelId, fallbackModelId]) {
     if (!id) continue;
+    const scoped =
+      id === agent.modelId && agent.providerId
+        ? externalModelRegistry?.getScoped?.({
+            modelId: id,
+            providerId: agent.providerId
+          })
+        : undefined;
+    if (scoped) return scoped;
     const profile = modelRegistry.get(id) ?? externalModelRegistry?.get(id);
     if (profile) return profile;
   }

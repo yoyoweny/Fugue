@@ -62,6 +62,7 @@ export interface CreateAgentParams {
   displayName: string;
   engineType?: AgentEngineType;
   modelId: string;
+  providerId?: string;
   isolationMode?: WorkspaceIsolationMode;
   baseBranch?: string;
   worktreePath?: string;

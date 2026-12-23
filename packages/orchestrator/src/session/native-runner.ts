@@ -44,6 +44,7 @@ import {
   resolveNativeRuntime
 } from './native-prep.js';
 import { consumeNativeRuntimeEvents, createIncrementalMessageUpdater } from './part-emitter.js';
+import { buildPeerReferencePrefixForNative } from './peer-context-injection.js';
 import { persistAgentSessionAllowRules } from './session-state.js';
 import type {
   AgentRunSummary,
@@ -172,6 +173,28 @@ export async function executeNativeRun(
       ? sanitizedPriorMessages.filter((msg) => !foreignTurnIndices.has(msg.turnIndex))
       : sanitizedPriorMessages;
 
+  const allowPeerCollab = deps.getGeneralPreferences?.().allowPeerAgentCollaboration !== false;
+  const nativePeerRef = buildPeerReferencePrefixForNative({
+    orchestrator: deps.orchestrator,
+    projectId: project.projectId,
+    callerAgentId: agent.agentId,
+    prompt: params.prompt,
+    ...(params.referencedPeerAgentIds !== undefined
+      ? { referencedPeerAgentIds: params.referencedPeerAgentIds }
+      : {}),
+    allowPeerCollaboration: allowPeerCollab
+  });
+  if (nativePeerRef.referencedPeers.length > 0 && !context.referencedPeers?.length) {
+    context.referencedPeers = nativePeerRef.referencedPeers;
+  }
+  const effectiveCollabGroupSnapshot = [collabGroupSnapshot, nativePeerRef.prefix]
+    .filter((s): s is string => Boolean(s && s.trim().length > 0))
+    .join('\n\n');
+  const effectiveUserPrompt =
+    params.prompt.trim().length > 0 || !nativePeerRef.referencedPeers.length
+      ? params.prompt
+      : nativePeerRef.referencedPeers.map((p) => `@${p.displayName}`).join(' ');
+
   const compactionState: { compacted: boolean; coveredThroughTurn?: number } = { compacted: false };
   const effectiveUserMessageId = context.prePersistedUserMessageId ?? params.clientMessageId;
   const onMessagesUpdated = createIncrementalMessageUpdater({
@@ -193,7 +216,7 @@ export async function executeNativeRun(
     mode: runMode,
     ...(context.executionMode !== undefined ? { executionMode: context.executionMode } : {}),
     model,
-    userPrompt: params.prompt,
+    userPrompt: effectiveUserPrompt,
     ...(params.attachments && params.attachments.length > 0
       ? { attachments: params.attachments }
       : {}),
@@ -212,7 +235,9 @@ export async function executeNativeRun(
     signal: controller.signal,
     ...(groupId !== undefined ? { groupId } : {}),
     ...(collabStaticTopology !== undefined ? { collabStaticTopology } : {}),
-    ...(collabGroupSnapshot !== undefined ? { collabGroupSnapshot } : {}),
+    ...(effectiveCollabGroupSnapshot.length > 0
+      ? { collabGroupSnapshot: effectiveCollabGroupSnapshot }
+      : {}),
     knowledgeAllowedTiers: allowedTiers,
     ...(outboundPriorMessages.length > 0 ? { initialMessages: outboundPriorMessages } : {}),
     ...(params.hardConstraints !== undefined ? { hardConstraints: params.hardConstraints } : {}),

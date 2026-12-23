@@ -7,6 +7,7 @@ export const MAX_VISIBLE_QUEUED_PILLS = 2;
 export interface MidRunQueueBarProps {
   locale: EffectiveLocale;
   items: readonly QueuedFollowupItem[];
+  isWorking?: boolean;
   onSteerNow: (itemId: string) => void;
   onEditQueued: (itemId: string) => void;
 }
@@ -19,6 +20,7 @@ export interface MidRunQueueBarProps {
 export function MidRunQueueBar({
   locale,
   items,
+  isWorking = true,
   onSteerNow,
   onEditQueued
 }: MidRunQueueBarProps) {
@@ -45,7 +47,13 @@ export function MidRunQueueBar({
             className="fg-quiet-enter flex items-center gap-2 rounded-[12px] bg-[var(--surface-field)] px-3 py-1.5 text-[12px] ring-1 ring-inset ring-[var(--edge-whisper)]"
           >
             <span className="shrink-0 text-[11px] font-medium text-[var(--ink-muted)]">
-              {zh ? '排队中 · 下一轮发送' : 'Queued · Sends next'}
+              {isWorking
+                ? zh
+                  ? '排队中 · 下一轮发送'
+                  : 'Queued · Sends next'
+                : zh
+                  ? '已暂停排队 · 待发送'
+                  : 'Paused · Ready to send'}
             </span>
             <span className="min-w-0 flex-1 truncate text-[var(--ink-primary)]">
               {preview}
@@ -58,7 +66,15 @@ export function MidRunQueueBar({
                 className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
               >
                 <ArrowBendUpRight size={11.5} weight="bold" aria-hidden="true" />
-                <span>{zh ? '立即插话' : 'Steer now'}</span>
+                <span>
+                  {isWorking
+                    ? zh
+                      ? '立即插话'
+                      : 'Steer now'
+                    : zh
+                      ? '立即发送'
+                      : 'Send now'}
+                </span>
               </button>
               <button
                 type="button"

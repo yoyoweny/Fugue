@@ -5,6 +5,7 @@ import { GENERAL_WORKSPACE_PROJECT_ID } from '../orchestrator.js';
 import {
   DEFAULT_PEER_MAX_DEPTH,
   DEFAULT_PEER_REPLY_TIMEOUT_MS,
+  MAX_PEER_HANDOFF_SUMMARY_CHARS,
   truncateText
 } from '../peer-tools/index.js';
 import type { McpPeerActiveRunContext, McpPeerToolDeps } from './peer-tool-handlers.js';
@@ -97,6 +98,7 @@ export async function executeMcpPeerSendTool(params: {
       targetProjectName,
       targetAgentId: targetAgent.agentId,
       targetAgentName: targetAgent.displayName,
+      message,
       ...(effectiveSignal ? { signal: effectiveSignal } : {})
     });
     if (!gate.allowed) {
@@ -164,7 +166,10 @@ export async function executeMcpPeerSendTool(params: {
       peerDisplayName: targetAgent.displayName,
       peerEngineType: targetAgent.engineType,
       status: finalStatus,
-      summary: truncateText(scrubPersonalPathsInText(rawSummary, scope.workspaceRoot), 320),
+      summary: truncateText(
+        scrubPersonalPathsInText(rawSummary, scope.workspaceRoot),
+        MAX_PEER_HANDOFF_SUMMARY_CHARS
+      ),
       ...(result.runId !== undefined ? { targetRunId: result.runId } : {})
     };
     const ok = result.delivered && finalStatus !== 'failed';

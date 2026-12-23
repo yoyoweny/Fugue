@@ -77,12 +77,15 @@ export function createWorkspaceAgent(
     );
   }
 
+  const normalizedProviderId =
+    resolvedEngineType === 'native' ? params.providerId?.trim().toLowerCase() || undefined : undefined;
   const agent: AgentInstanceSummary = {
     agentId: params.agentId?.trim() || `agent_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
     projectId: project.projectId,
     displayName,
     engineType: resolvedEngineType,
     modelId,
+    ...(normalizedProviderId !== undefined ? { providerId: normalizedProviderId } : {}),
     isolationMode: params.isolationMode ?? 'shared_tree',
     lifecycleState: params.lifecycleState ?? 'WAITING',
     createdAt: deps.nowFn()
@@ -187,6 +190,8 @@ export function updateWorkspaceAgentConfig(
     modelId = trimmed;
   }
 
+  const providerId =
+    params.providerId !== undefined ? params.providerId.trim().toLowerCase() || undefined : undefined;
   let isolationMode: WorkspaceIsolationMode | undefined;
   if (params.isolationMode !== undefined) {
     if (!VALID_ISOLATION_MODES.has(params.isolationMode)) {
@@ -233,6 +238,7 @@ export function updateWorkspaceAgentConfig(
       ...(displayName !== undefined ? { displayName } : {}),
       ...(engineType !== undefined ? { engineType } : {}),
       ...(modelId !== undefined ? { modelId } : {}),
+      ...(providerId !== undefined ? { providerId } : {}),
       ...(isolationMode !== undefined ? { isolationMode } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       ...(permissionMode !== undefined ? { permissionMode } : {}),

@@ -1,3 +1,4 @@
+import type { PeerHandoffMetadata } from './collaboration.js';
 import type { AnchoredStateCard, SessionGoalAnchor } from './context.js';
 import type { EventEnvelope } from './events.js';
 import type {
@@ -136,6 +137,8 @@ export interface ToolExecutionResult {
   archivedArtifactPath?: string;
   snapshotPath?: string;
   fileSha256?: string;
+  /** Optional structured peer-agent collaboration handoff metadata attached before preview truncation. */
+  peerHandoff?: PeerHandoffMetadata;
 }
 
 export interface SandboxedTool {

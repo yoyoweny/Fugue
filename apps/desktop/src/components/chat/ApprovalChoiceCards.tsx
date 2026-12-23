@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   ArrowRight,
+  ArrowsLeftRight,
   CaretDown,
   CaretLeft,
   CaretRight,
@@ -35,6 +36,7 @@ import {
   type ResolvedChoicesStripProps
 } from './approvals/PendingChoicesDock';
 import { matchesDeniedCommandPattern, shortenHomePath } from './timeline/formatters';
+import { PeerApprovalPreview } from './approvals/PeerApprovalPreview';
 
 export {
   PendingChoicesList,
@@ -83,6 +85,7 @@ export function ApprovalCardsList({
   onResolveApproval
 }: ApprovalCardsListProps) {
   const m = getMessages(locale);
+  const zh = locale === 'zh-CN';
   const [queueIndex, setQueueIndex] = useState(0);
   const [feedbackByKey, setFeedbackByKey] = useState<Record<string, string>>({});
   const [argsOpenByKey, setArgsOpenByKey] = useState<Record<string, boolean>>({});
@@ -125,7 +128,22 @@ export function ApprovalCardsList({
   const requesterBadgeLabel = requesterMeta.projectName
     ? `${requesterMeta.projectName} · ${requesterMeta.agentName}`
     : requesterMeta.agentName;
-  const cardInfo = summarizeApprovalCard(approval.toolName, approval.args, m);
+  const cardInfo = summarizeApprovalCard(approval.toolName, approval.args, m, locale);
+  const isPeerCard = cardInfo.kind === 'peer';
+  const matchedPeerAgent =
+    isPeerCard && cardInfo.targetAgentId
+      ? lookupAgents.find((a) => a.agentId === cardInfo.targetAgentId)
+      : undefined;
+  const resolvedSourceProject =
+    cardInfo.sourceProjectName ??
+    projects?.find((proj) => proj.projectId === approval.projectId)?.name;
+  const resolvedTargetProject =
+    cardInfo.targetProjectName ??
+    (matchedPeerAgent
+      ? projects?.find((proj) => proj.projectId === matchedPeerAgent.projectId)?.name
+      : undefined);
+  const resolvedTargetEngine = cardInfo.targetEngineType ?? matchedPeerAgent?.engineType;
+  const resolvedTargetName = cardInfo.targetAgentName ?? matchedPeerAgent?.displayName;
   const matchedBlockPattern =
     cardInfo.command !== undefined
       ? matchesDeniedCommandPattern(cardInfo.command, resolvedPolicy.deniedCommandPatterns)
@@ -149,8 +167,16 @@ export function ApprovalCardsList({
         {/* Flat Compact Dock Header */}
         <div className="flex items-center justify-between gap-2.5 px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
-            <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]">
-              {cardInfo.kind === 'shell' ? (
+            <div
+              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg ${
+                isPeerCard
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                  : 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
+              }`}
+            >
+              {isPeerCard ? (
+                <ArrowsLeftRight size={14} weight="regular" aria-hidden="true" />
+              ) : cardInfo.kind === 'shell' ? (
                 <Terminal size={14} weight="regular" aria-hidden="true" />
               ) : cardInfo.kind === 'file' ? (
                 <FileCode size={14} weight="regular" aria-hidden="true" />
@@ -222,27 +248,41 @@ export function ApprovalCardsList({
               </button>
             )}
 
-            <button
-              type="button"
-              aria-expanded={argsOpen}
-              onClick={() =>
-                setArgsOpenByKey((prev) => withOwnRecordValue(prev, key, !ownRecordGet(prev, key)))
-              }
-              className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-            >
-              {argsOpen ? (
-                <CaretDown size={11} weight="bold" aria-hidden="true" />
-              ) : (
-                <CaretRight size={11} weight="bold" aria-hidden="true" />
-              )}
-              <span>{m.approval.argsToggle}</span>
-            </button>
+            {!isPeerCard && (
+              <button
+                type="button"
+                aria-expanded={argsOpen}
+                onClick={() =>
+                  setArgsOpenByKey((prev) => withOwnRecordValue(prev, key, !ownRecordGet(prev, key)))
+                }
+                className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+              >
+                {argsOpen ? (
+                  <CaretDown size={11} weight="bold" aria-hidden="true" />
+                ) : (
+                  <CaretRight size={11} weight="bold" aria-hidden="true" />
+                )}
+                <span>{m.approval.argsToggle}</span>
+              </button>
+            )}
           </div>
         </div>
 
         {/* Flat Preview Surface (zero nested borders) */}
-        {(cardInfo.command || cardInfo.filePath || argsOpen) && (
+        {(isPeerCard || cardInfo.command || cardInfo.filePath || argsOpen) && (
           <div className="flex flex-col gap-1.5 px-3.5 pb-2.5">
+            {isPeerCard && (
+              <PeerApprovalPreview
+                key={key}
+                locale={locale}
+                sourceProjectName={resolvedSourceProject}
+                targetProjectName={resolvedTargetProject}
+                targetAgentName={resolvedTargetName}
+                targetEngineType={resolvedTargetEngine}
+                peerMessage={cardInfo.peerMessage}
+              />
+            )}
+
             {cardInfo.command && (
               <div className="max-h-[88px] overflow-auto rounded-xl bg-[var(--surface-code)] px-3 py-2 font-mono text-[12px] leading-relaxed text-[var(--ink-primary)]">
                 <pre className="whitespace-pre-wrap break-all">
@@ -297,11 +337,17 @@ export function ApprovalCardsList({
                 <button
                   type="button"
                   data-testid="approval-allow-session"
-                  data-approval-scope="directory"
-                  data-directory-scope={resolvedDirectoryScope}
-                  title={m.approval.directoryGrantedHint(shortenHomePath(resolvedDirectoryScope))}
+                  data-approval-scope={isPeerCard ? 'session' : 'directory'}
+                  data-directory-scope={isPeerCard ? undefined : resolvedDirectoryScope}
+                  title={
+                    isPeerCard
+                      ? zh
+                        ? '本次会话内允许该跨项目同伴协作'
+                        : 'Allow this cross-project peer action for the current session'
+                      : m.approval.directoryGrantedHint(shortenHomePath(resolvedDirectoryScope))
+                  }
                   onClick={() =>
-                    invokeApprovalDecision('allow_directory', {
+                    invokeApprovalDecision(isPeerCard ? 'allow_session' : 'allow_directory', {
                       key,
                       resolvedDirectoryScope,
                       onResolveApproval
@@ -309,7 +355,11 @@ export function ApprovalCardsList({
                   }
                   className="rounded-lg bg-[var(--surface-field)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-active)] transition-colors cursor-pointer"
                 >
-                  {m.approval.allowForDirectory}
+                  {isPeerCard
+                    ? zh
+                      ? '本次会话允许'
+                      : 'Allow for this session'
+                    : m.approval.allowForDirectory}
                 </button>
               )}
 
@@ -330,16 +380,18 @@ export function ApprovalCardsList({
               </button>
             </div>
 
-            <button
-              type="button"
-              aria-expanded={noteOpen}
-              onClick={() =>
-                setNoteOpenByKey((prev) => withOwnRecordValue(prev, key, !ownRecordGet(prev, key)))
-              }
-              className="rounded-md px-2 py-1 text-[11.5px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
-            >
-              {noteOpen ? m.approval.hideNote : m.approval.addNote}
-            </button>
+            {!isPeerCard && (
+              <button
+                type="button"
+                aria-expanded={noteOpen}
+                onClick={() =>
+                  setNoteOpenByKey((prev) => withOwnRecordValue(prev, key, !ownRecordGet(prev, key)))
+                }
+                className="rounded-md px-2 py-1 text-[11.5px] text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+              >
+                {noteOpen ? m.approval.hideNote : m.approval.addNote}
+              </button>
+            )}
           </div>
 
           {isBlockedFromSessionAllow && (

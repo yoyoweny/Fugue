@@ -75,6 +75,7 @@ export interface McpMemoryToolDeps {
     docClearances: ReadonlyMap<string, AccessClearanceTier>;
     lineageClearances: ReadonlyMap<string, AccessClearanceTier>;
   };
+  readonly isCrossEngineMemoryAllowed?: () => boolean;
   readonly peer?: McpPeerToolDeps;
 }
 

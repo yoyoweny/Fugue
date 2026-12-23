@@ -127,6 +127,14 @@ export class MessagesRepo {
           msg.handoffSummary !== undefined
             ? JSON.stringify(msg.handoffSummary)
             : (prevById?.handoffSummaryJson ?? null);
+        const resolvedPeerOriginJson =
+          msg.peerOrigin !== undefined
+            ? JSON.stringify(msg.peerOrigin)
+            : (prevById?.peerOriginJson ?? null);
+        const resolvedReferencedPeersJson =
+          msg.referencedPeers && msg.referencedPeers.length > 0
+            ? JSON.stringify(msg.referencedPeers)
+            : (prevById?.referencedPeersJson ?? null);
 
         if (
           isSameRefAndMeta(
@@ -136,7 +144,9 @@ export class MessagesRepo {
             resolvedModelId,
             resolvedOriginProvider,
             resolvedOriginEngineType,
-            resolvedHandoffSummaryJson
+            resolvedHandoffSummaryJson,
+            resolvedPeerOriginJson,
+            resolvedReferencedPeersJson
           )
         ) {
           continue;
@@ -149,6 +159,8 @@ export class MessagesRepo {
           originProvider: resolvedOriginProvider,
           originEngineType: resolvedOriginEngineType,
           handoffSummaryJson: resolvedHandoffSummaryJson,
+          peerOriginJson: resolvedPeerOriginJson,
+          referencedPeersJson: resolvedReferencedPeersJson,
           role: msg.role,
           turnIndex: msg.turnIndex,
           blocksJson: JSON.stringify(msg.blocks),
@@ -256,6 +268,14 @@ export class MessagesRepo {
           msg.handoffSummary !== undefined
             ? JSON.stringify(msg.handoffSummary)
             : (prevMeta?.handoffSummaryJson ?? null);
+        const resolvedPeerOriginJson =
+          msg.peerOrigin !== undefined
+            ? JSON.stringify(msg.peerOrigin)
+            : (prevMeta?.peerOriginJson ?? null);
+        const resolvedReferencedPeersJson =
+          msg.referencedPeers && msg.referencedPeers.length > 0
+            ? JSON.stringify(msg.referencedPeers)
+            : (prevMeta?.referencedPeersJson ?? null);
 
         if (
           prevAtSlot !== undefined &&
@@ -266,7 +286,9 @@ export class MessagesRepo {
             resolvedModelId,
             resolvedOriginProvider,
             resolvedOriginEngineType,
-            resolvedHandoffSummaryJson
+            resolvedHandoffSummaryJson,
+            resolvedPeerOriginJson,
+            resolvedReferencedPeersJson
           )
         ) {
           nextBySeq.set(i, prevAtSlot);
@@ -281,6 +303,8 @@ export class MessagesRepo {
           originProvider: resolvedOriginProvider,
           originEngineType: resolvedOriginEngineType,
           handoffSummaryJson: resolvedHandoffSummaryJson,
+          peerOriginJson: resolvedPeerOriginJson,
+          referencedPeersJson: resolvedReferencedPeersJson,
           role: msg.role,
           turnIndex: msg.turnIndex,
           blocksJson:
@@ -326,7 +350,8 @@ export class MessagesRepo {
     const rows = this.conn
       .prepare(
         `SELECT agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
-                origin_engine_type, handoff_summary_json, role, turn_index, blocks_json, created_at
+                origin_engine_type, handoff_summary_json, peer_origin_json, referenced_peers_json,
+                role, turn_index, blocks_json, created_at
            FROM session_messages
           WHERE agent_id = ?
           ORDER BY seq_order ASC`

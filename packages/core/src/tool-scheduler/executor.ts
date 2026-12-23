@@ -245,7 +245,8 @@ export async function executeSingleToolCall(params: {
           : {})
       },
       durationMs,
-      doomArgs: call.args
+      doomArgs: call.args,
+      ...(result.peerHandoff !== undefined ? { peerHandoff: result.peerHandoff } : {})
     };
   } catch (err) {
     const durationMs = Math.max(0, Date.now() - startMs);

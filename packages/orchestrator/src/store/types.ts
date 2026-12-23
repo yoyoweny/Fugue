@@ -76,6 +76,8 @@ export interface CachedSessionMessageRow {
   originProvider: ProviderFamily | null;
   originEngineType: MessageOriginEngineType | null;
   handoffSummaryJson: string | null;
+  peerOriginJson: string | null;
+  referencedPeersJson: string | null;
   role: MessageRole;
   turnIndex: number;
   blocksJson: string;

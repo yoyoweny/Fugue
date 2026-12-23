@@ -13,6 +13,8 @@ export interface McpMemoryTokenScope {
   readonly allowedClearanceTiers: readonly AccessClearanceTier[];
   readonly workspaceRoot: string;
   readonly engineType: AgentEngineType;
+  /** When false, this token grants peer collaboration tools only (no cross-engine session memory). */
+  readonly memoryAllowed?: boolean;
   readonly issuedAt: number;
   readonly expiresAt: number;
 }
@@ -23,6 +25,7 @@ export interface IssueMcpMemoryTokenParams {
   allowedClearanceTiers: readonly AccessClearanceTier[];
   workspaceRoot: string;
   engineType: AgentEngineType;
+  memoryAllowed?: boolean;
   ttlMs?: number;
   /** Default true: revokes any prior token for `(agentId, engineType)` before minting. */
   replaceForAgentEngine?: boolean;
@@ -135,6 +138,7 @@ export class McpMemoryTokenRegistry {
       allowedClearanceTiers: dedupedTiers,
       workspaceRoot: params.workspaceRoot,
       engineType: params.engineType,
+      ...(params.memoryAllowed !== undefined ? { memoryAllowed: params.memoryAllowed } : {}),
       issuedAt: now,
       expiresAt: now + effectiveTtl
     };

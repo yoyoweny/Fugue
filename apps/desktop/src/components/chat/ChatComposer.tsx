@@ -124,6 +124,7 @@ export function ChatComposer(props: ChatComposerProps) {
     onCompactSession,
     onNewStandaloneChat,
     onSubmit,
+    onAddPeerChip: props.onAddPeerChip,
     onBackspaceEmpty: hasAnyChips ? props.onRemoveLastChip : undefined,
     isWorking,
     sendShortcut,

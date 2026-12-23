@@ -81,6 +81,8 @@ export function ChatStage(props: ChatStageProps) {
     composerKey,
     activeAgentId: activeAgent?.agentId,
     allAgents: props.allAgents ?? props.projectAgents,
+    persistedChipsByKey: props.persistedChipsByKey,
+    onPersistChips: props.onPersistChips,
     onExpandSnippetIntoDraft: (snippetText) => {
       draftSetRef.current((prev) =>
         prev.trim().length > 0 ? `${prev.trimEnd()}\n\n${snippetText}` : snippetText
@@ -190,6 +192,7 @@ export function ChatStage(props: ChatStageProps) {
         m={m}
         isDraftMode={isDraftMode}
         activeAgent={activeAgent}
+        allAgents={props.allAgents ?? props.projectAgents}
         newChatDraft={newChatDraft}
         composerKey={composerKey}
         boundProject={boundProject}

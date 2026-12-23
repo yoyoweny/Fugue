@@ -43,7 +43,11 @@ export interface UnifiedEngineSwitcherProps {
   thinkingCapability: ResolvedThinkingCapability;
   validEffortValue: ReasoningEffortLevel;
   availableEffortOptions: readonly ReasoningEffortLevel[];
-  onSelectEngineModel: (engineType: AgentEngineType, modelId: string) => void;
+  onSelectEngineModel: (
+    engineType: AgentEngineType,
+    modelId: string,
+    providerId?: string
+  ) => void;
   onSelectRemoteTarget?: (encodedRemoteKey: string) => void;
   onSelectAcpConfigOption?: (
     engineType: AgentEngineType,
@@ -332,7 +336,7 @@ export function UnifiedEngineSwitcher({
                 setHoveredKey('native');
                 const targetDirect = enabledModels.find((item) => item.modelId === effectiveModelId) ?? enabledModels[0];
                 if (targetDirect && (effectiveEngineType !== 'native' || activeRemoteTarget)) {
-                  onSelectEngineModel('native', targetDirect.modelId);
+                  onSelectEngineModel('native', targetDirect.modelId, targetDirect.providerId);
                 }
               }}
               className={`flex h-8 w-full items-center justify-between gap-1.5 rounded-[10px] px-2 text-left text-[12.5px] transition-colors duration-150 cursor-pointer ${

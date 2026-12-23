@@ -18,6 +18,7 @@ import {
 } from './bridge-helpers.js';
 import type { SessionBridgeRegistry } from './bridge-registry.js';
 import { updateDeterministicStateCard } from './deterministic-state-card.js';
+import { prePersistPendingSteeredInbox } from './inbox-steerer.js';
 import { createSessionApprovalHandler } from './interaction-bridge.js';
 import { buildUserContentBlocksForHost, cloneCanonicalMessages } from './message-helpers.js';
 import type {
@@ -143,7 +144,10 @@ export async function executeBridgeRun(
     turnIndex: baseTurn,
     blocks: buildUserContentBlocksForHost(params.prompt, params.attachments, params.fileAttachments),
     createdAt: deps.nowFn(),
-    ...(context.peerOrigin !== undefined ? { peerOrigin: context.peerOrigin } : {})
+    ...(context.peerOrigin !== undefined ? { peerOrigin: context.peerOrigin } : {}),
+    ...(context.referencedPeers && context.referencedPeers.length > 0
+      ? { referencedPeers: context.referencedPeers.map((p) => ({ ...p })) }
+      : {})
   };
 
   const ensureUserMessageRecorded = async (): Promise<void> => {
@@ -157,6 +161,9 @@ export async function executeBridgeRun(
       text: params.prompt,
       source: context.userMessageSource === 'wakeup' ? 'wakeup' : 'user',
       ...(context.peerOrigin !== undefined ? { peerOrigin: context.peerOrigin } : {}),
+      ...(context.referencedPeers && context.referencedPeers.length > 0
+        ? { referencedPeers: context.referencedPeers.map((p) => ({ ...p })) }
+        : {}),
       ...(params.attachments && params.attachments.length > 0
         ? { attachments: params.attachments.map((a) => ({ ...a })) }
         : {}),
@@ -314,7 +321,21 @@ export async function executeBridgeRun(
             payload.totalUsage.cacheWriteTokens + payload.totalUsage.outputTokens;
           // Persist canonical transcript & StateCard BEFORE emitting `run.finished` so Cloud Sync observers never race.
           finalizeTranscriptOnce(payload.status);
-          if (payload.status === 'completed') await persistBridgeStateCardOnce();
+          if (payload.status === 'completed') {
+            await persistBridgeStateCardOnce();
+            if (
+              prePersistPendingSteeredInbox({
+                orchestrator: deps.orchestrator,
+                projectId: project.projectId,
+                agentId: agent.agentId,
+                runId,
+                modelId: agent.modelId,
+                session
+              })
+            ) {
+              persistedPayload = { ...payload, hasPendingSteer: true };
+            }
+          }
         }
         await record(persistedPayload, env.timestamp, env.groupId);
         if (payload.type === 'run.finished') break;

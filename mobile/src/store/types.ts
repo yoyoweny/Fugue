@@ -34,6 +34,7 @@ import type {
   MobileDiffEntry,
   MobileDirectCredential,
   MobileDirectModelSpec,
+  MobileReferencedPeerSnapshot,
   MobileUiError,
   MobileUiErrorCode,
   PendingToolApproval,
@@ -265,6 +266,8 @@ export interface SendPromptOptions {
   reasoningEffort?: ReasoningEffortLevel;
   swarmMode?: boolean;
   referencedPeerAgentIds?: string[];
+  referencedPeers?: MobileReferencedPeerSnapshot[];
+  targetOverride?: { deviceId: string; projectId: string; agentId: string };
   forceImmediate?: boolean;
   steerLive?: boolean;
 }

@@ -10,6 +10,7 @@ import type {
   ModelProfile,
   ProjectWorkspace,
   SandboxedTool,
+  Tier0AnchorStore,
   TraceRecorder
 } from '@fugue/protocol';
 import {
@@ -43,6 +44,7 @@ export interface ToolAssemblyDeps {
   readonly orchestrator: LocalWorkspaceOrchestrator;
   readonly peerBridge: PeerToolsHostBridge;
   readonly resourceGovernor: AdaptiveResourceGovernor;
+  readonly anchors?: Tier0AnchorStore;
   readonly trace: TraceRecorder;
   readonly nowFn: () => number;
   readonly knowledge?: TemporalKnowledgeEngine;
@@ -221,6 +223,15 @@ export async function buildToolsForAgent(
     agentId: agent.agentId,
     displayName: agent.displayName,
     engineType: agent.engineType,
+    workspaceRoot: effectiveWorkspaceRoot,
+    allowedClearanceTiers: allowedTiers,
+    getObservedClearances: () => ({
+      docClearances: session.observedDocClearance,
+      lineageClearances: session.observedLineageClearance
+    }),
+    ...(deps.anchors?.loadStateCard
+      ? { loadStateCard: (pId, aId) => deps.anchors!.loadStateCard!(pId, aId) }
+      : {}),
     allowSendPeerMessage: () =>
       deps.getGeneralPreferences?.().allowPeerAgentCollaboration !== false
   });

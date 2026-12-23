@@ -4,6 +4,7 @@ import type {
   AgentInstanceSummary,
   ChatFileAttachment,
   ChatImageAttachment,
+  CloudDeviceSummary,
   ExecutionMode,
   ExecutionPermissionMode,
   ProjectInspectDeleteSafetyRpcResult,
@@ -263,8 +264,8 @@ export class WorkbenchStoreWorkspaceLayer extends WorkbenchStoreBase {
   setDraftIsolationMode(isolationMode: WorkspaceIsolationMode): void {
     sessionsSlice.setDraftIsolationMode(this.ctx, isolationMode);
   }
-  setDraftModel(engineType: AgentEngineType, modelId: string): void {
-    sessionsSlice.setDraftModel(this.ctx, engineType, modelId);
+  setDraftModel(engineType: AgentEngineType, modelId: string, providerId?: string): void {
+    sessionsSlice.setDraftModel(this.ctx, engineType, modelId, providerId);
   }
   setDraftReasoningEffort(effort: ReasoningEffortLevel): void {
     sessionsSlice.setDraftReasoningEffort(this.ctx, effort);
@@ -368,14 +369,16 @@ export class WorkbenchStoreWorkspaceLayer extends WorkbenchStoreBase {
     agentId: string,
     assistantMessageId: string,
     targetEngineType: AgentEngineType,
-    targetModelId: string
+    targetModelId: string,
+    targetProviderId?: string
   ): Promise<void> {
     return quietPowerOps.retryTurnWithEngine(
       this.ctx,
       agentId,
       assistantMessageId,
       targetEngineType,
-      targetModelId
+      targetModelId,
+      targetProviderId
     );
   }
   selectTurnVersion(versionKey: string, activeIndex: number): void {
@@ -395,6 +398,9 @@ export class WorkbenchStoreWorkspaceLayer extends WorkbenchStoreBase {
   }
   dismissRelayDevice(deviceId: string): void {
     quietPowerOps.dismissRelayDevice(this.ctx, deviceId);
+  }
+  takeOverRemoteDevice(device: CloudDeviceSummary): Promise<boolean> {
+    return quietPowerOps.takeOverRemoteDevice(this.ctx, device);
   }
   getSystemStorageStats(): Promise<SystemStorageStatsRpcResult> {
     return quietPowerOps.getSystemStorageStats(this.ctx);

@@ -2,8 +2,9 @@ import type {
   AgentEngineType, AgentInstanceSummary, AgentPlanSnapshot, AnchoredStateCard,
   CanonicalMessage, ChatFileAttachment, ChatImageAttachment, CloudDeviceEngineCapability,
   CloudDevicePlatform, CloudDeviceSummary, CloudSyncDomain, GeneralUserPreferences,
-  MessageOriginEngineType, PersistedChatItem, ProviderDialect, ProviderFamily,
-  ProviderModelConfigItem, ReasoningEffortLevel, TokenUsage
+  MessageOriginEngineType, PeerHandoffMetadata, PeerOriginMetadata,
+  PersistedChatItem, ProviderDialect, ProviderFamily,
+  ProviderModelConfigItem, ReasoningEffortLevel, SyncedConversationMessagePayload, TokenUsage
 } from '@fugue/protocol';
 
 export const MOBILE_CLOUD_SYNC_DOMAINS: readonly CloudSyncDomain[] = [
@@ -23,7 +24,7 @@ export const DEFAULT_CLOUD_SERVER_URL: string =
     .trim()
     .replace(/\/+$/, '') || PLACEHOLDER_CLOUD_SERVER_URL;
 export const GENERAL_WORKSPACE_PROJECT_ID = 'proj-general';
-export const MOBILE_APP_VERSION = '0.9.0';
+export const MOBILE_APP_VERSION = '0.9.1';
 export const MAX_DIAGNOSTIC_LOG_ENTRIES = 100;
 
 export type ThemeTint = 'graphite' | 'mist' | 'paper' | 'oled';
@@ -65,6 +66,15 @@ export interface PendingToolApproval {
   feedback?: string;
 }
 
+export interface MobileReferencedPeerSnapshot {
+  agentId: string;
+  displayName: string;
+  engineType: AgentEngineType;
+  projectId?: string;
+  projectName?: string;
+  readOnly?: boolean;
+}
+
 export interface MobileMessageResponseVersion {
   id: string;
   text: string;
@@ -77,6 +87,23 @@ export interface MobileMessageResponseVersion {
   durationMs?: number;
   thinkingDurationMs?: number;
   usage?: TokenUsage;
+  failedDetail?: string;
+}
+
+export interface MobileSyncedResponseVersion {
+  id: string;
+  text: string;
+  thinking?: string;
+  engineType?: AgentEngineType;
+  modelId?: string;
+  createdAt: number;
+}
+
+export interface ExtendedSyncedConversationMessagePayload extends SyncedConversationMessagePayload {
+  referencedPeers?: MobileReferencedPeerSnapshot[];
+  peerOrigin?: PeerOriginMetadata;
+  peerHandoff?: PeerHandoffMetadata;
+  responseVersions?: MobileSyncedResponseVersion[];
 }
 
 export interface MobileChatMessage extends PersistedChatItem {
@@ -91,8 +118,10 @@ export interface MobileChatMessage extends PersistedChatItem {
   diffIds?: string[];
   calibratedTsMs?: number;
   sourceDeviceId?: string;
+  referencedPeers?: MobileReferencedPeerSnapshot[];
   responseVersions?: MobileMessageResponseVersion[];
   activeVersionIndex?: number;
+  retryStatusNotice?: 'cancelled';
 }
 
 export interface MobileDiffEntry {
@@ -178,6 +207,7 @@ export interface QueuedMobilePrompt {
   reasoningEffort?: ReasoningEffortLevel;
   swarmMode?: boolean;
   referencedPeerAgentIds?: string[];
+  referencedPeers?: MobileReferencedPeerSnapshot[];
   createdAt: number;
 }
 

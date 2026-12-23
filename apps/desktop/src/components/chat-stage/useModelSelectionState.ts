@@ -117,8 +117,22 @@ export function useModelSelectionState(
 
   const effectiveEngineType: AgentEngineType =
     activeAgent?.engineType ?? newChatDraft?.engineType ?? defaultPicked?.engineType ?? 'native';
+  const liveHandleModelId =
+    effectiveEngineType !== 'native' &&
+    acpHandleState?.engineType === effectiveEngineType &&
+    acpHandleState.currentModelId?.trim() &&
+    !isGenericEngineModelAlias(effectiveEngineType, acpHandleState.currentModelId)
+      ? acpHandleState.currentModelId.trim()
+      : undefined;
+  const rawAgentModelId = activeAgent?.modelId?.trim() || '';
+  const resolvedActiveModelId =
+    effectiveEngineType !== 'native' &&
+    liveHandleModelId &&
+    (!rawAgentModelId || isGenericEngineModelAlias(effectiveEngineType, rawAgentModelId))
+      ? liveHandleModelId
+      : rawAgentModelId || undefined;
   const effectiveModelId: string =
-    activeAgent?.modelId ??
+    resolvedActiveModelId ??
     newChatDraft?.modelId ??
     defaultPicked?.modelId ??
     defaultPicked?.engineType ??
@@ -128,12 +142,32 @@ export function useModelSelectionState(
     enabledBridges[0]?.model ??
     '';
 
-  const activeModelProfile = useMemo(
-    () => models.find((item) => item.id === effectiveModelId),
-    [effectiveModelId, models]
+  const activeModelProfile = useMemo(() => {
+    const preferredProviderId = activeAgent?.providerId ?? newChatDraft?.providerId;
+    if (preferredProviderId) {
+      const exact = models.find(
+        (item) => item.id === effectiveModelId && item.providerId === preferredProviderId
+      );
+      if (exact) return exact;
+    }
+    return models.find((item) => item.id === effectiveModelId);
+  }, [activeAgent?.providerId, effectiveModelId, models, newChatDraft?.providerId]);
+  const activeAcpDescriptor = useMemo(
+    () =>
+      effectiveEngineType !== 'native'
+        ? acpAgents.find((a) => a.engineType === effectiveEngineType)
+        : undefined,
+    [acpAgents, effectiveEngineType]
   );
-  const activeModelVisionSupported =
-    effectiveEngineType === 'native' ? activeModelProfile?.capabilities?.vision : undefined;
+  const activeModelVisionSupported: boolean | undefined =
+    effectiveEngineType === 'native'
+      ? activeModelProfile?.capabilities?.vision
+      : acpHandleState?.engineType === effectiveEngineType &&
+          acpHandleState.promptCapabilities?.image !== undefined
+        ? Boolean(acpHandleState.promptCapabilities.image)
+        : activeAcpDescriptor?.promptCapabilities?.image !== undefined
+          ? Boolean(activeAcpDescriptor.promptCapabilities.image)
+          : false;
 
   const thinkingCapability = resolveActiveThinkingCapability(
     effectiveEngineType,
@@ -273,12 +307,18 @@ export function useModelSelectionState(
     handleSelectEngineModel(engineType, modelId);
   };
 
-  const handleSelectEngineModel = (engineType: AgentEngineType, modelId: string) => {
+  const handleSelectEngineModel = (
+    engineType: AgentEngineType,
+    modelId: string,
+    providerId?: string
+  ) => {
     if (activeRemoteTarget) {
       onRemoteTargetChange?.(composerKey, null);
     }
+    const cleanProviderId =
+      engineType === 'native' ? providerId?.trim().toLowerCase() || undefined : undefined;
     if (isDraftMode) {
-      onDraftModelChange?.(engineType, modelId);
+      onDraftModelChange?.(engineType, modelId, cleanProviderId);
       return;
     }
     if (activeAgent) {
@@ -290,18 +330,22 @@ export function useModelSelectionState(
         acpAgents,
         acpHandleState
       );
-      const nextEffort: ReasoningEffortLevel =
-        nextCap.mode === 'effort_levels' &&
-        (validEffortValue === 'default' || nextCap.efforts.includes(validEffortValue))
-          ? validEffortValue
-          : 'default';
+      const nextEffort: ReasoningEffortLevel | undefined =
+        nextCap.mode === 'effort_levels'
+          ? validEffortValue === 'default' || nextCap.efforts.includes(validEffortValue)
+            ? validEffortValue
+            : 'default'
+          : engineType === 'native'
+            ? 'default'
+            : undefined;
       // Per desktop-v1-spec §4: quiet mid-thread switch — no toast, no fake bubble;
       // the inline 1px handoff divider renders on the next turn from persisted backend metadata.
       void Promise.resolve(
         onUpdateAgentConfig(activeAgent.agentId, {
           engineType,
           modelId,
-          reasoningEffort: nextEffort
+          ...(cleanProviderId ? { providerId: cleanProviderId } : {}),
+          ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {})
         })
       ).catch(() => undefined);
     }

@@ -39,6 +39,7 @@ export interface StageViewportProps {
   m: Messages;
   isDraftMode: boolean;
   activeAgent: AgentInstanceSummary | null;
+  allAgents?: readonly AgentInstanceSummary[];
   newChatDraft: NewChatDraftState | null;
   composerKey: string;
   boundProject: ProjectWorkspace | null;
@@ -94,7 +95,8 @@ export interface StageViewportProps {
   onRetryWithEngine?: (
     assistantMessageId: string,
     targetEngineType: AgentEngineType,
-    targetModelId: string
+    targetModelId: string,
+    targetProviderId?: string
   ) => void;
   onSelectTurnVersion?: (versionKey: string, nextIndex: number) => void;
   onForkFromMessage: (
@@ -283,6 +285,7 @@ export function StageViewport(props: StageViewportProps) {
               locale={locale}
               activeAgentEngineType={activeAgent?.engineType}
               activeAgentModelId={activeAgent?.modelId}
+              allAgents={props.allAgents}
               enabledModels={props.enabledModels}
               models={props.models}
               acpAgents={props.acpAgents}

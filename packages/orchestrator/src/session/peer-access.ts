@@ -119,6 +119,13 @@ export async function ensureCrossProjectPeerAccessForAgent(
   const groupId = memberships[0]?.group.groupId;
   const callId = `peer_grant_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
 
+  const callerProject = deps.orchestrator.store.getProject(req.callerProjectId);
+  const sourceProjectName = callerProject?.name ?? req.callerProjectId;
+  const targetAgent = req.targetAgentId
+    ? deps.orchestrator.store.getAgent(req.targetAgentId)
+    : undefined;
+  const messagePreview = req.message?.trim() ? req.message.trim().slice(0, 600) : undefined;
+
   const decision = await deps.interactions.requestStandaloneToolApproval(
     {
       projectId: req.callerProjectId,
@@ -130,10 +137,14 @@ export async function ensureCrossProjectPeerAccessForAgent(
         prompt,
         description: prompt,
         approvalPrompt: prompt,
+        sourceProjectId: req.callerProjectId,
+        sourceProjectName,
         targetProjectId: req.targetProjectId,
         targetProjectName: req.targetProjectName,
         ...(req.targetAgentId !== undefined ? { targetAgentId: req.targetAgentId } : {}),
-        ...(req.targetAgentName !== undefined ? { targetAgentName: req.targetAgentName } : {})
+        ...(req.targetAgentName !== undefined ? { targetAgentName: req.targetAgentName } : {}),
+        ...(targetAgent !== undefined ? { targetEngineType: targetAgent.engineType } : {}),
+        ...(messagePreview !== undefined ? { message: messagePreview } : {})
       }
     },
     runSignal,

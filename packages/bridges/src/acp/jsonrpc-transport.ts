@@ -6,6 +6,7 @@ import {
   type ProcessGroupKiller,
   type SpawnLike
 } from '../codex/index.js';
+import { spawnBridgeProcess } from '../win32-spawn.js';
 import { ACP_PROTOCOL_VERSION, type AcpLauncherCommand } from './presets-registry.js';
 
 export const DEFAULT_ACP_TIMEOUT_MS = 600_000;
@@ -50,7 +51,10 @@ const UNSUPPORTED_ACP_FLAG_RE =
   /unknown\s+(?:option|flag|argument)|unrecognized\s+(?:option|flag|arguments?)|unexpected\s+argument.*--?(?:experimental-)?acp|invalid\s+option.*acp|no\s+such\s+command.*acp|flag\s+provided\s+but\s+not\s+defined.*acp/i;
 
 export function isUnsupportedAcpLauncherError(message: string): boolean {
-  return /\bENOENT\b|command\s+not\s+found/i.test(message) || UNSUPPORTED_ACP_FLAG_RE.test(message);
+  return (
+    /\b(?:ENOENT|EINVAL)\b|command\s+not\s+found/i.test(message) ||
+    UNSUPPORTED_ACP_FLAG_RE.test(message)
+  );
 }
 
 export async function spawnAndInitializeAcpTransport(options: {
@@ -61,6 +65,7 @@ export async function spawnAndInitializeAcpTransport(options: {
   spawnImpl: SpawnLike;
   killProcessGroupImpl: ProcessGroupKiller;
   signal?: AbortSignal;
+  platform?: NodeJS.Platform;
 }): Promise<AcpSpawnInitResult> {
   const {
     launcher,
@@ -71,16 +76,23 @@ export async function spawnAndInitializeAcpTransport(options: {
     killProcessGroupImpl,
     signal
   } = options;
+  const platform = options.platform ?? process.platform;
 
   let child: ChildProcess;
   try {
-    child = spawnImpl(launcher.command, [...launcher.args], {
-      cwd: workspaceRoot,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      detached: process.platform !== 'win32',
-      windowsHide: true
-    });
+    child = spawnBridgeProcess(
+      spawnImpl,
+      launcher.command,
+      [...launcher.args],
+      {
+        cwd: workspaceRoot,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: platform !== 'win32',
+        windowsHide: true
+      },
+      platform
+    );
   } catch (err) {
     return {
       ok: false,
@@ -338,7 +350,7 @@ export async function spawnAndInitializeAcpTransport(options: {
       'initialize',
       {
         protocolVersion: ACP_PROTOCOL_VERSION,
-        clientInfo: { name: 'fugue', version: '0.9.0' },
+        clientInfo: { name: 'fugue', version: '0.9.1' },
         clientCapabilities: {
           fs: { readTextFile: true, writeTextFile: true },
           terminal: false

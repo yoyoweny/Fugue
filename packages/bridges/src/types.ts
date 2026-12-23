@@ -5,6 +5,7 @@ import type {
   AcpSessionModelInfo,
   AgentEngineType,
   BridgeRuntimeCapabilities,
+  ChatImageAttachment,
   CrossEngineContextHandoff,
   CrossEngineHandoffMode,
   EngineHandleTransportKind,
@@ -105,6 +106,8 @@ export interface BridgeDispatchParams {
   initialSeq?: number;
   workspaceRoot: string;
   prompt: string;
+  /** Optional multimodal image attachments forwarded natively when ACP advertises `promptCapabilities.image`. */
+  attachments?: readonly ChatImageAttachment[];
   /** Optional per-turn model override (takes precedence over bridge default model). */
   model?: string;
   /** Optional per-turn reasoning effort override (`auto` dynamically selects effort by prompt complexity). */

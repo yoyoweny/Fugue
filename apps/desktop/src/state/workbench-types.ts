@@ -23,6 +23,7 @@ import type {
   ProviderCredentialStatus,
   ProviderModelConfigItem,
   RedactedRequestSnapshot,
+  ReferencedPeerSnapshot,
   TokenUsage,
   UserChoiceOption
 } from '@fugue/protocol';
@@ -140,6 +141,8 @@ export interface ChatTurnMessage {
   peerHandoff?: PeerHandoffMetadata;
   /** Optional structured peer origin header metadata when this user message arrived from another agent. */
   peerOrigin?: PeerOriginMetadata;
+  /** Optional snapshots of peer agents explicitly referenced via drag-drop or `@` mention on this user turn. */
+  referencedPeers?: ReferencedPeerSnapshot[];
   role: 'user' | 'assistant' | 'system';
   kind?: 'chat' | 'bridge_fallback' | 'error' | 'aborted';
   turn: number;
@@ -158,6 +161,14 @@ export interface ChatTurnMessage {
   isCredentialError?: boolean;
   errorCode?: 'missing_key' | 'auth_rejected' | 'generic';
   failedPrompt?: string;
+  /** Subtle muted note when a user-aborted engine retry smoothly restored the prior reply. */
+  retryCancelNote?: boolean;
+  /** Optional target engine/model metadata when an engine retry failed before emitting output. */
+  retryFailedTarget?: {
+    engineType: AgentEngineType;
+    modelId: string;
+    providerId?: string;
+  };
   createdAt: number;
 }
 

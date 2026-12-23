@@ -29,9 +29,14 @@ export function StorageCacheSection({
       .catch(() => undefined);
   }, [store]);
 
+  const totalMsgActivity = snapshot.standaloneSessions.reduce(
+    (sum, s) => sum + Math.max(s.messages.length, s.messageCount ?? 0),
+    0
+  );
+
   useEffect(() => {
     refreshStats();
-  }, [refreshStats, snapshot.standaloneSessions.length]);
+  }, [refreshStats, snapshot.standaloneSessions.length, snapshot.activeStandaloneSessionId, totalMsgActivity]);
 
   const handleClearCache = async () => {
     if (clearing) return;

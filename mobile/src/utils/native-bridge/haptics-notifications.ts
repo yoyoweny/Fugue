@@ -1,5 +1,6 @@
 import { Platform } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
+import * as FileSystem from 'expo-file-system';
 import * as Haptics from 'expo-haptics';
 import * as ImagePicker from 'expo-image-picker';
 import * as Notifications from 'expo-notifications';
@@ -7,7 +8,11 @@ import type {
   ChatFileAttachment,
   ChatImageAttachment
 } from '../../core';
-import { compressImageAttachmentIfNeeded, TARGET_JPEG_QUALITY } from '../image-compression';
+import {
+  compressImageAttachmentIfNeeded,
+  isImagePayloadWithinBudget,
+  TARGET_JPEG_QUALITY
+} from '../image-compression';
 
 export function triggerSelectionHaptic(enabled = true): void {
   if (!enabled) return;
@@ -70,7 +75,7 @@ export async function pickImageFromLibrary(): Promise<ChatImageAttachment | null
     rawMime === 'image/gif'
       ? rawMime
       : 'image/jpeg';
-  return compressImageAttachmentIfNeeded(
+  const processed = await compressImageAttachmentIfNeeded(
     {
       id: `img_${Date.now()}`,
       mimeType,
@@ -81,6 +86,7 @@ export async function pickImageFromLibrary(): Promise<ChatImageAttachment | null
     },
     { uri: asset.uri }
   );
+  return isImagePayloadWithinBudget(processed) ? processed : null;
 }
 
 export async function capturePhotoWithCamera(): Promise<ChatImageAttachment | null> {
@@ -97,7 +103,7 @@ export async function capturePhotoWithCamera(): Promise<ChatImageAttachment | nu
   if (result.canceled || !asset || !asset.base64) {
     return null;
   }
-  return compressImageAttachmentIfNeeded(
+  const processed = await compressImageAttachmentIfNeeded(
     {
       id: `cam_${Date.now()}`,
       mimeType: 'image/jpeg',
@@ -108,11 +114,39 @@ export async function capturePhotoWithCamera(): Promise<ChatImageAttachment | nu
     },
     { uri: asset.uri }
   );
+  return isImagePayloadWithinBudget(processed) ? processed : null;
+}
+
+const ALLOWED_TEXT_MIME_TYPES = [
+  'text/*',
+  'application/json',
+  'application/javascript',
+  'application/typescript',
+  'application/xml',
+  'application/yaml',
+  'application/x-yaml',
+  'text/csv',
+  'text/markdown'
+];
+
+function isLikelyBinaryContent(sample: string, fileName: string): boolean {
+  const lowerName = fileName.toLowerCase();
+  if (/\.(pdf|png|jpe?g|webp|gif|zip|tar|gz|7z|rar|exe|dmg|apk|ipa|mp4|mov|mp3|wav)$/i.test(lowerName)) {
+    return true;
+  }
+  const head = sample.slice(0, 512);
+  if (head.startsWith('%PDF-') || head.startsWith('PK\x03\x04')) return true;
+  let nulOrControl = 0;
+  for (let i = 0; i < head.length; i += 1) {
+    const code = head.charCodeAt(i);
+    if (code === 0 || code === 0xfffd) nulOrControl += 1;
+  }
+  return head.length > 0 && nulOrControl / head.length > 0.08;
 }
 
 export async function pickTextOrCodeDocument(): Promise<ChatFileAttachment | null> {
   const result = await DocumentPicker.getDocumentAsync({
-    type: ['text/*', 'application/json', 'application/javascript', 'application/xml', '*/*'],
+    type: ALLOWED_TEXT_MIME_TYPES,
     copyToCacheDirectory: true
   });
   const asset = result.assets?.[0];
@@ -121,10 +155,19 @@ export async function pickTextOrCodeDocument(): Promise<ChatFileAttachment | nul
   }
   let textContent = '';
   try {
-    const res = await fetch(asset.uri);
-    textContent = await res.text();
+    textContent = await FileSystem.readAsStringAsync(asset.uri, {
+      encoding: FileSystem.EncodingType.UTF8
+    });
   } catch {
-    textContent = `[Attached file: ${asset.name}]`;
+    try {
+      const res = await fetch(asset.uri);
+      textContent = await res.text();
+    } catch {
+      return null;
+    }
+  }
+  if (!textContent || isLikelyBinaryContent(textContent, asset.name)) {
+    return null;
   }
   const truncated = textContent.length > 64_000;
   return {

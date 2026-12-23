@@ -143,6 +143,7 @@ export function createSessionHostCoordinator(
           orchestrator: state.orchestrator,
           peerBridge,
           resourceGovernor: state.resourceGovernor,
+          anchors: state.anchors,
           trace: state.trace,
           nowFn: state.nowFn,
           knowledge: state.knowledge,

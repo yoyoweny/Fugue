@@ -19,8 +19,9 @@ import type { AgentSessionMessageCache, CachedSessionMessageRow, SqlRow } from '
 
 export const UPSERT_SESSION_MESSAGE_SQL = `INSERT INTO session_messages (
   agent_id, project_id, seq_order, message_id, run_id, model_id, origin_provider,
-  origin_engine_type, handoff_summary_json, role, turn_index, blocks_json, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  origin_engine_type, handoff_summary_json, peer_origin_json, referenced_peers_json,
+  role, turn_index, blocks_json, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(agent_id, seq_order) DO UPDATE SET
   project_id = excluded.project_id,
   message_id = excluded.message_id,
@@ -29,6 +30,8 @@ ON CONFLICT(agent_id, seq_order) DO UPDATE SET
   origin_provider = excluded.origin_provider,
   origin_engine_type = excluded.origin_engine_type,
   handoff_summary_json = excluded.handoff_summary_json,
+  peer_origin_json = excluded.peer_origin_json,
+  referenced_peers_json = excluded.referenced_peers_json,
   role = excluded.role,
   turn_index = excluded.turn_index,
   blocks_json = excluded.blocks_json,
@@ -45,6 +48,8 @@ export function isRowContentIdentical(
     a.originProvider === b.originProvider &&
     a.originEngineType === b.originEngineType &&
     a.handoffSummaryJson === b.handoffSummaryJson &&
+    a.peerOriginJson === b.peerOriginJson &&
+    a.referencedPeersJson === b.referencedPeersJson &&
     a.role === b.role &&
     a.turnIndex === b.turnIndex &&
     a.blocksJson === b.blocksJson &&
@@ -59,7 +64,9 @@ export function isSameRefAndMeta(
   modelId: string | null,
   originProvider: ProviderFamily | null,
   originEngineType: MessageOriginEngineType | null,
-  handoffSummaryJson: string | null
+  handoffSummaryJson: string | null,
+  peerOriginJson: string | null,
+  referencedPeersJson: string | null
 ): boolean {
   return (
     prev !== undefined &&
@@ -69,7 +76,9 @@ export function isSameRefAndMeta(
     prev.modelId === modelId &&
     prev.originProvider === originProvider &&
     prev.originEngineType === originEngineType &&
-    prev.handoffSummaryJson === handoffSummaryJson
+    prev.handoffSummaryJson === handoffSummaryJson &&
+    prev.peerOriginJson === peerOriginJson &&
+    prev.referencedPeersJson === referencedPeersJson
   );
 }
 
@@ -90,6 +99,8 @@ export function runUpsertSessionRow(
     row.originProvider,
     row.originEngineType,
     row.handoffSummaryJson,
+    row.peerOriginJson,
+    row.referencedPeersJson,
     row.role,
     row.turnIndex,
     row.blocksJson,
@@ -104,7 +115,8 @@ export function hydrateAgentSessionMessageCache(
   const rows = conn
     .prepare(
       `SELECT seq_order, message_id, run_id, model_id, origin_provider, origin_engine_type,
-              handoff_summary_json, role, turn_index, blocks_json, created_at
+              handoff_summary_json, peer_origin_json, referenced_peers_json,
+              role, turn_index, blocks_json, created_at
          FROM session_messages
         WHERE agent_id = ?
         ORDER BY seq_order ASC`
@@ -128,6 +140,8 @@ export function hydrateAgentSessionMessageCache(
       originProvider,
       originEngineType,
       handoffSummaryJson: asOptionalString(row.handoff_summary_json) ?? null,
+      peerOriginJson: asOptionalString(row.peer_origin_json) ?? null,
+      referencedPeersJson: asOptionalString(row.referenced_peers_json) ?? null,
       role: asString(row.role, 'role') as MessageRole,
       turnIndex: asNumber(row.turn_index, 'turn_index'),
       blocksJson: asString(row.blocks_json, 'blocks_json'),

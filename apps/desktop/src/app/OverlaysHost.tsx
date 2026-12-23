@@ -1,4 +1,4 @@
-import { Suspense, lazy } from 'react';
+import { Suspense, lazy, useEffect } from 'react';
 import type {
   AgentInstanceSummary,
   ProjectWorkspace,
@@ -137,6 +137,17 @@ export function OverlaysHost({
     store.openCitation(docId, firstLine, lastLine);
   };
 
+  useEffect(() => {
+    if (
+      commandPaletteOpen &&
+      activeAgent &&
+      !isStandaloneActive &&
+      (!overlaySlice.workspaceTree || overlaySlice.workspaceTree.length === 0)
+    ) {
+      void store.loadWorkspaceTree(activeAgent.agentId).catch(() => undefined);
+    }
+  }, [activeAgent, commandPaletteOpen, isStandaloneActive, overlaySlice.workspaceTree, store]);
+
   return (
     <>
       <CommandPalette
@@ -173,12 +184,17 @@ export function OverlaysHost({
           store.insertComposerChip(targetId, { workspaceFilePath: filePath });
         }}
         onSwitchModel={(modelId, engineType = 'native') => {
+          const matchedDirect =
+            engineType === 'native'
+              ? enabledModels.find((m) => m.modelId === modelId)
+              : undefined;
           if (overlaySlice.newChatDraft) {
-            store.setDraftModel(engineType, modelId);
+            store.setDraftModel(engineType, modelId, matchedDirect?.providerId);
           } else if (activeAgent) {
             void store.updateAgentConfig(activeAgent.agentId, {
               engineType,
-              modelId
+              modelId,
+              ...(matchedDirect?.providerId ? { providerId: matchedDirect.providerId } : {})
             });
           }
         }}

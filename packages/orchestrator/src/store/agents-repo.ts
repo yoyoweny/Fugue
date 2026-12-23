@@ -20,9 +20,9 @@ export class AgentsRepo {
     this.conn
       .prepare(
         `INSERT INTO agents (
-          agent_id, project_id, display_name, engine_type, model_id,
+          agent_id, project_id, display_name, engine_type, model_id, provider_id,
           isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, archived_at, lifecycle_state, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         agent.agentId,
@@ -30,6 +30,7 @@ export class AgentsRepo {
         agent.displayName,
         agent.engineType,
         agent.modelId,
+        agent.providerId ?? null,
         agent.isolationMode,
         agent.baseBranch ?? null,
         agent.worktreePath ?? null,
@@ -50,7 +51,7 @@ export class AgentsRepo {
   getAgent(agentId: string): AgentInstanceSummary | undefined {
     const row = this.conn
       .prepare(
-        `SELECT agent_id, project_id, display_name, engine_type, model_id,
+        `SELECT agent_id, project_id, display_name, engine_type, model_id, provider_id,
                 isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, archived_at, lifecycle_state, created_at
            FROM agents
           WHERE agent_id = ?`
@@ -62,7 +63,7 @@ export class AgentsRepo {
   listProjectAgents(projectId: string): AgentInstanceSummary[] {
     const rows = this.conn
       .prepare(
-        `SELECT agent_id, project_id, display_name, engine_type, model_id,
+        `SELECT agent_id, project_id, display_name, engine_type, model_id, provider_id,
                 isolation_mode, base_branch, worktree_path, worktree_branch, reasoning_effort, permission_mode, archived_at, lifecycle_state, created_at
            FROM agents
           WHERE project_id = ?
@@ -240,6 +241,14 @@ export class AgentsRepo {
       const nextDisplayName = params.displayName ?? existing.displayName;
       const nextEngineType = params.engineType ?? existing.engineType;
       const nextModelId = params.modelId ?? existing.modelId;
+      const nextProviderId: string | undefined =
+        nextEngineType !== 'native'
+          ? undefined
+          : params.providerId !== undefined
+            ? params.providerId.trim().toLowerCase() || undefined
+            : params.modelId !== undefined && params.modelId !== existing.modelId
+              ? undefined
+              : existing.providerId;
       const nextIsolationMode = params.isolationMode ?? existing.isolationMode;
       const nextReasoningEffort: ReasoningEffortLevel | undefined =
         params.reasoningEffort !== undefined
@@ -262,6 +271,7 @@ export class AgentsRepo {
               SET display_name = ?,
                   engine_type = ?,
                   model_id = ?,
+                  provider_id = ?,
                   isolation_mode = ?,
                   reasoning_effort = ?,
                   permission_mode = ?,
@@ -272,6 +282,7 @@ export class AgentsRepo {
           nextDisplayName,
           nextEngineType,
           nextModelId,
+          nextProviderId ?? null,
           nextIsolationMode,
           nextReasoningEffort ?? null,
           nextPermissionMode ?? null,

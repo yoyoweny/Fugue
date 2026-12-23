@@ -79,19 +79,20 @@ const FILE_EXTENSIONS_NOT_TLDS = new Set([
 ]);
 
 export function pathBasename(rawPath: string): string {
-  const normalized = rawPath.replace(/\/+$/, '');
+  const normalized = rawPath.replace(/\\/g, '/').replace(/\/+$/, '');
   const idx = normalized.lastIndexOf('/');
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
 
 export function splitRelativePath(relPath: string): { dir: string; base: string } {
-  const idx = relPath.lastIndexOf('/');
+  const normalized = relPath.replace(/\\/g, '/');
+  const idx = normalized.lastIndexOf('/');
   if (idx < 0) {
-    return { dir: '', base: relPath };
+    return { dir: '', base: normalized };
   }
   return {
-    dir: relPath.slice(0, idx),
-    base: relPath.slice(idx + 1)
+    dir: normalized.slice(0, idx),
+    base: normalized.slice(idx + 1)
   };
 }
 

@@ -102,13 +102,19 @@ export function registerSessionRpcMethods(ctx: SessionRpcRegistrationContext): v
         ? livePendingChoices
         : undefined;
     const liveAcpHandle = sessionHost?.getLiveAcpHandleOverlay?.(agentId);
-    return orchestrator.getAgentHistory(projectId, agentId, {
+    const agentSummary = orchestrator.store.getAgent(agentId);
+    const history = orchestrator.getAgentHistory(projectId, agentId, {
       ...(limit !== undefined ? { limit: Math.floor(limit) } : {}),
       ...(beforeMessageId !== undefined ? { beforeMessageId } : {}),
       ...(effectiveApprovals !== undefined ? { livePendingApprovals: effectiveApprovals } : {}),
       ...(effectiveChoices !== undefined ? { livePendingChoices: effectiveChoices } : {}),
       ...(liveAcpHandle !== undefined ? { liveAcpHandle } : {})
     });
+    return {
+      ...history,
+      ...(agentSummary ? { agentLifecycleState: agentSummary.lifecycleState } : {}),
+      isRunning
+    };
   });
 
   registerMethod('session.searchMessages', (params): SessionSearchMessagesRpcResult => {
@@ -139,10 +145,12 @@ export function registerSessionRpcMethods(ctx: SessionRpcRegistrationContext): v
     const agentId = readRpcRequiredString(params, 'agentId');
     const attachments = parseRpcImageAttachments(params);
     const fileAttachments = parseRpcFileAttachments(params);
+    const referencedPeerAgentIds = readRpcOptionalStringArray(params, 'referencedPeerAgentIds');
     let prompt: string;
     if (
       (attachments && attachments.length > 0) ||
-      (fileAttachments && fileAttachments.length > 0)
+      (fileAttachments && fileAttachments.length > 0) ||
+      (referencedPeerAgentIds && referencedPeerAgentIds.length > 0)
     ) {
       if (params.prompt === undefined || params.prompt === null) {
         prompt = '';
@@ -160,7 +168,6 @@ export function registerSessionRpcMethods(ctx: SessionRpcRegistrationContext): v
     const compactFocus = readRpcOptionalString(params, 'compactFocus');
     const reasoningEffort = readRpcOptionalReasoningEffort(params);
     const permissionMode = readRpcOptionalPermissionMode(params);
-    const referencedPeerAgentIds = readRpcOptionalStringArray(params, 'referencedPeerAgentIds');
 
     let executionMode: ExecutionMode | undefined;
     if (params.executionMode !== undefined && params.executionMode !== null) {

@@ -78,6 +78,13 @@ export interface PeerOriginMetadata {
   senderProjectId?: string;
 }
 
+export interface ReferencedPeerSnapshot {
+  agentId: string;
+  displayName: string;
+  engineType: AgentEngineType;
+  projectId?: string;
+}
+
 export function resolveEnginePeerCollabCapability(
   engineType: AgentEngineType,
   options?: { mcpSupported?: boolean }
@@ -112,6 +119,8 @@ export interface AgentInstanceSummary {
   /** Optional collaboration capability for this engine (`bidirectional` vs read-only `context_only`). */
   peerCollabCapability?: PeerCollabCapability;
   modelId: string;
+  /** Optional logical provider account ID disambiguating colliding Direct API model IDs. */
+  providerId?: string;
   isolationMode: WorkspaceIsolationMode;
   /** Base Git branch associated with this agent when created inside a Git project. */
   baseBranch?: string;

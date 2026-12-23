@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,8 @@ import type {
   CloudAuthSession,
   CloudDeltaPullResponse,
   CloudDeltaPushResponse,
-  E2eeEncryptedEnvelope
+  E2eeEncryptedEnvelope,
+  SyncedConversationMessagePayload
 } from '@fugue/protocol';
 import {
   deflateWsPayload,
@@ -33,6 +34,34 @@ function makeEnvelope(payloadText: string, deviceId: string, ts: number): E2eeEn
     updatedAt: ts,
     updatedByDeviceId: deviceId
   };
+}
+
+function encryptRealPayload(key: Buffer, value: unknown, deviceId: string, ts: number): E2eeEncryptedEnvelope {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const plaintext = Buffer.from(JSON.stringify(value), 'utf8');
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  return {
+    version: 1,
+    kdfSaltBase64: randomBytes(16).toString('base64'),
+    ivBase64: iv.toString('base64'),
+    ciphertextBase64: ciphertext.toString('base64'),
+    authTagBase64: cipher.getAuthTag().toString('base64'),
+    keyFingerprint: 'fp_p0_compat',
+    revision: 1,
+    updatedAt: ts,
+    updatedByDeviceId: deviceId
+  };
+}
+
+function decryptRealPayload<T>(key: Buffer, env: E2eeEncryptedEnvelope): T {
+  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(env.ivBase64, 'base64'));
+  decipher.setAuthTag(Buffer.from(env.authTagBase64, 'base64'));
+  const plaintext = Buffer.concat([
+    decipher.update(Buffer.from(env.ciphertextBase64, 'base64')),
+    decipher.final()
+  ]);
+  return JSON.parse(plaintext.toString('utf8')) as T;
 }
 
 function rawHttpRequest(params: {
@@ -531,7 +560,7 @@ describe('Phase 4 Network & Storage Chassis Optimization', () => {
     plainWs.close();
   });
 
-  it('compacts old delta events safely while preserving monotonic seq, deleted tombstones, pagination, and incremental auto_vacuum storage metrics', async () => {
+  it('preserves 100% of active conversation transcript turns across compaction while purging expired tombstoned conversations and supporting incremental auto_vacuum', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'fugue-cloud-phase4-'));
     tempDirs.push(dir);
     const dbPath = join(dir, 'cloud-phase4.sqlite');
@@ -560,18 +589,21 @@ describe('Phase 4 Network & Storage Chassis Optimization', () => {
     expect(readyRes.body.toString('utf8')).not.toContain(dir);
 
     const now = Date.now();
-    const oldTs = now - 40 * 24 * 60 * 60 * 1000;
+    const oldTs = now - 35 * 24 * 60 * 60 * 1000;
+    const recentDeletedTs = now - 24 * 60 * 60 * 1000;
     const recentTs = now - 60 * 60 * 1000;
     const bodyPad = 'redundant historical delta payload '.repeat(40);
 
-    // 1) Push 120 old events for conv_live, then newer LWW snapshots, then 10 recent events
+    // 1) Active conversation conv_live: 120 turns (>50) aged 35d (>31d), newer LWW snapshots
+    // (including a deleted conversation_plan item which must NOT mark the conversation deleted),
+    // plus 10 recent turns => 130 total active turns.
     const oldLiveEvents = Array.from({ length: 120 }, (_, i) => ({
-      eventId: `evt_old_${i}`,
+      eventId: `evt_live_old_${i}`,
       conversationId: 'conv_live',
       eventType: i % 2 === 0 ? ('message.user' as const) : ('message.assistant_result' as const),
       calibratedTsMs: oldTs + i,
       deviceId: 'mac-bench',
-      envelope: makeEnvelope(`${bodyPad}-${i}`, 'mac-bench', oldTs + i)
+      envelope: makeEnvelope(`${bodyPad}-live-${i}`, 'mac-bench', oldTs + i)
     }));
     await rawHttpRequest({
       url: `${baseUrl}/v1/delta/push`,
@@ -602,12 +634,20 @@ describe('Phase 4 Network & Storage Chassis Optimization', () => {
               calibratedTsMs: recentTs + 1,
               deviceId: 'mac-bench',
               envelope: makeEnvelope('live card snapshot', 'mac-bench', recentTs + 1)
+            },
+            {
+              itemKind: 'conversation_plan',
+              itemKey: 'plan:conv_live',
+              calibratedTsMs: recentTs + 2,
+              deviceId: 'mac-bench',
+              deleted: true,
+              envelope: makeEnvelope('cleared plan item', 'mac-bench', recentTs + 2)
             }
           ],
           events: Array.from({ length: 10 }, (_, i) => ({
-            eventId: `evt_recent_${i}`,
+            eventId: `evt_live_recent_${i}`,
             conversationId: 'conv_live',
-            eventType: 'message.user',
+            eventType: i % 2 === 0 ? 'message.user' : 'message.assistant_result',
             calibratedTsMs: recentTs + 10 + i,
             deviceId: 'mac-bench',
             envelope: makeEnvelope(`recent message ${i}`, 'mac-bench', recentTs + 10 + i)
@@ -617,20 +657,62 @@ describe('Phase 4 Network & Storage Chassis Optimization', () => {
       )
     });
 
-    // 2) Push 80 events for conv_deleted + conversation.deleted tombstone event & deleted meta tombstone
-    const deletedEvents = Array.from({ length: 80 }, (_, i) => ({
-      eventId: `evt_del_${i}`,
-      conversationId: 'conv_deleted',
-      eventType: 'message.user' as const,
-      calibratedTsMs: recentTs + 100 + i,
+    // 2) Recently deleted conversation conv_recent_deleted (1 day old < 30d retention): kept within grace window
+    await rawHttpRequest({
+      url: `${baseUrl}/v1/delta/push`,
+      method: 'POST',
+      headers,
+      body: Buffer.from(
+        JSON.stringify({
+          deviceId: 'mac-bench',
+          clientSentAtMs: recentDeletedTs,
+          items: [
+            {
+              itemKind: 'conversation_meta',
+              itemKey: 'conv_recent_deleted',
+              calibratedTsMs: recentDeletedTs,
+              deviceId: 'mac-bench',
+              deleted: true,
+              envelope: makeEnvelope('recent tombstone', 'mac-bench', recentDeletedTs)
+            }
+          ],
+          events: [
+            ...Array.from({ length: 20 }, (_, i) => ({
+              eventId: `evt_recent_del_${i}`,
+              conversationId: 'conv_recent_deleted',
+              eventType: 'message.user' as const,
+              calibratedTsMs: recentDeletedTs - 1000 + i,
+              deviceId: 'mac-bench',
+              envelope: makeEnvelope(`recent deleted turn ${i}`, 'mac-bench', recentDeletedTs - 1000 + i)
+            })),
+            {
+              eventId: 'evt_tombstone_recent_deleted',
+              conversationId: 'conv_recent_deleted',
+              eventType: 'conversation.deleted' as const,
+              calibratedTsMs: recentDeletedTs,
+              deviceId: 'mac-bench',
+              envelope: makeEnvelope('recent deleted tombstone', 'mac-bench', recentDeletedTs)
+            }
+          ]
+        }),
+        'utf8'
+      )
+    });
+
+    // 3) Expired deleted conversation conv_old_deleted (35 days old > 30d retention): 100 pre-tombstone events purged
+    const expiredDeletedEvents = Array.from({ length: 100 }, (_, i) => ({
+      eventId: `evt_old_del_${i}`,
+      conversationId: 'conv_old_deleted',
+      eventType: i % 2 === 0 ? ('message.user' as const) : ('message.assistant_result' as const),
+      calibratedTsMs: oldTs + 1000 + i,
       deviceId: 'mac-bench',
-      envelope: makeEnvelope(`${bodyPad}-del-${i}`, 'mac-bench', recentTs + 100 + i)
+      envelope: makeEnvelope(`${bodyPad}-old-del-${i}`, 'mac-bench', oldTs + 1000 + i)
     }));
     await rawHttpRequest({
       url: `${baseUrl}/v1/delta/push`,
       method: 'POST',
       headers,
-      body: Buffer.from(JSON.stringify({ deviceId: 'mac-bench', clientSentAtMs: recentTs, events: deletedEvents }), 'utf8')
+      body: Buffer.from(JSON.stringify({ deviceId: 'mac-bench', clientSentAtMs: oldTs, events: expiredDeletedEvents }), 'utf8')
     });
     await rawHttpRequest({
       url: `${baseUrl}/v1/delta/push`,
@@ -639,25 +721,25 @@ describe('Phase 4 Network & Storage Chassis Optimization', () => {
       body: Buffer.from(
         JSON.stringify({
           deviceId: 'mac-bench',
-          clientSentAtMs: now,
+          clientSentAtMs: oldTs + 2000,
           items: [
             {
               itemKind: 'conversation_meta',
-              itemKey: 'conv_deleted',
-              calibratedTsMs: now,
+              itemKey: 'conv_old_deleted',
+              calibratedTsMs: oldTs + 2000,
               deviceId: 'mac-bench',
               deleted: true,
-              envelope: makeEnvelope('tombstone', 'mac-bench', now)
+              envelope: makeEnvelope('expired tombstone', 'mac-bench', oldTs + 2000)
             }
           ],
           events: [
             {
-              eventId: 'evt_tombstone_conv_deleted',
-              conversationId: 'conv_deleted',
+              eventId: 'evt_tombstone_old_deleted',
+              conversationId: 'conv_old_deleted',
               eventType: 'conversation.deleted',
-              calibratedTsMs: now,
+              calibratedTsMs: oldTs + 2000,
               deviceId: 'mac-bench',
-              envelope: makeEnvelope('deleted tombstone', 'mac-bench', now)
+              envelope: makeEnvelope('expired deleted tombstone', 'mac-bench', oldTs + 2000)
             }
           ]
         }),
@@ -668,10 +750,11 @@ describe('Phase 4 Network & Storage Chassis Optimization', () => {
     store.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     const preStats = store.getStorageStats();
     const preFull = store.pullDelta(session.user.userId, { afterSeq: 0, limit: 500 });
-    expect(preFull.events).toHaveLength(211);
+    expect(preFull.events).toHaveLength(252);
     const preLatestSeq = preFull.latestSeq;
 
-    // 3) Run compaction keeping recent 20 per conversation beyond 30d window
+    // Run compaction with 30d retention: must NEVER touch conv_live (130 turns) or conv_recent_deleted (1d old),
+    // and must cleanly purge all 100 pre-tombstone events from conv_old_deleted (35d old).
     const c1 = store.compactUserSyncEvents(session.user.userId, {
       now,
       retentionWindowMs: 30 * 24 * 60 * 60 * 1000,
@@ -679,11 +762,11 @@ describe('Phase 4 Network & Storage Chassis Optimization', () => {
       minEventsThreshold: 10,
       incrementalVacuumPages: 500
     });
-    expect(c1.deletedByTombstone).toBe(80);
-    expect(c1.deletedByRetention).toBe(110);
-    expect(c1.deletedEvents).toBe(190);
-    expect(c1.preservedTombstoneEvents).toBe(1);
-    expect(c1.remainingEvents).toBe(21);
+    expect(c1.deletedByTombstone).toBe(100);
+    expect(c1.deletedByRetention).toBe(0);
+    expect(c1.deletedEvents).toBe(100);
+    expect(c1.preservedTombstoneEvents).toBe(2);
+    expect(c1.remainingEvents).toBe(152);
     expect(c1.latestSeq).toBe(preLatestSeq);
     expect(c1.vacuumed).toBe(true);
 
@@ -695,25 +778,25 @@ describe('Phase 4 Network & Storage Chassis Optimization', () => {
       minEventsThreshold: 10
     });
     expect(c2.deletedEvents).toBe(0);
-    expect(c2.remainingEvents).toBe(21);
+    expect(c2.remainingEvents).toBe(152);
     expect(c2.latestSeq).toBe(preLatestSeq);
 
     store.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     const postStats = store.getStorageStats();
     console.log(
-      `[phase4-bench][compaction] preEvents=211 postEvents=${c1.remainingEvents} preStorageBytes=${preStats.storageBytes} postStorageBytes=${postStats.storageBytes} prePages=${preStats.pageCount} postPages=${postStats.pageCount}`
+      `[phase4-bench][compaction-p0] livePreserved=130/130 preEvents=252 postEvents=${c1.remainingEvents} preStorageBytes=${preStats.storageBytes} postStorageBytes=${postStats.storageBytes} prePages=${preStats.pageCount} postPages=${postStats.pageCount}`
     );
     expect(postStats.pageCount).toBeLessThan(preStats.pageCount);
     expect(postStats.dbBytes).toBeLessThan(preStats.dbBytes);
     expect(postStats.storageBytes).toBeLessThan(preStats.storageBytes);
 
-    // 4) Cold-sync pagination (limit=5) stays ordered, zero conv_deleted message resurrection, tombstones preserved
+    // Fresh device cold-sync pagination (afterSeq=0, limit=40) retains 100% of conv_live's 130 turns
     let cursor = 0;
     const pulledEvents: CloudDeltaPullResponse['events'] = [];
     const pulledItems: CloudDeltaPullResponse['items'] = [];
     for (let page = 0; page < 20; page += 1) {
       const pageRes = await rawHttpRequest({
-        url: `${baseUrl}/v1/delta/pull?afterSeq=${cursor}&limit=5`,
+        url: `${baseUrl}/v1/delta/pull?afterSeq=${cursor}&limit=40`,
         headers: { Authorization: `Bearer ${session.accessToken}` }
       });
       expect(pageRes.status).toBe(200);
@@ -728,10 +811,19 @@ describe('Phase 4 Network & Storage Chassis Optimization', () => {
       cursor = parsed.latestSeq;
     }
 
-    expect(pulledEvents).toHaveLength(21);
-    expect(pulledEvents.some((e) => e.conversationId === 'conv_deleted' && e.eventType !== 'conversation.deleted')).toBe(false);
-    expect(pulledEvents.some((e) => e.eventId === 'evt_tombstone_conv_deleted')).toBe(true);
-    expect(pulledItems.find((i) => i.itemKey === 'conv_deleted')?.deleted).toBe(true);
+    expect(pulledEvents).toHaveLength(152);
+    const liveConvEvents = pulledEvents.filter((e) => e.conversationId === 'conv_live');
+    expect(liveConvEvents).toHaveLength(130);
+    expect(liveConvEvents[0]?.eventId).toBe('evt_live_old_0');
+    expect(liveConvEvents[119]?.eventId).toBe('evt_live_old_119');
+    expect(liveConvEvents[129]?.eventId).toBe('evt_live_recent_9');
+
+    expect(
+      pulledEvents.some((e) => e.conversationId === 'conv_old_deleted' && e.eventType !== 'conversation.deleted')
+    ).toBe(false);
+    expect(pulledEvents.some((e) => e.eventId === 'evt_tombstone_old_deleted')).toBe(true);
+    expect(pulledEvents.filter((e) => e.conversationId === 'conv_recent_deleted')).toHaveLength(21);
+    expect(pulledItems.find((i) => i.itemKey === 'conv_old_deleted')?.deleted).toBe(true);
     expect(pulledItems.find((i) => i.itemKey === 'card:conv_live')).toBeTruthy();
 
     // Monotonic cursor never regresses on new writes after compaction
@@ -759,5 +851,126 @@ describe('Phase 4 Network & Storage Chassis Optimization', () => {
     });
     const ack = JSON.parse(afterCompactPush.body.toString('utf8')) as CloudDeltaPushResponse;
     expect(ack.latestSeq).toBe(preLatestSeq + 1);
+  });
+
+  it('preserves new SyncedConversationMessagePayload optional fields verbatim and negotiates gzip cleanly with NSURLSession, OkHttp, and fetch Accept-Encoding headers', async () => {
+    const { baseUrl, session } = await bootServer();
+    const encKey = randomBytes(32);
+    const ts = Date.now();
+    const headers = {
+      Authorization: `Bearer ${session.accessToken}`,
+      'Content-Type': 'application/json'
+    };
+
+    const payload: SyncedConversationMessagePayload = {
+      messageId: 'msg_fwd_compat_1',
+      conversationId: 'conv_fwd_compat',
+      role: 'assistant',
+      text: `Delegated review summary.\n${'details '.repeat(180)}`,
+      modelId: 'claude-sonnet-4-5',
+      originEngineType: 'acp:claude-code',
+      originModelId: 'claude-sonnet-4-5',
+      referencedPeers: [
+        {
+          agentId: 'peer-cloud',
+          displayName: 'Cloud Lead',
+          engineType: 'acp:codex',
+          projectId: 'proj-main'
+        }
+      ],
+      peerOrigin: {
+        senderAgentId: 'peer-orch',
+        senderDisplayName: 'PC Lead',
+        senderEngineType: 'acp:claude-code',
+        senderProjectId: 'proj-main'
+      },
+      peerHandoff: {
+        direction: 'outgoing',
+        peerAgentId: 'peer-cloud',
+        peerDisplayName: 'Cloud Lead',
+        peerEngineType: 'acp:codex',
+        status: 'replied',
+        summary: 'Verified compaction preservation cleanly.',
+        targetRunId: 'run-peer-1'
+      },
+      responseVersions: [
+        {
+          id: 'ver-1',
+          text: 'Initial candidate response.',
+          engineType: 'acp:codex',
+          modelId: 'gpt-5-codex',
+          createdAt: ts - 500
+        },
+        {
+          id: 'ver-2',
+          text: 'Refined final response.',
+          thinking: 'Condensed reasoning summary.',
+          engineType: 'acp:claude-code',
+          modelId: 'claude-sonnet-4-5',
+          createdAt: ts
+        }
+      ],
+      calibratedTsMs: ts,
+      sourceDeviceId: 'mac-bench'
+    };
+
+    const pushBody = gzipSync(
+      Buffer.from(
+        JSON.stringify({
+          deviceId: 'mac-bench',
+          clientSentAtMs: ts,
+          events: [
+            {
+              eventId: 'evt_fwd_compat_1',
+              conversationId: 'conv_fwd_compat',
+              eventType: 'message.assistant_result',
+              calibratedTsMs: ts,
+              deviceId: 'mac-bench',
+              envelope: encryptRealPayload(encKey, payload, 'mac-bench', ts)
+            }
+          ]
+        }),
+        'utf8'
+      )
+    );
+    const pushRes = await rawHttpRequest({
+      url: `${baseUrl}/v1/delta/push`,
+      method: 'POST',
+      headers: { ...headers, 'Content-Encoding': 'gzip' },
+      body: pushBody
+    });
+    expect(pushRes.status).toBe(200);
+
+    // iOS NSURLSession (`gzip, deflate, br`) & Android OkHttp (`gzip`)
+    for (const acceptEncoding of ['gzip, deflate, br', 'gzip']) {
+      const pullRes = await rawHttpRequest({
+        url: `${baseUrl}/v1/delta/pull?afterSeq=0`,
+        headers: {
+          Authorization: `Bearer ${session.accessToken}`,
+          'Accept-Encoding': acceptEncoding
+        }
+      });
+      expect(pullRes.status).toBe(200);
+      expect(pullRes.headers['content-encoding']).toBe('gzip');
+      expect(String(pullRes.headers.vary ?? '').toLowerCase()).toContain('accept-encoding');
+      const pulled = JSON.parse(gunzipSync(pullRes.body).toString('utf8')) as CloudDeltaPullResponse;
+      expect(pulled.events).toHaveLength(1);
+      const decrypted = decryptRealPayload<SyncedConversationMessagePayload>(
+        encKey,
+        pulled.events[0]!.envelope
+      );
+      expect(decrypted).toEqual(payload);
+    }
+
+    // Standard Node / Electron fetch() transparent handling
+    const fetchPull = await fetch(`${baseUrl}/v1/delta/pull?afterSeq=0`, {
+      headers: { Authorization: `Bearer ${session.accessToken}` }
+    });
+    expect(fetchPull.status).toBe(200);
+    expect(fetchPull.headers.get('vary')?.toLowerCase()).toContain('accept-encoding');
+    const fetchedJson = (await fetchPull.json()) as CloudDeltaPullResponse;
+    expect(decryptRealPayload<SyncedConversationMessagePayload>(encKey, fetchedJson.events[0]!.envelope)).toEqual(
+      payload
+    );
   });
 });

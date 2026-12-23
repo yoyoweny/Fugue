@@ -5,6 +5,8 @@ import {
   type CanonicalMessage,
   type CloudSyncEventRecord,
   type MessageOriginEngineType,
+  type PeerOriginMetadata,
+  type ReferencedPeerSnapshot,
   type SyncedConversationMessagePayload,
   type SyncedConversationMetaPayload
 } from '@fugue/protocol';
@@ -332,11 +334,48 @@ export async function applyIncomingConversationEvent(
     typeof msgPayload.originModelId === 'string' && msgPayload.originModelId.trim().length > 0
       ? msgPayload.originModelId.trim() : role === 'assistant' ? modelId : undefined;
   const handoffSummary = sanitizeRemoteHandoffSummary(msgPayload.handoffSummary);
+  const rawOrigin = isRecord(msgPayload.peerOrigin) ? msgPayload.peerOrigin : undefined;
+  const peerOrigin: PeerOriginMetadata | undefined =
+    rawOrigin &&
+    typeof rawOrigin['senderAgentId'] === 'string' &&
+    typeof rawOrigin['senderDisplayName'] === 'string' &&
+    typeof rawOrigin['senderEngineType'] === 'string' &&
+    isValidAgentEngineType(rawOrigin['senderEngineType'])
+      ? {
+          senderAgentId: rawOrigin['senderAgentId'],
+          senderDisplayName: rawOrigin['senderDisplayName'],
+          senderEngineType: rawOrigin['senderEngineType'],
+          ...(typeof rawOrigin['senderProjectId'] === 'string'
+            ? { senderProjectId: rawOrigin['senderProjectId'] }
+            : {})
+        }
+      : undefined;
+  const referencedPeers: ReferencedPeerSnapshot[] | undefined = Array.isArray(
+    msgPayload.referencedPeers
+  )
+    ? msgPayload.referencedPeers
+        .filter(
+          (item): item is ReferencedPeerSnapshot =>
+            isRecord(item) &&
+            typeof item['agentId'] === 'string' &&
+            typeof item['displayName'] === 'string' &&
+            typeof item['engineType'] === 'string' &&
+            isValidAgentEngineType(item['engineType'])
+        )
+        .map((item) => ({
+          agentId: item.agentId,
+          displayName: item.displayName,
+          engineType: item.engineType,
+          ...(typeof item.projectId === 'string' ? { projectId: item.projectId } : {})
+        }))
+    : undefined;
   const newCanonical: CanonicalMessage = {
     id: messageId, role, turnIndex: currentMessages.length + 1, blocks: [{ type: 'text', text }], createdAt: tsMs,
     ...(originEngineType !== undefined ? { originEngineType } : {}),
     ...(originModelId !== undefined ? { originModelId } : {}),
-    ...(handoffSummary !== undefined ? { handoffSummary } : {})
+    ...(handoffSummary !== undefined ? { handoffSummary } : {}),
+    ...(peerOrigin !== undefined ? { peerOrigin } : {}),
+    ...(referencedPeers && referencedPeers.length > 0 ? { referencedPeers } : {})
   };
   const merged = mergeConversationMessageSorted(currentMessages, newCanonical);
   const insertedTurn = merged.find((m) => m.id === messageId)?.turnIndex ?? merged.length;
@@ -355,7 +394,15 @@ export async function applyIncomingConversationEvent(
   if (role === 'user') {
     ctx.orchestrator.recordEvent({
       projectId: GENERAL_WORKSPACE_PROJECT_ID, agentId: conversationId, runId: remoteRunId, timestamp: tsMs,
-      payload: { type: 'message.user', turn: turnNumber, messageId, text, source: 'user' }
+      payload: {
+        type: 'message.user',
+        turn: turnNumber,
+        messageId,
+        text,
+        source: 'user',
+        ...(peerOrigin !== undefined ? { peerOrigin } : {}),
+        ...(referencedPeers && referencedPeers.length > 0 ? { referencedPeers } : {})
+      }
     });
   } else {
     ctx.orchestrator.recordEvent({

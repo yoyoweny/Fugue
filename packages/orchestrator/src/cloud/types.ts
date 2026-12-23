@@ -15,9 +15,12 @@ import {
   type CloudSyncItemKind,
   type EventEnvelope,
   type MessageOriginEngineType,
+  type PeerHandoffMetadata,
+  type PeerOriginMetadata,
   type PersistedHandoffSummary,
   type ProviderModelConfigItem,
-  type ReasoningEffortLevel
+  type ReasoningEffortLevel,
+  type ReferencedPeerSnapshot
 } from '@fugue/protocol';
 
 export interface StandaloneAgentConfigSyncEvent {
@@ -109,6 +112,9 @@ export interface StrippedSyncTranscriptEntry {
   originEngineType?: MessageOriginEngineType;
   originModelId?: string;
   handoffSummary?: PersistedHandoffSummary;
+  referencedPeers?: ReferencedPeerSnapshot[];
+  peerOrigin?: PeerOriginMetadata;
+  peerHandoff?: PeerHandoffMetadata;
 }
 
 export interface RelayWebSocketLike {

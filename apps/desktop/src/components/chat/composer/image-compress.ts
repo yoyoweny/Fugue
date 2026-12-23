@@ -168,3 +168,58 @@ export async function compressImageAttachment(
     compressed: false
   };
 }
+
+/**
+ * Compresses a base64-encoded image returned by the Electron native file picker (`+` button)
+ * through the same longest-edge / WebP-or-JPEG pipeline used by drag-and-drop & paste.
+ */
+export async function compressBase64ImageAttachment(
+  dataBase64: string,
+  fallbackMimeType: ChatImageAttachment['mimeType'],
+  fileName = 'image',
+  options?: { maxEdge?: number; quality?: number }
+): Promise<CompressedImageResult | null> {
+  const clean = dataBase64.trim();
+  if (!clean) {
+    return null;
+  }
+  const originalBytes = estimateBase64Bytes(clean);
+  if (
+    fallbackMimeType === 'image/gif' ||
+    typeof File === 'undefined' ||
+    typeof atob !== 'function'
+  ) {
+    return {
+      mimeType: fallbackMimeType,
+      dataBase64: clean,
+      originalBytes,
+      compressedBytes: originalBytes,
+      compressed: false
+    };
+  }
+  try {
+    const binary = atob(clean);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const file = new File([bytes], fileName, { type: fallbackMimeType });
+    return (
+      (await compressImageAttachment(file, fallbackMimeType, options)) ?? {
+        mimeType: fallbackMimeType,
+        dataBase64: clean,
+        originalBytes,
+        compressedBytes: originalBytes,
+        compressed: false
+      }
+    );
+  } catch {
+    return {
+      mimeType: fallbackMimeType,
+      dataBase64: clean,
+      originalBytes,
+      compressedBytes: originalBytes,
+      compressed: false
+    };
+  }
+}

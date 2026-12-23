@@ -7,23 +7,120 @@ import type {
 import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type { RpcMethodHandler } from './types.js';
 
+export const DEFAULT_CACHE_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+
 export interface StorageCacheRpcContext {
   registerMethod: (method: string, handler: RpcMethodHandler) => void;
   orchestrator?: LocalWorkspaceOrchestrator;
   dataDir?: string;
 }
 
-function measureDirectoryBytes(dirPath: string): number {
-  let total = 0;
+interface ProtectedCacheScope {
+  readonly protectedArtifactNames: ReadonlySet<string>;
+  readonly runningWorkspaceRoots: ReadonlySet<string>;
+}
+
+const ARTIFACT_REF_RE = /\bartifact=([a-zA-Z0-9._-]+)/g;
+const ARTIFACT_PATH_RE = /(?:^|[/\\])artifacts[/\\]([a-zA-Z0-9._-]+)/g;
+
+function recordArtifactRefsFromText(text: string, target: Set<string>): void {
+  ARTIFACT_REF_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ARTIFACT_REF_RE.exec(text)) !== null) {
+    const ref = match[1];
+    if (ref) {
+      target.add(ref);
+      target.add(ref.replace(/\.(txt|log)$/i, ''));
+    }
+  }
+  ARTIFACT_PATH_RE.lastIndex = 0;
+  while ((match = ARTIFACT_PATH_RE.exec(text)) !== null) {
+    const ref = match[1];
+    if (ref) {
+      target.add(ref);
+      target.add(ref.replace(/\.(txt|log)$/i, ''));
+    }
+  }
+}
+
+function collectProtectedCacheScope(
+  orchestrator?: LocalWorkspaceOrchestrator
+): ProtectedCacheScope {
+  const protectedArtifactNames = new Set<string>();
+  const runningWorkspaceRoots = new Set<string>();
+  if (!orchestrator) {
+    return { protectedArtifactNames, runningWorkspaceRoots };
+  }
+  for (const project of orchestrator.store.listProjects()) {
+    const agents = orchestrator.store.listProjectAgents(project.projectId);
+    for (const agent of agents) {
+      if (agent.archivedAt !== undefined) continue;
+      if (agent.lifecycleState === 'WORKING' || agent.lifecycleState === 'AWAITING_APPROVAL') {
+        if (project.workspaceRoot) runningWorkspaceRoots.add(path.resolve(project.workspaceRoot));
+        if (agent.worktreePath) runningWorkspaceRoots.add(path.resolve(agent.worktreePath));
+      }
+      const messages = orchestrator.store.listAgentMessages(agent.agentId);
+      for (const msg of messages) {
+        for (const block of msg.blocks) {
+          if (block.type === 'tool_result') {
+            if (block.archivedArtifactPath) {
+              const base = path.basename(block.archivedArtifactPath);
+              protectedArtifactNames.add(base);
+              protectedArtifactNames.add(base.replace(/\.(txt|log)$/i, ''));
+            }
+            recordArtifactRefsFromText(block.content, protectedArtifactNames);
+          } else if (block.type === 'text' && block.text.length > 0) {
+            recordArtifactRefsFromText(block.text, protectedArtifactNames);
+          }
+        }
+      }
+    }
+  }
+  return { protectedArtifactNames, runningWorkspaceRoots };
+}
+
+function isProtectedArtifactFile(filePath: string, fileName: string, scope: ProtectedCacheScope): boolean {
+  const stem = fileName.replace(/\.(txt|log)$/i, '');
+  if (scope.protectedArtifactNames.has(fileName) || scope.protectedArtifactNames.has(stem)) {
+    return true;
+  }
+  const resolved = path.resolve(filePath);
+  for (const runningRoot of scope.runningWorkspaceRoots) {
+    if (resolved.startsWith(`${runningRoot}${path.sep}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isFileExpired(mtimeMs: number, nowMs: number, retentionMs: number): boolean {
+  if (retentionMs <= 0) return true;
+  return nowMs - mtimeMs >= retentionMs;
+}
+
+function measureDirectoryBytes(
+  dirPath: string,
+  options?: {
+    filterFn?: (filePath: string, fileName: string, mtimeMs: number) => boolean;
+  }
+): { totalBytes: number; reclaimableBytes: number } {
+  let totalBytes = 0;
+  let reclaimableBytes = 0;
   try {
     const entries = readdirSync(dirPath, { withFileTypes: true });
     for (const entry of entries) {
       const fullPath = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
-        total += measureDirectoryBytes(fullPath);
+        const sub = measureDirectoryBytes(fullPath, options);
+        totalBytes += sub.totalBytes;
+        reclaimableBytes += sub.reclaimableBytes;
       } else if (entry.isFile()) {
         try {
-          total += statSync(fullPath).size;
+          const st = statSync(fullPath);
+          totalBytes += st.size;
+          if (!options?.filterFn || options.filterFn(fullPath, entry.name, st.mtimeMs)) {
+            reclaimableBytes += st.size;
+          }
         } catch {
           // Ignore concurrently deleted file
         }
@@ -32,13 +129,13 @@ function measureDirectoryBytes(dirPath: string): number {
   } catch {
     // Missing or unreadable directory
   }
-  return total;
+  return { totalBytes, reclaimableBytes };
 }
 
-function clearDirectoryFiles(dirPath: string, filterFn?: (fileName: string) => boolean): {
-  removedCount: number;
-  freedBytes: number;
-} {
+function clearDirectoryFiles(
+  dirPath: string,
+  filterFn: (filePath: string, fileName: string, mtimeMs: number) => boolean
+): { removedCount: number; freedBytes: number } {
   let removedCount = 0;
   let freedBytes = 0;
   try {
@@ -49,12 +146,13 @@ function clearDirectoryFiles(dirPath: string, filterFn?: (fileName: string) => b
         const sub = clearDirectoryFiles(fullPath, filterFn);
         removedCount += sub.removedCount;
         freedBytes += sub.freedBytes;
-      } else if (entry.isFile() && (!filterFn || filterFn(entry.name))) {
+      } else if (entry.isFile()) {
         try {
-          const size = statSync(fullPath).size;
+          const st = statSync(fullPath);
+          if (!filterFn(fullPath, entry.name, st.mtimeMs)) continue;
           rmSync(fullPath, { force: true });
           removedCount += 1;
-          freedBytes += size;
+          freedBytes += st.size;
         } catch {
           // Ignore locked/concurrently deleted cache file
         }
@@ -108,8 +206,12 @@ function isSafePrunableLogFile(fileName: string): boolean {
 
 export function computeSystemStorageStats(
   orchestrator?: LocalWorkspaceOrchestrator,
-  explicitDataDir?: string
+  explicitDataDir?: string,
+  options?: { retentionMs?: number; nowMs?: number }
 ): SystemStorageStatsRpcResult {
+  const nowMs = options?.nowMs ?? Date.now();
+  const retentionMs = Math.max(0, options?.retentionMs ?? DEFAULT_CACHE_RETENTION_MS);
+  const protectedScope = collectProtectedCacheScope(orchestrator);
   const dbStats = orchestrator?.store.getDatabaseStorageStats() ?? {
     dbBytes: 0,
     walBytes: 0,
@@ -117,17 +219,29 @@ export function computeSystemStorageStats(
     autoVacuumMode: 'NONE' as const
   };
   const { dataDir, artifactDirs, logDirs } = resolveCacheDirectories(orchestrator, explicitDataDir);
+  let totalArtifactsDiskBytes = 0;
   let artifactsBytes = 0;
   for (const dir of artifactDirs) {
-    artifactsBytes += measureDirectoryBytes(dir);
+    const measured = measureDirectoryBytes(dir, {
+      filterFn: (fp, name, mtimeMs) =>
+        isFileExpired(mtimeMs, nowMs, retentionMs) &&
+        !isProtectedArtifactFile(fp, name, protectedScope)
+    });
+    totalArtifactsDiskBytes += measured.totalBytes;
+    artifactsBytes += measured.reclaimableBytes;
   }
+  let totalLogsDiskBytes = 0;
   let logsBytes = 0;
   for (const dir of logDirs) {
     try {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (entry.isFile() && isSafePrunableLogFile(entry.name)) {
           try {
-            logsBytes += statSync(path.join(dir, entry.name)).size;
+            const st = statSync(path.join(dir, entry.name));
+            totalLogsDiskBytes += st.size;
+            if (isFileExpired(st.mtimeMs, nowMs, retentionMs)) {
+              logsBytes += st.size;
+            }
           } catch {
             // Ignore transient file
           }
@@ -138,7 +252,7 @@ export function computeSystemStorageStats(
     }
   }
   const totalReclaimableBytes = artifactsBytes + logsBytes + dbStats.freelistBytes;
-  const totalBytes = dbStats.dbBytes + dbStats.walBytes + artifactsBytes + logsBytes;
+  const totalBytes = dbStats.dbBytes + dbStats.walBytes + totalArtifactsDiskBytes + totalLogsDiskBytes;
   return {
     dbBytes: dbStats.dbBytes,
     walBytes: dbStats.walBytes,
@@ -154,21 +268,37 @@ export function computeSystemStorageStats(
 
 /**
  * Registers `system.storageStats` and `system.clearCaches` RPCs.
- * Strictly preserves all user conversations, StateCards, MEMORY.md, skills, and vault credentials.
+ * Enforces a 7-day retention window and strictly preserves active-agent referenced
+ * artifacts, user conversations, StateCards, MEMORY.md, skills, and vault credentials.
  */
 export function registerStorageCacheRpcMethods(ctx: StorageCacheRpcContext): void {
   ctx.registerMethod('system.storageStats', (): SystemStorageStatsRpcResult =>
     computeSystemStorageStats(ctx.orchestrator, ctx.dataDir)
   );
 
-  ctx.registerMethod('system.clearCaches', (): SystemClearCachesRpcResult => {
-    const before = computeSystemStorageStats(ctx.orchestrator, ctx.dataDir);
+  ctx.registerMethod('system.clearCaches', (rawParams): SystemClearCachesRpcResult => {
+    const rawRetention =
+      rawParams && typeof rawParams === 'object' && 'retentionMs' in rawParams
+        ? (rawParams as { retentionMs?: unknown }).retentionMs
+        : undefined;
+    const retentionMs =
+      typeof rawRetention === 'number' && Number.isFinite(rawRetention) && rawRetention >= 0
+        ? rawRetention
+        : DEFAULT_CACHE_RETENTION_MS;
+    const nowMs = Date.now();
+    const before = computeSystemStorageStats(ctx.orchestrator, ctx.dataDir, { retentionMs, nowMs });
+    const protectedScope = collectProtectedCacheScope(ctx.orchestrator);
     const { artifactDirs, logDirs } = resolveCacheDirectories(ctx.orchestrator, ctx.dataDir);
 
     let reclaimedArtifactsCount = 0;
     let freedArtifactBytes = 0;
     for (const dir of artifactDirs) {
-      const res = clearDirectoryFiles(dir);
+      const res = clearDirectoryFiles(
+        dir,
+        (fp, name, mtimeMs) =>
+          isFileExpired(mtimeMs, nowMs, retentionMs) &&
+          !isProtectedArtifactFile(fp, name, protectedScope)
+      );
       reclaimedArtifactsCount += res.removedCount;
       freedArtifactBytes += res.freedBytes;
     }
@@ -181,10 +311,11 @@ export function registerStorageCacheRpcMethods(ctx: StorageCacheRpcContext): voi
           if (entry.isFile() && isSafePrunableLogFile(entry.name)) {
             const fullPath = path.join(dir, entry.name);
             try {
-              const size = statSync(fullPath).size;
+              const st = statSync(fullPath);
+              if (!isFileExpired(st.mtimeMs, nowMs, retentionMs)) continue;
               rmSync(fullPath, { force: true });
               reclaimedLogFilesCount += 1;
-              freedLogBytes += size;
+              freedLogBytes += st.size;
             } catch {
               // Ignore locked log
             }
@@ -207,7 +338,7 @@ export function registerStorageCacheRpcMethods(ctx: StorageCacheRpcContext): voi
       ctx.orchestrator.store.checkpointWal();
     }
 
-    const after = computeSystemStorageStats(ctx.orchestrator, ctx.dataDir);
+    const after = computeSystemStorageStats(ctx.orchestrator, ctx.dataDir, { retentionMs, nowMs });
     const dbDelta = Math.max(0, before.dbBytes + before.walBytes - (after.dbBytes + after.walBytes));
     const freedBytes = Math.max(
       freedArtifactBytes + freedLogBytes + dbDelta,

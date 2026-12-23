@@ -43,6 +43,7 @@ export interface UseAppKeyboardShortcutsParams {
   anyDialogOpen: boolean;
   settingsDialogOpen: boolean;
   projectDialogOpen: boolean;
+  accountSyncDialogOpen?: boolean;
   hasSettingsProject: boolean;
   hasActiveCitation: boolean;
   mainRef: RefObject<HTMLElement | null>;
@@ -59,6 +60,7 @@ export function useAppKeyboardShortcuts({
   anyDialogOpen,
   settingsDialogOpen,
   projectDialogOpen,
+  accountSyncDialogOpen = false,
   hasSettingsProject,
   hasActiveCitation,
   mainRef,
@@ -161,7 +163,13 @@ export function useAppKeyboardShortcuts({
       }
       const key = event.key.toLowerCase();
       if (key === 'k') {
-        if (settingsDialogOpen || projectDialogOpen || hasSettingsProject || hasActiveCitation) {
+        if (
+          settingsDialogOpen ||
+          projectDialogOpen ||
+          accountSyncDialogOpen ||
+          hasSettingsProject ||
+          hasActiveCitation
+        ) {
           return;
         }
         event.preventDefault();
@@ -169,7 +177,12 @@ export function useAppKeyboardShortcuts({
         return;
       }
       if (event.key === ',') {
-        if (projectDialogOpen || hasSettingsProject || hasActiveCitation) {
+        if (
+          projectDialogOpen ||
+          accountSyncDialogOpen ||
+          hasSettingsProject ||
+          hasActiveCitation
+        ) {
           return;
         }
         event.preventDefault();
@@ -213,6 +226,7 @@ export function useAppKeyboardShortcuts({
     anyDialogOpen,
     settingsDialogOpen,
     projectDialogOpen,
+    accountSyncDialogOpen,
     hasSettingsProject,
     hasActiveCitation,
     onToggleCommandPalette,

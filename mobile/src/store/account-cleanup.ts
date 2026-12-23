@@ -122,7 +122,8 @@ export async function resetMobileLocalCache(store: MobileStoreInternals): Promis
   store.outboxEvents.length = 0;
   store.seenSyncEventIds.clear();
   store.syncedLocalMessageIds.clear();
-  store.deletedConversationIds.clear();
+  // Preserve deletedConversationIds tombstones across cache reset so sequential delta re-pull never resurrects deleted chats.
+  const preservedDeleted = Array.from(store.deletedConversationIds);
   store.dirtyConversationIds.clear();
   store.dirtyConversationIds.add(freshSession.sessionId);
   const runClear = async () => {
@@ -135,7 +136,8 @@ export async function resetMobileLocalCache(store: MobileStoreInternals): Promis
     hostWorkspaces: {},
     standaloneSessions: [{ ...freshSession, transcriptLoaded: true, messageCount: 0 }],
     activeStandaloneSessionId: freshSession.sessionId,
-    deletedConversationIds: [],
+    deletedConversationIds: preservedDeleted,
+    itemTimestamps: {},
     queuedPromptsByTarget: {},
     draftsByTargetKey: {},
     unreadCountByTarget: {},

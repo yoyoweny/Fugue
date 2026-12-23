@@ -8,6 +8,7 @@ import type {
 import type { InteractionRegistry } from '../interaction-registry.js';
 import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import { extractNativePeerHandoffFromEvent } from '../peer-tools/helpers.js';
+import { prePersistPendingSteeredInbox } from './inbox-steerer.js';
 import { cloneCanonicalBlock, cloneCanonicalMessages } from './message-helpers.js';
 import { detectProviderAuthHttpStatus } from './model-helpers.js';
 import type { ProviderAuthErrorContext, RunContext } from './types.js';
@@ -120,11 +121,21 @@ export function createIncrementalMessageUpdater(params: {
     }
     const priorTracked = isTrackedHandoff ? session.messages.find((msg) => msg.id === m.id) : undefined;
     const resolvedHandoff = attachHandoff ? summary : (m.handoffSummary ?? priorTracked?.handoffSummary);
+    const isInitialUserTurn =
+      m.role === 'user' &&
+      (m.id === context.prePersistedUserMessageId || m.id === context.params.clientMessageId);
+    const resolvedPeerOrigin = m.peerOrigin ?? (isInitialUserTurn ? context.peerOrigin : undefined);
+    const resolvedReferencedPeers =
+      m.referencedPeers ?? (isInitialUserTurn ? context.referencedPeers : undefined);
     return {
       ...m,
       ...(m.role === 'assistant' && m.originEngineType === undefined ? { originEngineType: 'native' as const } : {}),
       ...(m.role === 'assistant' && m.originModelId === undefined ? { originModelId: model.id } : {}),
       ...(resolvedHandoff !== undefined ? { handoffSummary: resolvedHandoff } : {}),
+      ...(resolvedPeerOrigin !== undefined ? { peerOrigin: resolvedPeerOrigin } : {}),
+      ...(resolvedReferencedPeers && resolvedReferencedPeers.length > 0
+        ? { referencedPeers: resolvedReferencedPeers.map((p) => ({ ...p })) }
+        : {}),
       blocks: m.blocks.map(cloneCanonicalBlock)
     };
   };
@@ -357,8 +368,31 @@ export async function consumeNativeRuntimeEvents(params: {
     }
 
     let enrichedPayload = env.payload;
-    if (env.payload.type === 'message.user' && context.peerOrigin && !env.payload.peerOrigin) {
-      enrichedPayload = { ...env.payload, peerOrigin: context.peerOrigin };
+    if (env.payload.type === 'message.user') {
+      const addPeerOrigin = context.peerOrigin && !env.payload.peerOrigin;
+      const addReferencedPeers =
+        context.referencedPeers &&
+        context.referencedPeers.length > 0 &&
+        !env.payload.referencedPeers?.length;
+      if (addPeerOrigin || addReferencedPeers) {
+        enrichedPayload = {
+          ...env.payload,
+          ...(addPeerOrigin ? { peerOrigin: context.peerOrigin } : {}),
+          ...(addReferencedPeers
+            ? { referencedPeers: context.referencedPeers!.map((p) => ({ ...p })) }
+            : {})
+        };
+      }
+    } else if (env.payload.type === 'run.finished' && env.payload.status === 'completed') {
+      const hasPendingSteer = prePersistPendingSteeredInbox({
+        orchestrator,
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        runId,
+        modelId: model.id,
+        session: context.session
+      });
+      if (hasPendingSteer) enrichedPayload = { ...env.payload, hasPendingSteer: true };
     } else if (
       (env.payload.type === 'tool.started' || env.payload.type === 'tool.finished') &&
       !env.payload.peerHandoff

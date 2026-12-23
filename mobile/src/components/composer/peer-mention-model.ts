@@ -130,7 +130,7 @@ export function buildPeerChipFromCandidate(
     engineType: candidate.engineType,
     projectId: candidate.projectId,
     projectName: candidate.projectName,
-    readOnly: activeCapability === 'context_only'
+    readOnly: activeCapability === 'context_only' || candidate.peerCollabCapability === 'context_only'
   };
 }
 

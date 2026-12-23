@@ -270,10 +270,19 @@ export function useChatStageController({
       : activeHostEngineLabel;
   };
 
+  const hasRetryableUserContent = (candidate: MobileChatMessage | undefined): candidate is MobileChatMessage =>
+    Boolean(
+      candidate?.role === 'user' &&
+        (candidate.text.trim() ||
+          candidate.attachments?.length ||
+          candidate.fileAttachments?.length ||
+          candidate.referencedPeers?.length)
+    );
+
   const findPrecedingUserPrompt = (assistantIndex: number): MobileChatMessage | null => {
     for (let i = assistantIndex - 1; i >= 0; i -= 1) {
       const candidate = messages[i];
-      if (candidate?.role === 'user' && candidate.text.trim()) return candidate;
+      if (hasRetryableUserContent(candidate)) return candidate;
     }
     return null;
   };
@@ -288,11 +297,17 @@ export function useChatStageController({
     }
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const m = messages[i];
-      if (m?.role === 'user' && m.text.trim()) {
+      if (hasRetryableUserContent(m)) {
         void store
           .sendPrompt(m.text, {
             ...(m.attachments ? { attachments: m.attachments } : {}),
-            ...(m.fileAttachments ? { fileAttachments: m.fileAttachments } : {})
+            ...(m.fileAttachments ? { fileAttachments: m.fileAttachments } : {}),
+            ...(m.referencedPeers?.length
+              ? {
+                  referencedPeers: m.referencedPeers,
+                  referencedPeerAgentIds: m.referencedPeers.map((p) => p.agentId)
+                }
+              : {})
           })
           .catch(() => undefined);
         return;

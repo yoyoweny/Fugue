@@ -1,5 +1,6 @@
 import type { ChildProcess } from 'node:child_process';
 import { formatErrorMessage } from '../bridge-utils.js';
+import { spawnBridgeProcess } from '../win32-spawn.js';
 import { AsyncLineChannel } from './process-utils.js';
 import {
   MAX_CODEX_STDERR_CAPTURE_CHARS,
@@ -13,9 +14,11 @@ export function probeCodexBinaryAvailability(options: {
   timeoutMs: number;
   spawnImpl: SpawnLike;
   killProcessGroupImpl: ProcessGroupKiller;
+  platform?: NodeJS.Platform;
 }): Promise<boolean> {
   const { binaryPath, env, timeoutMs, spawnImpl, killProcessGroupImpl } = options;
-  const isWindows = process.platform === 'win32';
+  const platform = options.platform ?? process.platform;
+  const isWindows = platform === 'win32';
   return new Promise<boolean>((resolve) => {
     let settled = false;
     let child: ChildProcess | undefined;
@@ -37,12 +40,18 @@ export function probeCodexBinaryAvailability(options: {
     }, timeoutMs);
 
     try {
-      child = spawnImpl(binaryPath, ['--version'], {
-        env,
-        detached: !isWindows,
-        windowsHide: isWindows,
-        stdio: ['ignore', 'ignore', 'ignore']
-      });
+      child = spawnBridgeProcess(
+        spawnImpl,
+        binaryPath,
+        ['--version'],
+        {
+          env,
+          detached: !isWindows,
+          windowsHide: isWindows,
+          stdio: ['ignore', 'ignore', 'ignore']
+        },
+        platform
+      );
     } catch {
       finish(false);
       return;

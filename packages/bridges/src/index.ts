@@ -90,3 +90,14 @@ export {
   createExternalBridge,
   type CreateExternalBridgeInput
 } from './factory.js';
+export {
+  escapeWindowsCmdArg,
+  escapeWindowsCmdExecutable,
+  isWindowsBatchCommand,
+  prepareBridgeSpawnInvocation,
+  resolveWindowsNodeShim,
+  spawnBridgeProcess,
+  type PreparedSpawnInvocation,
+  type ResolvedWindowsNodeShim,
+  type WindowsShimFsHooks
+} from './win32-spawn.js';

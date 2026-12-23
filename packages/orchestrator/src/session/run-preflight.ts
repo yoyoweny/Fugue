@@ -4,6 +4,7 @@ import type {
   CanonicalMessage,
   ContentBlock,
   ProjectWorkspace,
+  ReferencedPeerSnapshot,
   TraceRecorder
 } from '@fugue/protocol';
 import type { WorkspaceCheckpointManager } from '../checkpoint-manager.js';
@@ -18,11 +19,13 @@ import {
   splitUserBlocksAndFileAttachments
 } from '../store.js';
 import { buildUserContentBlocksForHost, cloneCanonicalMessages } from './message-helpers.js';
+import { resolveReferencedPeerAgents, toReferencedPeerSnapshots } from './peer-context-injection.js';
 import type { AgentSessionState, LaunchRunParams, RunContext } from './types.js';
 
 export interface PreflightMessageState {
   priorCanonicalMessages: CanonicalMessage[];
   prePersistedUserMessageId?: string;
+  referencedPeers?: ReferencedPeerSnapshot[];
 }
 
 /**
@@ -110,8 +113,23 @@ export function prepareAndPrePersistUserTurn(params: {
 
   const priorCanonicalMessages = cloneCanonicalMessages(session.messages);
   let prePersistedUserMessageId: string | undefined;
+  const resolvedPeers =
+    launchParams.referencedPeers && launchParams.referencedPeers.length > 0
+      ? launchParams.referencedPeers
+      : toReferencedPeerSnapshots(
+          resolveReferencedPeerAgents({
+            orchestrator,
+            projectId: project.projectId,
+            callerAgentId: agent.agentId,
+            prompt: launchParams.prompt,
+            ...(launchParams.referencedPeerAgentIds !== undefined
+              ? { referencedPeerAgentIds: launchParams.referencedPeerAgentIds }
+              : {})
+          })
+        );
+  const referencedPeers = resolvedPeers.length > 0 ? resolvedPeers : undefined;
 
-  if ((launchParams.userMessageSource ?? 'user') === 'user') {
+  if ((launchParams.userMessageSource ?? 'user') === 'user' || launchParams.peerOrigin !== undefined) {
     const nextTurn =
       priorCanonicalMessages.reduce((max, msg) => Math.max(max, msg.turnIndex), 0) + 1;
     prePersistedUserMessageId =
@@ -125,7 +143,9 @@ export function prepareAndPrePersistUserTurn(params: {
         launchParams.attachments,
         launchParams.fileAttachments
       ),
-      createdAt: nowFn()
+      createdAt: nowFn(),
+      ...(launchParams.peerOrigin !== undefined ? { peerOrigin: launchParams.peerOrigin } : {}),
+      ...(referencedPeers !== undefined ? { referencedPeers } : {})
     };
     try {
       orchestrator.store.appendOrUpdateAgentMessages({
@@ -136,7 +156,7 @@ export function prepareAndPrePersistUserTurn(params: {
         runId,
         modelId: agent.modelId
       });
-      if (collapsedTrailingUserCount > 1) {
+      if (collapsedTrailingUserCount > 1 || launchParams.suppressUserMessageEvent) {
         orchestrator.store.truncateAgentMessagesAfter({
           agentId: agent.agentId,
           keepCount: priorCanonicalMessages.length + 1
@@ -149,7 +169,8 @@ export function prepareAndPrePersistUserTurn(params: {
 
   return {
     priorCanonicalMessages,
-    ...(prePersistedUserMessageId !== undefined ? { prePersistedUserMessageId } : {})
+    ...(prePersistedUserMessageId !== undefined ? { prePersistedUserMessageId } : {}),
+    ...(referencedPeers !== undefined ? { referencedPeers } : {})
   };
 }
 
@@ -309,6 +330,11 @@ export async function recordRunFailureFallback(params: {
             source: recordedSource,
             localFailedRollback: true,
             ...(launchParams.peerOrigin !== undefined ? { peerOrigin: launchParams.peerOrigin } : {}),
+            ...(context?.referencedPeers && context.referencedPeers.length > 0
+              ? { referencedPeers: context.referencedPeers.map((p) => ({ ...p })) }
+              : launchParams.referencedPeers && launchParams.referencedPeers.length > 0
+                ? { referencedPeers: launchParams.referencedPeers.map((p) => ({ ...p })) }
+                : {}),
             ...(launchParams.attachments && launchParams.attachments.length > 0
               ? { attachments: launchParams.attachments.map((a) => ({ ...a })) }
               : {}),

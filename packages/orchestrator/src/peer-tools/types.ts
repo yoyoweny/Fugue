@@ -1,9 +1,17 @@
-import type { AgentEngineType, CanonicalMessage } from '@fugue/protocol';
+import type {
+  AccessClearanceTier,
+  AgentEngineType,
+  AnchoredStateCard,
+  CanonicalMessage
+} from '@fugue/protocol';
 
 export const DEFAULT_PEER_MAX_DEPTH = 3;
 export const DEFAULT_PEER_REPLY_TIMEOUT_MS = 600_000;
 export const MAX_PEER_PREVIEW_CHARS = 160;
-export const MAX_PEER_TURN_CHARS = 1_200;
+export const MAX_PEER_HANDOFF_SUMMARY_CHARS = 4_000;
+export const MAX_PEER_TURN_CHARS = 12_000;
+export const MAX_PEER_TOTAL_CHARS = 24_000;
+export const MAX_PEER_MCP_OUTPUT_CHARS = 32_000;
 
 export interface PeerMessageDeliveryParams {
   senderAgentId: string;
@@ -39,6 +47,8 @@ export interface CrossProjectPeerAccessRequest {
   targetProjectName: string;
   targetAgentId?: string;
   targetAgentName?: string;
+  /** Optional message body being delegated when `toolName === 'send_peer_message'`. */
+  message?: string;
   signal?: AbortSignal;
 }
 
@@ -56,6 +66,13 @@ export interface PeerToolScope {
   agentId: string;
   displayName: string;
   engineType?: AgentEngineType;
+  workspaceRoot?: string;
+  allowedClearanceTiers?: readonly AccessClearanceTier[];
+  getObservedClearances?: () => {
+    docClearances: ReadonlyMap<string, AccessClearanceTier>;
+    lineageClearances: ReadonlyMap<string, AccessClearanceTier>;
+  };
+  loadStateCard?: (projectId: string, agentId: string) => Promise<AnchoredStateCard | undefined>;
   allowSendPeerMessage?: () => boolean;
   maxDepth?: number;
   defaultTimeoutMs?: number;

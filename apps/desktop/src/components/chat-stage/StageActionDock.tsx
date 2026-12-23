@@ -128,6 +128,7 @@ export function StageActionDock({
           <MidRunQueueBar
             locale={locale}
             items={queuedFollowups}
+            isWorking={activeAgent?.lifecycleState === 'WORKING'}
             onSteerNow={onSteerQueuedFollowup}
             onEditQueued={onEditQueuedFollowup}
           />

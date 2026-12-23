@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { formatErrorMessage, sanitizeBridgeChildEnv, truncatePreview } from '../bridge-utils.js';
 import { CODEX_NON_INTERACTIVE_ENV, killBridgeProcessGroup } from '../codex/index.js';
+import { spawnBridgeProcess } from '../win32-spawn.js';
 import {
   discoverAcpBinary,
   getWellKnownAcpSearchDirs,
@@ -125,12 +126,17 @@ export function defaultAcpProbeRunner(
     }, options.timeoutMs);
 
     try {
-      child = spawn(binaryPath, [...args], {
-        env: options.env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: !isWindows,
-        windowsHide: true
-      });
+      child = spawnBridgeProcess(
+        (cmd, spawnArgs, spawnOpts) => spawn(cmd, spawnArgs, spawnOpts),
+        binaryPath,
+        [...args],
+        {
+          env: options.env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: !isWindows,
+          windowsHide: true
+        }
+      );
     } catch (err) {
       finish({ exitCode: null, stdout: '', stderr: '', error: formatErrorMessage(err) });
       return;

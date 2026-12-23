@@ -2,6 +2,7 @@ import { E2eeCryptoError } from '@fugue/client-core';
 import type {
   AgentInstanceSummary,
   CanonicalMessage,
+  ImageAttachmentMimeType,
   ProviderDialect,
   ProviderFamily
 } from '@fugue/protocol';
@@ -162,11 +163,25 @@ export function desktopRecordToMobileSession(
     .map((m, idx) => {
       let text = '';
       let thinking = '';
+      const attachments: NonNullable<MobileChatMessage['attachments']> = [];
       for (const block of m.blocks ?? []) {
         if (block.type === 'text') {
           text += (text ? '\n' : '') + block.text;
         } else if (block.type === 'thinking') {
           thinking += (thinking ? '\n' : '') + block.thinking;
+        } else if (block.type === 'image') {
+          const validMime: ImageAttachmentMimeType =
+            block.mimeType === 'image/png' ||
+            block.mimeType === 'image/jpeg' ||
+            block.mimeType === 'image/webp' ||
+            block.mimeType === 'image/gif'
+              ? block.mimeType
+              : 'image/png';
+          attachments.push({
+            mimeType: validMime,
+            dataBase64: block.dataBase64,
+            ...(block.fileName ? { fileName: block.fileName } : {})
+          });
         }
       }
       const ts = m.createdAt || record.agent.createdAt;
@@ -179,6 +194,7 @@ export function desktopRecordToMobileSession(
         turn: m.turnIndex ?? idx + 1,
         text,
         ...(thinking ? { thinking } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
         modelId: record.agent.modelId,
         createdAt: ts,
         calibratedTsMs: ts

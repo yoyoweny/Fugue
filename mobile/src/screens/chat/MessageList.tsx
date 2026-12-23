@@ -74,6 +74,8 @@ export interface MessageListProps {
   onRetryWithEngine?: (message: MobileChatMessage, precedingPromptIndex: number) => void;
   onSelectVersion?: (messageId: string, versionIndex: number) => void;
   onOpenPeerAgent?: (peerAgentId: string, projectId?: string) => void;
+  canResolvePeer?: (agentId: string, projectId?: string) => boolean;
+  activeThreadKey?: string;
   defaultExpandPeerHandoff?: boolean;
   errorNode?: React.ReactNode;
 }
@@ -117,11 +119,13 @@ export function MessageList({
   onRetryWithEngine,
   onSelectVersion,
   onOpenPeerAgent,
+  canResolvePeer,
+  activeThreadKey,
   defaultExpandPeerHandoff = false,
   errorNode
 }: MessageListProps) {
   const lastMeasuredHeightRef = useRef(0);
-  const threadKey = messages[0]?.agentId ?? messages[0]?.id ?? 'empty';
+  const threadKey = activeThreadKey || messages[0]?.agentId || 'empty';
   const [visibleWindowCount, setVisibleWindowCount] = useState(INITIAL_VISIBLE_MESSAGE_WINDOW);
 
   useEffect(() => {
@@ -204,6 +208,7 @@ export function MessageList({
             hapticsEnabled={hapticsEnabled}
             onPreviewImage={onPreviewImage}
             onOpenPeerAgent={onOpenPeerAgent}
+            canResolvePeer={canResolvePeer}
           />
         </View>
       );
@@ -267,6 +272,7 @@ export function MessageList({
         data={visibleMessages}
         keyExtractor={(item) => item.id}
         renderItem={renderMessage}
+        maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
         initialNumToRender={20}
         maxToRenderPerBatch={16}
         contentContainerStyle={styles.listContentContainer}

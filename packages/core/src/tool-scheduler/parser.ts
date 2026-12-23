@@ -153,7 +153,8 @@ export function buildToolFinishedPayload(
       : {}),
     durationMs: outcome.durationMs,
     ...(diffMeta.filePath !== undefined ? { filePath: diffMeta.filePath } : {}),
-    ...(diffMeta.diffPreview !== undefined ? { diffPreview: diffMeta.diffPreview } : {})
+    ...(diffMeta.diffPreview !== undefined ? { diffPreview: diffMeta.diffPreview } : {}),
+    ...(outcome.peerHandoff !== undefined ? { peerHandoff: outcome.peerHandoff } : {})
   };
 }
 

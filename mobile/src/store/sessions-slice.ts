@@ -22,11 +22,13 @@ import { markConversationDeletedPermanently } from './sync-state-plan';
 import type { MobileStoreInternals, SendPromptOptions, SendPromptResult } from './types';
 
 export {
+  consumeStoreRetractedQueueAssets,
   convertStoreQueuedToSteer,
   enqueueStorePrompt,
   retractStoreQueuedPrompt,
   sendStoreQueuedPromptNow,
-  tryStoreAutoDequeueForTarget
+  tryStoreAutoDequeueForTarget,
+  type RetractedQueueAssets
 } from './prompt-queue';
 
 export {

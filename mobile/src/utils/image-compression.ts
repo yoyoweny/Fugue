@@ -1,8 +1,9 @@
 import type { ChatImageAttachment } from '@fugue/protocol';
 
 export const MAX_IMAGE_LONG_SIDE_PX = 2048;
-export const TARGET_JPEG_QUALITY = 0.82;
+export const TARGET_JPEG_QUALITY = 0.78;
 export const COMPRESS_SIZE_THRESHOLD_BYTES = 450_000;
+export const MAX_SAFE_IMAGE_PAYLOAD_BYTES = 4_500_000;
 
 export interface ImageManipulatorLike {
   manipulateAsync: (
@@ -81,9 +82,16 @@ function resolveRuntimeManipulator(): ImageManipulatorLike | null {
   return null;
 }
 
+export function isImagePayloadWithinBudget(
+  attachment: Pick<ChatImageAttachment, 'dataBase64'>,
+  maxBytes: number = MAX_SAFE_IMAGE_PAYLOAD_BYTES
+): boolean {
+  return estimateBase64ByteLength(attachment.dataBase64) <= maxBytes;
+}
+
 /**
- * Resizes & JPEG-compresses oversized images (`<= 2048px`, `quality: 0.82`) prior to base64 relay/send.
- * Falls back cleanly with capped metadata when no native manipulator is available.
+ * Resizes & JPEG-compresses oversized images (`<= 2048px`, `quality: 0.78`) when a manipulator
+ * runtime is registered. Never falsifies `width`/`height` when pixel resizing did not run.
  */
 export async function compressImageAttachmentIfNeeded(
   attachment: ChatImageAttachment,
@@ -131,11 +139,9 @@ export async function compressImageAttachmentIfNeeded(
         };
       }
     } catch {
-      // Fall through cleanly to metadata normalization below.
+      // Fall through cleanly without mutating width/height when resize did not happen.
     }
   }
 
-  return targetDims.resized
-    ? { ...attachment, width: targetDims.width, height: targetDims.height }
-    : attachment;
+  return attachment;
 }

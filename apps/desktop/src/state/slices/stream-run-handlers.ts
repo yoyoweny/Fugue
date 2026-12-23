@@ -6,11 +6,25 @@ import {
   cloneFileAttachments,
   resolveInteractionScopedKey
 } from '../helpers/interaction-and-utils';
-import { omitRecordKey, ownRecordGet, setOwnRecordValue, withOwnRecordValue } from '../helpers/preferences-storage';
-import type { ChatTurnMessage, InspectorTurnTelemetry } from '../workbench-types';
+import {
+  omitRecordKey,
+  ownRecordGet,
+  setOwnRecordValue,
+  withOwnRecordValue,
+  writeStoredTurnVersions
+} from '../helpers/preferences-storage';
+import type {
+  ChatTurnMessage,
+  InspectorTurnTelemetry,
+  TurnVersionGroup
+} from '../workbench-types';
 import { deriveAcpHealthMap } from './acp-slice';
 import type { WorkbenchStoreContext } from './context';
-import { drainNextQueuedFollowup } from './quiet-power-ops';
+import {
+  consumeActiveRetryAttempt,
+  drainNextQueuedFollowup,
+  resolveRetryRunFinishOutcome
+} from './quiet-power-ops';
 import { GENERAL_PROJECT_ID, LONG_RUN_NOTIFICATION_THRESHOLD_MS } from './types';
 
 export function handleRunAndTurnEnvelope(
@@ -43,6 +57,10 @@ export function handleRunAndTurnEnvelope(
       ctx.promptByRunId.set(envelope.runId, payload.text);
       const incomingAttachments = cloneAttachments(payload.attachments);
       const incomingFileAttachments = cloneFileAttachments(payload.fileAttachments);
+      const incomingReferencedPeers =
+        payload.referencedPeers && payload.referencedPeers.length > 0
+          ? payload.referencedPeers.map((peer) => ({ ...peer }))
+          : undefined;
       ctx.setState((prev) => {
         const byIdIdx = prev.messages.findIndex((m) => m.id === payload.messageId);
         if (byIdIdx !== -1) {
@@ -57,7 +75,8 @@ export function handleRunAndTurnEnvelope(
             turn: payload.turn,
             ...(incomingAttachments ? { attachments: incomingAttachments } : {}),
             ...(incomingFileAttachments ? { fileAttachments: incomingFileAttachments } : {}),
-            ...(payload.peerOrigin ? { peerOrigin: payload.peerOrigin } : {})
+            ...(payload.peerOrigin ? { peerOrigin: payload.peerOrigin } : {}),
+            ...(incomingReferencedPeers ? { referencedPeers: incomingReferencedPeers } : {})
           };
           return { ...prev, messages: nextMessages };
         }
@@ -81,7 +100,8 @@ export function handleRunAndTurnEnvelope(
             turn: payload.turn,
             ...(incomingAttachments ? { attachments: incomingAttachments } : {}),
             ...(incomingFileAttachments ? { fileAttachments: incomingFileAttachments } : {}),
-            ...(payload.peerOrigin ? { peerOrigin: payload.peerOrigin } : {})
+            ...(payload.peerOrigin ? { peerOrigin: payload.peerOrigin } : {}),
+            ...(incomingReferencedPeers ? { referencedPeers: incomingReferencedPeers } : {})
           };
           return { ...prev, messages: nextMessages };
         }
@@ -98,6 +118,7 @@ export function handleRunAndTurnEnvelope(
           ...(incomingAttachments ? { attachments: incomingAttachments } : {}),
           ...(incomingFileAttachments ? { fileAttachments: incomingFileAttachments } : {}),
           ...(payload.peerOrigin ? { peerOrigin: payload.peerOrigin } : {}),
+          ...(incomingReferencedPeers ? { referencedPeers: incomingReferencedPeers } : {}),
           createdAt: envelope.timestamp
         };
         return {
@@ -137,7 +158,10 @@ export function handleRunAndTurnEnvelope(
       const runDurationMs =
         runStartedAt !== undefined ? Math.max(0, envelope.timestamp - runStartedAt) : 0;
 
+      const hasPendingSteer = payload.status === 'completed' && payload.hasPendingSteer === true;
       let shouldRefreshAuth = false;
+      const activeRetry = consumeActiveRetryAttempt(ctx, envelope.agentId);
+      let updatedTurnVersionsForStorage: Record<string, TurnVersionGroup> | undefined;
       ctx.setState((prev) => {
         const updatedMessages = prev.messages.map((m) =>
           m.agentId === envelope.agentId &&
@@ -171,65 +195,68 @@ export function handleRunAndTurnEnvelope(
 
         let nextMessages = updatedMessages;
         let nextBanner = prev.statusBanner;
+        let nextTurnVersions = prev.turnVersionsByKey;
 
-        if (payload.status === 'failed') {
-          const rawErr = payload.error?.replace(/^\[BRIDGE_FALLBACK:[^\]]+\]\s*/i, '').trim();
-          const detail = rawErr || 'Model request failed with an unknown error.';
-          const classified = classifyRunError(detail);
-          if (classified.errorCode === 'auth_rejected') shouldRefreshAuth = true;
-          const failedPrompt =
-            trackedPrompt ??
-            [...agentMsgs]
-              .reverse()
-              .find((m) => m.role === 'user' && m.runId === envelope.runId)?.text ??
-            [...agentMsgs].reverse().find((m) => m.role === 'user')?.text;
-          const errId = `run-err-${envelope.runId}-${envelope.seq}`;
-          if (!updatedMessages.some((m) => m.id === errId)) {
-            nextMessages = [
-              ...updatedMessages,
-              {
-                id: errId,
-                projectId: envelope.projectId,
-                agentId: envelope.agentId,
-                runId: envelope.runId,
-                role: 'system',
-                kind: 'error',
-                turn: currentTurn,
-                text: detail,
-                errorDetail: detail,
-                isCredentialError: classified.isCredentialError,
-                errorCode: classified.errorCode,
-                ...(failedPrompt !== undefined ? { failedPrompt } : {}),
-                createdAt: envelope.timestamp
-              }
-            ];
+        const runAssistantMsg = [...agentMsgs]
+          .reverse()
+          .find((m) => m.role === 'assistant' && m.runId === envelope.runId);
+        const hasAssistantOutput = Boolean(
+          runAssistantMsg &&
+            (runAssistantMsg.text.trim().length > 0 ||
+              Boolean(runAssistantMsg.thinking?.trim()) ||
+              Boolean(runAssistantMsg.toolSteps && runAssistantMsg.toolSteps.length > 0))
+        );
+
+        if (payload.status === 'failed' || payload.status === 'aborted') {
+          let detail: string | undefined;
+          let classified: ReturnType<typeof classifyRunError> | undefined;
+          let failedPrompt: string | undefined;
+          if (payload.status === 'failed') {
+            const rawErr = payload.error?.replace(/^\[BRIDGE_FALLBACK:[^\]]+\]\s*/i, '').trim();
+            detail = rawErr || 'Model request failed with an unknown error.';
+            classified = classifyRunError(detail);
+            if (classified.errorCode === 'auth_rejected') shouldRefreshAuth = true;
+            failedPrompt =
+              trackedPrompt ??
+              [...agentMsgs]
+                .reverse()
+                .find((m) => m.role === 'user' && m.runId === envelope.runId)?.text ??
+              [...agentMsgs].reverse().find((m) => m.role === 'user')?.text;
+            nextBanner = detail;
           }
-          nextBanner = detail;
-        } else if (payload.status === 'aborted') {
-          const runAssistantMsg = [...agentMsgs]
-            .reverse()
-            .find((m) => m.role === 'assistant' && m.runId === envelope.runId);
-          const hasAssistantOutput = Boolean(
-            runAssistantMsg &&
-              (runAssistantMsg.text.trim().length > 0 || Boolean(runAssistantMsg.thinking?.trim()))
-          );
-          const abortId = `run-abort-${envelope.runId}-${envelope.seq}`;
-          if (!hasAssistantOutput && !updatedMessages.some((m) => m.id === abortId)) {
-            nextMessages = [
-              ...updatedMessages,
-              {
-                id: abortId,
-                projectId: envelope.projectId,
-                agentId: envelope.agentId,
-                runId: envelope.runId,
-                role: 'system',
-                kind: 'aborted',
-                turn: currentTurn,
-                text: 'Generation stopped.',
-                createdAt: envelope.timestamp
-              }
-            ];
+          const outcome = resolveRetryRunFinishOutcome({
+            status: payload.status,
+            activeRetry,
+            hasAssistantOutput,
+            turnVersionsByKey: prev.turnVersionsByKey,
+            projectId: envelope.projectId,
+            agentId: envelope.agentId,
+            runId: envelope.runId,
+            seq: envelope.seq,
+            currentTurn,
+            timestamp: envelope.timestamp,
+            ...(detail !== undefined ? { errorDetail: detail } : {}),
+            ...(classified !== undefined
+              ? { isCredentialError: classified.isCredentialError, errorCode: classified.errorCode }
+              : {}),
+            ...(failedPrompt !== undefined ? { failedPrompt } : {})
+          });
+          if (outcome.nextTurnVersions) {
+            nextTurnVersions = outcome.nextTurnVersions;
+            updatedTurnVersionsForStorage = nextTurnVersions;
           }
+          if (outcome.appendMessage && !updatedMessages.some((m) => m.id === outcome.appendMessage!.id)) {
+            nextMessages = [...updatedMessages, outcome.appendMessage];
+          }
+        }
+
+        if (
+          payload.status === 'aborted' &&
+          (ownRecordGet(prev.queuedFollowupsByAgent, envelope.agentId)?.length ?? 0) > 0
+        ) {
+          nextBanner = ctx.preferChineseLocale()
+            ? '运行已停止，排队中的消息已暂停，可在下方点击发送或编辑。'
+            : 'Run stopped. Queued follow-ups are paused — click Send now or Edit below.';
         }
 
         const pendingForAgent = ownRecordGet(prev.pendingChoicesByAgent, envelope.agentId) ?? [];
@@ -274,7 +301,9 @@ export function handleRunAndTurnEnvelope(
         return {
           ...prev,
           agents: prev.agents.map((a) =>
-            a.agentId === envelope.agentId ? { ...a, lifecycleState: 'WAITING' } : a
+            a.agentId === envelope.agentId
+              ? { ...a, lifecycleState: hasPendingSteer ? 'WORKING' : 'WAITING' }
+              : a
           ),
           unreadAgentIds: nextUnreadAgentIds,
           approvals: prev.approvals.map((a) =>
@@ -284,16 +313,26 @@ export function handleRunAndTurnEnvelope(
           ),
           pendingChoicesByAgent: nextPendingChoicesByAgent,
           resolvedChoicesByCallId: nextResolvedChoices,
-          agentActivityById: omitRecordKey(prev.agentActivityById, envelope.agentId),
+          agentActivityById: hasPendingSteer
+            ? prev.agentActivityById
+            : omitRecordKey(prev.agentActivityById, envelope.agentId),
           messages: nextMessages,
+          turnVersionsByKey: nextTurnVersions,
           statusBanner: nextBanner
         };
       });
+      if (updatedTurnVersionsForStorage) {
+        writeStoredTurnVersions(updatedTurnVersionsForStorage);
+      }
 
       if (shouldRefreshAuth) {
         void ctx.refreshRuntimeSettings();
       }
-      if (payload.status === 'completed' && !ctx.isStaleHistoricalEnvelope(envelope, prevLastSeenSeq)) {
+      if (
+        payload.status === 'completed' &&
+        !hasPendingSteer &&
+        !ctx.isStaleHistoricalEnvelope(envelope, prevLastSeenSeq)
+      ) {
         // Hydrate persisted originEngineType / handoffSummary & live ACP handleState (models/configOptions)
         void ctx.hydrateAgentHistory(envelope.projectId, envelope.agentId).catch(() => undefined);
         void drainNextQueuedFollowup(ctx, envelope.agentId).catch(() => undefined);

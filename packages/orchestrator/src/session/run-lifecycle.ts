@@ -157,7 +157,7 @@ export function launchAgentRun(
     }
     throw err;
   }
-  const { priorCanonicalMessages, prePersistedUserMessageId } = preflight;
+  const { priorCanonicalMessages, prePersistedUserMessageId, referencedPeers } = preflight;
   const releaseRunTrack = deps.resourceGovernor.trackRunStart();
 
   const promise = executeAgentRun(
@@ -169,7 +169,8 @@ export function launchAgentRun(
     controller,
     params,
     priorCanonicalMessages,
-    prePersistedUserMessageId
+    prePersistedUserMessageId,
+    referencedPeers
   ).finally(() => {
     persistAgentSessionAllowRules(deps.orchestrator, agent.agentId, session);
     releaseRunTrack();
@@ -243,7 +244,8 @@ async function executeAgentRun(
   controller: AbortController,
   params: LaunchRunParams,
   priorCanonicalMessages: CanonicalMessage[],
-  prePersistedUserMessageId?: string
+  prePersistedUserMessageId?: string,
+  referencedPeers?: RunContext['referencedPeers']
 ): Promise<AgentRunSummary> {
   let groupId: string | undefined;
   let terminalEventRecorded = false;
@@ -292,6 +294,7 @@ async function executeAgentRun(
       suppressUserMessageEvent:
         params.suppressUserMessageEvent === true || effectiveSource === 'system',
       ...(params.peerOrigin !== undefined ? { peerOrigin: params.peerOrigin } : {}),
+      ...(referencedPeers !== undefined ? { referencedPeers } : {}),
       userMessageRecorded: false,
       priorCanonicalMessages,
       ...(prePersistedUserMessageId !== undefined ? { prePersistedUserMessageId } : {}),

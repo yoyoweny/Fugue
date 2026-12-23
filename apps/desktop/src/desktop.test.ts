@@ -54,6 +54,7 @@ import {
   flattenWorkspaceTreeEntries,
   validateImageFile
 } from './components/chat/ChatComposer';
+import { MAX_RAW_IMAGE_INGEST_BYTES } from './components/chat/composer/constants';
 import { PlanStepsBar, summarizePlanProgress } from './components/chat/PlanStepsBar';
 import {
   shouldThinkingBlockAutoOpen,
@@ -6560,7 +6561,7 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
       format: 'pdf'
     });
     expect(
-      classifyAttachmentFile({ name: 'big.png', type: 'image/png', size: MAX_IMAGE_ATTACHMENT_BYTES + 1 })
+      classifyAttachmentFile({ name: 'big.png', type: 'image/png', size: MAX_RAW_IMAGE_INGEST_BYTES + 1 })
     ).toEqual({ ok: false, reason: 'too_large' });
     expect(classifyAttachmentFile({ name: 'run.exe', type: 'application/octet-stream', size: 100 })).toEqual({
       ok: false,
@@ -7562,13 +7563,16 @@ describe('v0.5.0 Reliability, Multimodal Vision, @file Autocomplete & Resource L
     await store.sendPrompt('Run full repo tests remotely', { agentId: agent.agentId });
     expect(proxiedCalls.map((c) => `${c.targetDeviceId}:${c.method}`)).toEqual([
       'dev-home-mac:agent.createStandaloneChat',
-      'dev-home-mac:session.send'
+      'dev-home-mac:session.send',
+      'dev-home-mac:session.getHistory'
     ]);
-    expect(proxiedCalls[1]?.params).toEqual({
-      projectId: GENERAL_PROJECT_ID,
-      agentId: 'remote-ag-42',
-      prompt: 'Run full repo tests remotely'
-    });
+    expect(proxiedCalls[1]?.params).toEqual(
+      expect.objectContaining({
+        projectId: GENERAL_PROJECT_ID,
+        agentId: 'remote-ag-42',
+        prompt: 'Run full repo tests remotely'
+      })
+    );
     const lastLocalMsg = store
       .getSnapshot()
       .messages.filter((m) => m.agentId === agent.agentId)

@@ -246,11 +246,24 @@ export async function refreshStoreHostWorkspace(
     const agentsByProject = { ...currentCache.agentsByProject };
     let selectedAgentId = currentCache.selectedAgentId;
 
+    if (projects.length > 0) {
+      const settled = await Promise.allSettled(
+        projects.map(async (proj) => {
+          const list = lan
+            ? await store.lanClient.listAgents(lan, proj.projectId)
+            : await store.relayClient.listAgents(deviceId, proj.projectId);
+          return { projectId: proj.projectId, agents: list };
+        })
+      );
+      for (const entry of settled) {
+        if (entry.status === 'fulfilled') {
+          agentsByProject[entry.value.projectId] = entry.value.agents;
+        }
+      }
+    }
+
     if (selectedProjectId) {
-      const agents = lan
-        ? await store.lanClient.listAgents(lan, selectedProjectId)
-        : await store.relayClient.listAgents(deviceId, selectedProjectId);
-      agentsByProject[selectedProjectId] = agents;
+      const agents = agentsByProject[selectedProjectId] ?? [];
       const activeAgents = agents.filter((a) => !a.archivedAt);
       if (!selectedAgentId || !activeAgents.some((a) => a.agentId === selectedAgentId)) {
         selectedAgentId = activeAgents[0]?.agentId ?? agents[0]?.agentId;

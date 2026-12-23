@@ -64,6 +64,7 @@ import type {
   ThemePreference
 } from '../helpers/preferences-storage';
 import type { PersistedUnsentAttachments } from '../snapshot/types';
+import type { ComposerChipState } from '../../components/chat/composer/composer-chips-types';
 import type {
   ChatTurnMessage,
   KnowledgeDocumentExcerpt,
@@ -369,6 +370,9 @@ export class WorkbenchStorePlatformLayer extends WorkbenchStoreWorkspaceLayer {
   }
   setComposerAttachments(composerKey: string, next: PersistedUnsentAttachments): void {
     uiSlice.setComposerAttachments(this.ctx, composerKey, next);
+  }
+  setComposerChips(composerKey: string, next: ComposerChipState | null): void {
+    uiSlice.setComposerChips(this.ctx, composerKey, next);
   }
   setAgentScrollTop(agentId: string, scrollTop: number): void {
     uiSlice.setAgentScrollTop(this.ctx, agentId, scrollTop);

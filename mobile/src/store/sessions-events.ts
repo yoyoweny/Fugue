@@ -12,8 +12,14 @@ import {
 import type {
   MobileChatMessage,
   MobileDiffEntry,
+  MobileReferencedPeerSnapshot,
   PendingToolApproval
 } from '../core/mobile-types';
+import {
+  applyHostRetryRunFinished,
+  clearHostRetryBinding,
+  getHostRetryBinding
+} from './host-retry-registry';
 import { mirrorHostAgentToUnifiedThread } from './host-thread-bridge';
 import { enqueueRemoteMessageDelta, flushRemoteDeltasForAgent } from './remote-delta-batcher';
 import { createEmptyHostCache } from './selectors';
@@ -82,9 +88,31 @@ export function ingestStoreRemoteEvent(
   let shouldBumpUnread = false;
   let runFinishedNaturally = false;
 
+  const activeRetry = getHostRetryBinding(store, sourceDeviceId, agentId);
+  const matchesRetryRun = Boolean(
+    activeRetry && (!activeRetry.activeRunId || activeRetry.activeRunId === runId)
+  );
+
   switch (payload.type) {
     case 'run.started': {
       setLifecycle('WORKING');
+      if (matchesRetryRun && activeRetry) {
+        activeRetry.activeRunId = runId;
+        messages = messages.map((m) =>
+          m.id === activeRetry.targetMsgId
+            ? {
+                ...m,
+                runId,
+                streaming: true,
+                text: '',
+                thinking: undefined,
+                kind: undefined,
+                errorDetail: undefined,
+                retryStatusNotice: undefined
+              }
+            : m
+        );
+      }
       break;
     }
     case 'run.paused': {
@@ -94,6 +122,19 @@ export function ingestStoreRemoteEvent(
     case 'run.finished': {
       setLifecycle('WAITING');
       runFinishedNaturally = payload.status !== 'aborted';
+      if (activeRetry && activeRetry.activeRunId === runId) {
+        messages = applyHostRetryRunFinished(
+          messages,
+          activeRetry,
+          timestamp,
+          payload.status,
+          payload.error,
+          payload.totalUsage
+        );
+        clearHostRetryBinding(store, sourceDeviceId, agentId);
+        if (!isCurrentlyViewing) shouldBumpUnread = true;
+        break;
+      }
       messages = messages.map((m) =>
         m.runId === runId && m.streaming
           ? {
@@ -130,11 +171,20 @@ export function ingestStoreRemoteEvent(
       break;
     }
     case 'message.user': {
+      if (activeRetry && payload.messageId === activeRetry.clientMessageId) {
+        activeRetry.activeRunId = runId;
+        messages = messages.map((m) =>
+          m.id === activeRetry.targetMsgId ? { ...m, runId, streaming: true } : m
+        );
+        break;
+      }
       const optimisticIdx = messages.findIndex(
         (m) =>
           m.id === payload.messageId ||
           (m.optimistic && m.role === 'user' && m.text === payload.text)
       );
+      const rawRefs = (payload as { referencedPeers?: MobileReferencedPeerSnapshot[] }).referencedPeers;
+      const existingRefs = optimisticIdx >= 0 ? messages[optimisticIdx]?.referencedPeers : undefined;
       const canonicalUserMsg: MobileChatMessage = {
         id: payload.messageId,
         projectId,
@@ -145,6 +195,11 @@ export function ingestStoreRemoteEvent(
         text: payload.text,
         ...(payload.attachments ? { attachments: [...payload.attachments] } : {}),
         ...(payload.fileAttachments ? { fileAttachments: [...payload.fileAttachments] } : {}),
+        ...(rawRefs && rawRefs.length > 0
+          ? { referencedPeers: rawRefs }
+          : existingRefs && existingRefs.length > 0
+            ? { referencedPeers: existingRefs }
+            : {}),
         ...(payload.peerOrigin ? { peerOrigin: payload.peerOrigin } : {}),
         createdAt: timestamp
       };

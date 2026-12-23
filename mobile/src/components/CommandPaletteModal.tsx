@@ -36,7 +36,7 @@ export interface CommandPaletteModalProps {
   isSplitView: boolean;
   onClose: () => void;
   onExecuteAction: (action: CommandPaletteItemAction) => void;
-  onInsertMention?: (mentionText: string) => void;
+  onInsertMention?: (entry: CommandPaletteEntry) => void;
 }
 
 export function CommandPaletteModal({
@@ -230,7 +230,7 @@ export function CommandPaletteModal({
                           e.stopPropagation();
                           triggerSelectionHaptic(hapticsEnabled);
                           onClose();
-                          onInsertMention(`@${entry.mentionToken} `);
+                          onInsertMention(entry);
                         }}
                         hitSlop={6}
                         accessibilityRole="button"

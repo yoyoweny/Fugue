@@ -90,7 +90,8 @@ export function ThreadRow({
     }
   };
 
-  const canDragAsPeer = !isActive && !isRenaming && !isConfirmingDelete;
+  const canDragAsPeer =
+    !isActive && !isRenaming && !isConfirmingDelete && agent.archivedAt === undefined;
 
   const handleDragStart = (event: DragEvent<HTMLLIElement>) => {
     if (!canDragAsPeer) {

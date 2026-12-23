@@ -4,13 +4,17 @@ import type {
   ChatFileAttachment,
   ChatImageAttachment,
   ContentBlock,
+  ImageAttachmentMimeType,
+  ReferencedPeerSnapshot,
   SandboxedTool,
   SessionGoalAnchor,
+  SessionSendRpcParams,
   Tier0AnchorStore,
   TraceRecorder
 } from '@fugue/protocol';
 import type { AgentWakeupEvent } from '../orchestrator.js';
-import { formatAttachedFileContentBlock } from '../store.js';
+import { formatAttachedFileContentBlock, splitUserBlocksAndFileAttachments } from '../store.js';
+import type { PendingSteeringOptions } from './types.js';
 
 export class InMemoryTier0AnchorStore implements Tier0AnchorStore {
   private readonly goals = new Map<string, SessionGoalAnchor>();
@@ -218,4 +222,95 @@ export function extractCanonicalMessageText(msg: CanonicalMessage): string {
     }
   }
   return parts.join('\n');
+}
+
+export function mergePendingSteeringOptions(params: {
+  prev?: PendingSteeringOptions;
+  incoming: SessionSendRpcParams;
+  resolvedPeers: readonly ReferencedPeerSnapshot[];
+  userMessageId: string;
+  inboxCount: number;
+}): PendingSteeringOptions {
+  const { prev, incoming, resolvedPeers, userMessageId, inboxCount } = params;
+  const mergedAttachments = [
+    ...(prev?.attachments ?? []),
+    ...(incoming.attachments ? incoming.attachments.map((a) => ({ ...a })) : [])
+  ];
+  const mergedFiles = [
+    ...(prev?.fileAttachments ?? []),
+    ...(incoming.fileAttachments ? incoming.fileAttachments.map((f) => ({ ...f })) : [])
+  ];
+  const mergedPeerIds = Array.from(
+    new Set<string>([
+      ...(prev?.referencedPeerAgentIds ?? []),
+      ...(incoming.referencedPeerAgentIds ?? []),
+      ...resolvedPeers.map((p) => p.agentId)
+    ])
+  );
+  const reasoningEffort = incoming.reasoningEffort ?? prev?.reasoningEffort;
+  const permissionMode = incoming.permissionMode ?? prev?.permissionMode;
+  const executionMode = incoming.executionMode ?? prev?.executionMode;
+  const swarmMode = incoming.swarmMode ?? prev?.swarmMode;
+  return {
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    ...(permissionMode !== undefined ? { permissionMode } : {}),
+    ...(executionMode !== undefined ? { executionMode } : {}),
+    ...(swarmMode !== undefined ? { swarmMode } : {}),
+    ...(inboxCount === 1 ? { clientMessageId: userMessageId } : {}),
+    ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
+    ...(mergedFiles.length > 0 ? { fileAttachments: mergedFiles } : {}),
+    ...(mergedPeerIds.length > 0 ? { referencedPeerAgentIds: mergedPeerIds } : {}),
+    suppressUserMessageEvent: true
+  };
+}
+
+export function extractDrainedInboxPayload(
+  drained: readonly CanonicalMessage[],
+  options?: {
+    attachments?: readonly ChatImageAttachment[];
+    fileAttachments?: readonly ChatFileAttachment[];
+    referencedPeerAgentIds?: readonly string[];
+  }
+): {
+  combinedPrompt: string;
+  attachments: ChatImageAttachment[];
+  fileAttachments: ChatFileAttachment[];
+  referencedPeerAgentIds: string[];
+} {
+  const textParts: string[] = [];
+  const extractedImages: ChatImageAttachment[] = [];
+  const extractedFiles: ChatFileAttachment[] = [];
+  const peerIdSet = new Set<string>(options?.referencedPeerAgentIds ?? []);
+  for (const msg of drained) {
+    const { userText, parsedAttachments } = splitUserBlocksAndFileAttachments(msg.blocks);
+    if (userText.trim().length > 0) textParts.push(userText.trim());
+    for (const f of parsedAttachments) extractedFiles.push(f);
+    for (const block of msg.blocks) {
+      if (block.type === 'image') {
+        const imgBlock = block as Extract<ContentBlock, { type: 'image' }>;
+        extractedImages.push({
+          mimeType: imgBlock.mimeType as ImageAttachmentMimeType,
+          dataBase64: imgBlock.dataBase64,
+          ...(imgBlock.fileName !== undefined ? { fileName: imgBlock.fileName } : {}),
+          ...(imgBlock.width !== undefined ? { width: imgBlock.width } : {}),
+          ...(imgBlock.height !== undefined ? { height: imgBlock.height } : {})
+        });
+      }
+    }
+    if (msg.referencedPeers) {
+      for (const peer of msg.referencedPeers) peerIdSet.add(peer.agentId);
+    }
+  }
+  return {
+    combinedPrompt: textParts.join('\n\n---\n\n').trim(),
+    attachments:
+      options?.attachments && options.attachments.length > 0
+        ? [...options.attachments]
+        : extractedImages,
+    fileAttachments:
+      options?.fileAttachments && options.fileAttachments.length > 0
+        ? [...options.fileAttachments]
+        : extractedFiles,
+    referencedPeerAgentIds: [...peerIdSet]
+  };
 }

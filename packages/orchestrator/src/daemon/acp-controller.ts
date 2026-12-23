@@ -125,6 +125,9 @@ export function createDaemonAcpController(deps: {
       ...(discovered.discoveredConfigOptions !== undefined
         ? { discoveredConfigOptions: discovered.discoveredConfigOptions }
         : {}),
+      ...(discovered.promptCapabilities !== undefined
+        ? { promptCapabilities: discovered.promptCapabilities }
+        : {}),
       ...(status.quotaExhausted !== undefined ? { quotaExhausted: status.quotaExhausted } : {}),
       ...(resolvedDetail !== undefined ? { detail: resolvedDetail } : {}),
       peerCollabCapability,

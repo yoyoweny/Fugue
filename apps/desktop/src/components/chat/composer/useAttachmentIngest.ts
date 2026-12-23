@@ -24,6 +24,7 @@ import {
 import {
   MAX_FILE_ATTACHMENTS,
   MAX_IMAGE_ATTACHMENTS,
+  MAX_IMAGE_ATTACHMENT_BYTES,
   MAX_TEXT_FILE_EXTRACT_CHARS,
   classifyAttachmentFile,
   decodeBase64FromDataUrl,
@@ -85,8 +86,8 @@ export function useAttachmentIngest({
           errorMsg =
             classified.reason === 'too_large'
               ? locale === 'zh-CN'
-                ? '单个附件超出大小限制（图片 ≤ 8 MB，文档/代码 ≤ 20 MB）。'
-                : 'Attachment exceeds size limit (images ≤ 8 MB, documents/code ≤ 20 MB).'
+                ? '单个附件超出大小限制（原始图片/文档 ≤ 20 MB，压缩后图片 ≤ 8 MB）。'
+                : 'Attachment exceeds size limit (raw images/documents ≤ 20 MB, compressed images ≤ 8 MB).'
               : locale === 'zh-CN'
                 ? `暂不支持该文件格式：${file.name}`
                 : `Unsupported attachment format: ${file.name}`;
@@ -99,6 +100,13 @@ export function useAttachmentIngest({
           }
           try {
             const compressed = await compressImageAttachment(file, classified.mimeType);
+            if (compressed && compressed.compressedBytes > MAX_IMAGE_ATTACHMENT_BYTES) {
+              errorMsg =
+                locale === 'zh-CN'
+                  ? `图片压缩后仍超过 8 MB 上限：${file.name}`
+                  : `Image still exceeds 8 MB after compression: ${file.name}`;
+              continue;
+            }
             if (compressed?.dataBase64) {
               acceptedImages.push({
                 id: `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,

@@ -118,12 +118,15 @@ export function setDraftIsolationMode(
 export function setDraftModel(
   ctx: WorkbenchStoreContext,
   engineType: AgentEngineType,
-  modelId: string
+  modelId: string,
+  providerId?: string
 ): void {
   const cleanModelId = modelId.trim();
   if (!cleanModelId) {
     return;
   }
+  const cleanProviderId =
+    engineType === 'native' ? providerId?.trim().toLowerCase() || undefined : undefined;
   ctx.setState((prev) => {
     if (!prev.newChatDraft) {
       return prev;
@@ -148,6 +151,7 @@ export function setDraftModel(
         ...prev.newChatDraft,
         engineType,
         modelId: cleanModelId,
+        providerId: cleanProviderId,
         reasoningEffort: nextEffort,
         ...(prev.newChatDraft.engineType !== engineType ? { acpConfigOptions: undefined } : {})
       }

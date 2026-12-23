@@ -322,6 +322,7 @@ export interface AcpSessionHandleState {
   currentModeId?: string;
   availableModels?: AcpSessionModelInfo[];
   configOptions?: AcpSessionConfigOption[];
+  promptCapabilities?: AcpAgentCapabilities['promptCapabilities'];
   warm: boolean;
   lastHandoffMode?: CrossEngineHandoffMode;
   lastSyncedTurn?: number;
@@ -348,6 +349,8 @@ export interface AcpAgentDescriptor {
   detail?: string;
   discoveredModels?: AcpSessionModelInfo[];
   discoveredConfigOptions?: AcpSessionConfigOption[];
+  /** Optional prompt input capabilities discovered from ACP initialize handshake (e.g. image support). */
+  promptCapabilities?: AcpAgentCapabilities['promptCapabilities'];
   /** Declares whether this ACP engine supports bidirectional peer collaboration MCP or context-only fallback. */
   peerCollabCapability?: PeerCollabCapability;
   capabilities: BridgeRuntimeCapabilities;

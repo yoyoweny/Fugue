@@ -13,8 +13,11 @@ import type {
   ChatFileAttachment,
   ChatImageAttachment,
   MobileChatMessage,
+  MobileReferencedPeerSnapshot,
+  RetractedQueueAssets,
   SwarmSessionSnapshot
 } from '../../core';
+import type { ExternalComposerInsertCommand } from './composer-types';
 import { translateToolActionVerb, type MobileStrings } from '../../i18n/mobile-i18n';
 import {
   capturePhotoWithCamera,
@@ -40,6 +43,10 @@ import {
 export interface UseComposerStateParams {
   isRunning: boolean;
   isVoiceActive: boolean;
+  activeTargetKey?: string;
+  queuedPromptsCount?: number;
+  externalInsertCommand?: ExternalComposerInsertCommand | null;
+  onConsumeRetractedAssets?: () => RetractedQueueAssets | null;
   activeMessages: readonly MobileChatMessage[];
   activeSwarm?: SwarmSessionSnapshot | null;
   draftText: string;
@@ -58,6 +65,10 @@ export interface UseComposerStateParams {
 export function useComposerState({
   isRunning,
   isVoiceActive,
+  activeTargetKey,
+  queuedPromptsCount = 0,
+  externalInsertCommand,
+  onConsumeRetractedAssets,
   activeMessages,
   activeSwarm,
   draftText,
@@ -86,6 +97,94 @@ export function useComposerState({
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const fallbackRunStartRef = useRef<number>(Date.now());
+  const prevTargetKeyRef = useRef<string | undefined>(activeTargetKey);
+  const handledExternalInsertSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (prevTargetKeyRef.current === activeTargetKey) return;
+    prevTargetKeyRef.current = activeTargetKey;
+    setPlusSheetOpen(false);
+    setImages([]);
+    setFiles([]);
+    setPastedSnippets([]);
+    setPreviewingSnippet(null);
+    setPeerChips([]);
+    setManualPeerTrayOpen(false);
+    setDismissedAtPos(null);
+    setHighlightedPeerId(null);
+    setReadOnlyNoticeVisible(false);
+  }, [activeTargetKey]);
+
+  useEffect(() => {
+    const restored = onConsumeRetractedAssets?.();
+    if (!restored) return;
+    if (restored.attachments?.length) {
+      setImages((prev) => {
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...restored.attachments!.filter((x) => !seen.has(x.id))];
+      });
+    }
+    if (restored.fileAttachments?.length) {
+      setFiles((prev) => {
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...restored.fileAttachments!.filter((x) => !seen.has(x.id))];
+      });
+    }
+    if (restored.referencedPeers?.length) {
+      setPeerChips((prev) => {
+        let next = [...prev];
+        for (const peer of restored.referencedPeers!) {
+          next = upsertPeerChipDeduplicated(next, {
+            agentId: peer.agentId,
+            displayName: peer.displayName,
+            engineType: peer.engineType,
+            projectId: peer.projectId ?? '',
+            projectName: peer.projectName ?? '',
+            readOnly: Boolean(peer.readOnly)
+          }).next;
+        }
+        return next;
+      });
+    }
+  }, [queuedPromptsCount, draftText, onConsumeRetractedAssets]);
+
+  useEffect(() => {
+    if (!externalInsertCommand || externalInsertCommand.seq <= handledExternalInsertSeqRef.current) {
+      return;
+    }
+    handledExternalInsertSeqRef.current = externalInsertCommand.seq;
+    if (externalInsertCommand.kind === 'peer') {
+      const chip = buildPeerChipFromCandidate(externalInsertCommand.candidate, activePeerCapability);
+      let dupId: string | null = null;
+      setPeerChips((prev) => {
+        const res = upsertPeerChipDeduplicated(prev, chip);
+        dupId = res.duplicateId;
+        return res.next;
+      });
+      if (dupId) {
+        setHighlightedPeerId(dupId);
+        setTimeout(() => setHighlightedPeerId((cur) => (cur === dupId ? null : cur)), 180);
+      }
+      return;
+    }
+    const rawName =
+      externalInsertCommand.fileName ||
+      externalInsertCommand.filePath.split('/').pop() ||
+      externalInsertCommand.filePath;
+    const dotIdx = rawName.lastIndexOf('.');
+    const ext = dotIdx > 0 ? rawName.slice(dotIdx + 1).toLowerCase() : 'text';
+    const format: ChatFileAttachment['format'] =
+      ext === 'md' || ext === 'markdown' ? 'markdown' : ext === 'html' || ext === 'htm' ? 'html' : 'text';
+    const content = externalInsertCommand.textContent ?? `@${externalInsertCommand.filePath}`;
+    const doc: ChatFileAttachment = {
+      id: `file-ref-${externalInsertCommand.filePath}`,
+      fileName: rawName,
+      format,
+      textContent: content,
+      sizeBytes: content.length
+    };
+    setFiles((prev) => (prev.some((f) => f.id === doc.id) ? prev : [...prev, doc]));
+  }, [activePeerCapability, externalInsertCommand]);
 
   useEffect(() => {
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
@@ -153,6 +252,14 @@ export function useComposerState({
     const outFiles = [...files];
     const outSnippets = [...pastedSnippets];
     const outPeerIds = peerChips.map((c) => c.agentId);
+    const outPeerSnapshots: MobileReferencedPeerSnapshot[] = peerChips.map((c) => ({
+      agentId: c.agentId,
+      displayName: c.displayName,
+      engineType: c.engineType,
+      ...(c.projectId ? { projectId: c.projectId } : {}),
+      ...(c.projectName ? { projectName: c.projectName } : {}),
+      readOnly: c.readOnly
+    }));
     setImages([]);
     setFiles([]);
     setPastedSnippets([]);
@@ -160,7 +267,7 @@ export function useComposerState({
     setPreviewingSnippet(null);
     setReadOnlyNoticeVisible(false);
     setManualPeerTrayOpen(false);
-    return { outImgs, outFiles, outSnippets, outPeerIds };
+    return { outImgs, outFiles, outSnippets, outPeerIds, outPeerSnapshots };
   };
 
   const atMatch = useMemo(() => detectAtMentionTrigger(draftText), [draftText]);

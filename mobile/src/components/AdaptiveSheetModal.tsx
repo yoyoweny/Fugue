@@ -124,7 +124,7 @@ export function AdaptiveSheetModal({
       {keyboardAvoiding ? (
         <KeyboardAvoidingView
           style={styles.flexOne}
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         >
           {card}
         </KeyboardAvoidingView>

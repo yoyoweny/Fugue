@@ -3,7 +3,8 @@ import {
   type ChatFileAttachment,
   type ChatImageAttachment,
   type ExecutionMode,
-  type ReasoningEffortLevel
+  type ReasoningEffortLevel,
+  type ReferencedPeerSnapshot
 } from '@fugue/protocol';
 import { trackPromptSubmitted } from '../../services/desktop-diagnostics';
 import {
@@ -40,7 +41,8 @@ export async function sendPrompt(
   if (
     !prompt &&
     (!clonedAttachments || clonedAttachments.length === 0) &&
-    (!clonedFileAttachments || clonedFileAttachments.length === 0)
+    (!clonedFileAttachments || clonedFileAttachments.length === 0) &&
+    (!referencedPeerAgentIds || referencedPeerAgentIds.length === 0)
   ) {
     return;
   }
@@ -102,6 +104,19 @@ export async function sendPrompt(
   const executionMode: ExecutionMode =
     options?.executionMode ?? ownRecordGet(state.executionModeByAgent, targetAgentId) ?? 'build';
 
+  const optimisticReferencedPeers: ReferencedPeerSnapshot[] | undefined =
+    referencedPeerAgentIds && referencedPeerAgentIds.length > 0
+      ? referencedPeerAgentIds
+          .map((peerId) => state.agents.find((a) => a.agentId === peerId))
+          .filter((peer): peer is NonNullable<typeof peer> => Boolean(peer))
+          .map((peer) => ({
+            agentId: peer.agentId,
+            displayName: peer.displayName,
+            engineType: peer.engineType,
+            ...(peer.projectId ? { projectId: peer.projectId } : {})
+          }))
+      : undefined;
+
   if (activeAgent && isGenericAgentTitle(activeAgent.displayName)) {
     const autoTitle = deriveAgentTitleFromPrompt(
       prompt ||
@@ -109,7 +124,9 @@ export async function sendPrompt(
           ? clonedAttachments[0]?.fileName ?? 'Image'
           : clonedFileAttachments?.length
             ? clonedFileAttachments[0]?.fileName ?? 'File'
-            : ''),
+            : optimisticReferencedPeers?.length
+              ? `@${optimisticReferencedPeers[0]!.displayName}`
+              : ''),
       24
     );
     if (autoTitle.length > 0) {
@@ -158,6 +175,9 @@ export async function sendPrompt(
     ...(clonedFileAttachments && clonedFileAttachments.length > 0
       ? { fileAttachments: clonedFileAttachments }
       : {}),
+    ...(optimisticReferencedPeers && optimisticReferencedPeers.length > 0
+      ? { referencedPeers: optimisticReferencedPeers }
+      : {}),
     createdAt: startedAt
   };
 
@@ -166,6 +186,7 @@ export async function sendPrompt(
     messages: [...prev.messages, userMsg],
     draftsByKey: omitRecordKey(prev.draftsByKey, `agent:${targetAgentId}`),
     unsentAttachmentsByKey: omitRecordKey(prev.unsentAttachmentsByKey, `agent:${targetAgentId}`),
+    unsentChipsByKey: omitRecordKey(prev.unsentChipsByKey, `agent:${targetAgentId}`),
     previousDraftByAgent: omitRecordKey(prev.previousDraftByAgent, targetAgentId),
     agents: prev.agents.map((a) =>
       a.agentId === targetAgentId ? { ...a, lifecycleState: 'WORKING' } : a
@@ -202,7 +223,23 @@ export async function sendPrompt(
         localAgentId: targetAgentId,
         prompt,
         runId,
-        nextTurn
+        nextTurn,
+        clientMessageId,
+        reasoningEffort,
+        executionMode,
+        ...(activeAgent?.permissionMode !== undefined
+          ? { permissionMode: activeAgent.permissionMode }
+          : {}),
+        ...(swarmMode ? { swarmMode: true } : {}),
+        ...(clonedAttachments && clonedAttachments.length > 0
+          ? { attachments: clonedAttachments }
+          : {}),
+        ...(clonedFileAttachments && clonedFileAttachments.length > 0
+          ? { fileAttachments: clonedFileAttachments }
+          : {}),
+        ...(referencedPeerAgentIds && referencedPeerAgentIds.length > 0
+          ? { referencedPeerAgentIds }
+          : {})
       });
       return;
     }

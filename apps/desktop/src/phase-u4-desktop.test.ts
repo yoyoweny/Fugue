@@ -2443,7 +2443,7 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     expect(nativeBtnA).toBeDefined();
     (nativeBtnA!.props.onClick as () => void)();
     expect(onSelectRemoteReturn).toHaveBeenCalledTimes(1);
-    expect(onSelectRemoteReturn).toHaveBeenCalledWith('native', 'claude-sonnet-4-5');
+    expect(onSelectRemoteReturn).toHaveBeenCalledWith('native', 'claude-sonnet-4-5', 'anthropic');
     // Left-column Direct API click keeps popover open so user can pick a specific model on the right
     expect(findByTestId(remoteSwitcher.renderTree(), 'switcher-engine-native')).toBeDefined();
 
@@ -2468,7 +2468,7 @@ describe('Phase U4-B — Desktop ACP-First UI, Unified Switcher, Quiet Handoff &
     (findByTestId(acpSwitcher.renderTree(), 'unified-engine-switcher-trigger')!.props.onClick as () => void)();
     (findByTestId(acpSwitcher.renderTree(), 'switcher-engine-native')!.props.onClick as () => void)();
     expect(onSelectFromAcp).toHaveBeenCalledTimes(1);
-    expect(onSelectFromAcp).toHaveBeenCalledWith('native', 'gpt-5');
+    expect(onSelectFromAcp).toHaveBeenCalledWith('native', 'gpt-5', 'openai');
 
     // Case C: Already on local Direct API (`native`, `activeRemoteTarget: null`) -> clicking Direct API row does not redundantly fire
     const onSelectNoop = vi.fn();

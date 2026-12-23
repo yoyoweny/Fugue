@@ -112,7 +112,7 @@ export async function handleMcpMemoryJsonRpc(
       },
       serverInfo: {
         name: MCP_MEMORY_SERVER_NAME,
-        version: deps.serverVersion ?? '0.9.0'
+        version: deps.serverVersion ?? '0.9.1'
       }
     });
   }
@@ -123,7 +123,7 @@ export async function handleMcpMemoryJsonRpc(
 
   if (method === 'tools/list') {
     return rpcResult(id, {
-      tools: resolveActiveMcpMemoryToolDefinitions(deps.toolDeps)
+      tools: resolveActiveMcpMemoryToolDefinitions(deps.toolDeps, scope)
     });
   }
 
@@ -142,7 +142,7 @@ export async function handleMcpMemoryJsonRpc(
         `Tool "${toolName}" is disabled (allowPeerAgentCollaboration is false).`
       );
     }
-    const activeTools = resolveActiveMcpMemoryToolDefinitions(deps.toolDeps);
+    const activeTools = resolveActiveMcpMemoryToolDefinitions(deps.toolDeps, scope);
     if (!activeTools.some((tool) => tool.name === toolName)) {
       return rpcError(id, JSON_RPC_INVALID_PARAMS, `Unknown tool: "${toolName}".`);
     }

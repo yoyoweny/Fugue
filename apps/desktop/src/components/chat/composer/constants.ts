@@ -4,6 +4,7 @@ import { inferFormatFromFileName } from '../../../state/store-helpers';
 
 export const MAX_IMAGE_ATTACHMENTS = 4;
 export const MAX_IMAGE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+export const MAX_RAW_IMAGE_INGEST_BYTES = 20 * 1024 * 1024;
 export const MAX_FILE_ATTACHMENTS = 6;
 export const MAX_FILE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 export const MAX_TEXT_FILE_EXTRACT_CHARS = 120_000;
@@ -97,7 +98,7 @@ export function classifyAttachmentFile(file: {
   | { ok: false; reason: 'too_large' | 'unsupported_type' } {
   const mime = file.type.trim().toLowerCase();
   if (SUPPORTED_IMAGE_MIME_TYPES.has(mime as ImageAttachmentMimeType)) {
-    if (file.size > MAX_IMAGE_ATTACHMENT_BYTES) {
+    if (file.size > MAX_RAW_IMAGE_INGEST_BYTES) {
       return { ok: false, reason: 'too_large' };
     }
     return { ok: true, kind: 'image', mimeType: mime as ImageAttachmentMimeType };

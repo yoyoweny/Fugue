@@ -45,6 +45,7 @@ import type {
   SendShortcutPreference,
   UpdateAgentConfigPatch
 } from '../../state/workbench-store';
+import type { ComposerChipState } from '../chat/composer/composer-chips-types';
 
 export const DEFAULT_VISIBLE_MESSAGE_WINDOW = 80;
 
@@ -111,6 +112,8 @@ export interface ChatStageProps {
     nonce: number;
     mode?: 'append' | 'replace' | 'chip';
     images?: ChatImageAttachment[];
+    fileAttachments?: ChatFileAttachment[];
+    referencedPeerAgentIds?: string[];
     peerAgentId?: string;
     workspaceFilePath?: string;
     quoteText?: string;
@@ -140,8 +143,10 @@ export interface ChatStageProps {
   onScrollTopChange?: (agentId: string, scrollTop: number) => void;
   persistedDraftsByKey?: Readonly<Record<string, string>>;
   persistedAttachmentsByKey?: Readonly<Record<string, PersistedUnsentAttachments>>;
+  persistedChipsByKey?: Readonly<Record<string, ComposerChipState>>;
   onPersistDraft?: (composerKey: string, text: string) => void;
   onPersistAttachments?: (composerKey: string, next: PersistedUnsentAttachments) => void;
+  onPersistChips?: (composerKey: string, next: ComposerChipState | null) => void;
   onSubmitChoice?: (callIdOrScopedKey: string, answer: UserChoiceAnswer) => void | Promise<void>;
   swarmMode?: boolean;
   onToggleSwarmMode?: () => void;
@@ -166,7 +171,8 @@ export interface ChatStageProps {
   onRetryWithEngine?: (
     assistantMessageId: string,
     targetEngineType: AgentEngineType,
-    targetModelId: string
+    targetModelId: string,
+    targetProviderId?: string
   ) => void;
   onSelectTurnVersion?: (versionKey: string, nextIndex: number) => void;
   lastPeerJumpBack?: { fromAgentId: string; fromDisplayName: string; toAgentId: string } | null;
@@ -203,7 +209,11 @@ export interface ChatStageProps {
   onDraftAddProject?: () => void;
   onDraftBranchChange?: (branch: string | null) => void;
   onDraftIsolationChange?: (mode: WorkspaceIsolationMode) => void;
-  onDraftModelChange?: (engineType: AgentEngineType, modelId: string) => void;
+  onDraftModelChange?: (
+    engineType: AgentEngineType,
+    modelId: string,
+    providerId?: string
+  ) => void;
   onDraftEffortChange?: (effort: ReasoningEffortLevel) => void;
   onDraftAcpConfigOptionChange?: (
     engineType: AgentEngineType,

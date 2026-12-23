@@ -1,5 +1,4 @@
 import type {
-  AgentEngineType,
   ChatFileAttachment,
   ChatImageAttachment
 } from '@fugue/protocol';
@@ -14,13 +13,17 @@ import {
   ownRecordGet,
   withOwnRecordValue
 } from '../helpers/preferences-storage';
-import type {
-  ChatTurnMessage,
-  QueuedFollowupItem,
-  TurnVersionSnapshot
-} from '../workbench-types';
+import type { QueuedFollowupItem } from '../workbench-types';
 import type { WorkbenchStoreContext } from './context';
-import { updateAgentConfig } from './sessions-agents';
+
+export {
+  buildTurnVersionKey,
+  consumeActiveRetryAttempt,
+  resolveRetryRunFinishOutcome,
+  retryTurnWithEngine,
+  selectTurnVersion,
+  type ActiveRetryAttempt
+} from './retry-version-ops';
 
 export {
   clearSystemSafeCaches,
@@ -28,14 +31,11 @@ export {
   dismissRelayDevice,
   getSystemStorageStats,
   insertComposerChip,
-  jumpToPeerAgent
+  jumpToPeerAgent,
+  takeOverRemoteDevice
 } from './storage-and-nav-ops';
 
 export const HISTORY_PAGE_SIZE = 40;
-
-export function buildTurnVersionKey(agentId: string, userTurn: number): string {
-  return `${agentId}:turn:${userTurn}`;
-}
 
 export async function loadOlderAgentHistory(
   ctx: WorkbenchStoreContext,
@@ -128,11 +128,16 @@ export function enqueueMidRunFollowup(
   const prompt = input.text.trim();
   const attachments = cloneAttachments(input.attachments);
   const fileAttachments = cloneFileAttachments(input.fileAttachments);
+  const referencedPeerAgentIds =
+    input.referencedPeerAgentIds && input.referencedPeerAgentIds.length > 0
+      ? Array.from(new Set(input.referencedPeerAgentIds.map((id) => id.trim()).filter(Boolean)))
+      : undefined;
   if (
     !cleanId ||
     (!prompt &&
       (!attachments || attachments.length === 0) &&
-      (!fileAttachments || fileAttachments.length === 0))
+      (!fileAttachments || fileAttachments.length === 0) &&
+      (!referencedPeerAgentIds || referencedPeerAgentIds.length === 0))
   ) {
     return null;
   }
@@ -141,8 +146,8 @@ export function enqueueMidRunFollowup(
     text: prompt,
     ...(attachments && attachments.length > 0 ? { attachments } : {}),
     ...(fileAttachments && fileAttachments.length > 0 ? { fileAttachments } : {}),
-    ...(input.referencedPeerAgentIds && input.referencedPeerAgentIds.length > 0
-      ? { referencedPeerAgentIds: [...input.referencedPeerAgentIds] }
+    ...(referencedPeerAgentIds && referencedPeerAgentIds.length > 0
+      ? { referencedPeerAgentIds }
       : {}),
     createdAt: Date.now()
   };
@@ -155,7 +160,8 @@ export function enqueueMidRunFollowup(
         item
       ]),
       draftsByKey: omitRecordKey(prev.draftsByKey, `agent:${cleanId}`),
-      unsentAttachmentsByKey: omitRecordKey(prev.unsentAttachmentsByKey, `agent:${cleanId}`)
+      unsentAttachmentsByKey: omitRecordKey(prev.unsentAttachmentsByKey, `agent:${cleanId}`),
+      unsentChipsByKey: omitRecordKey(prev.unsentChipsByKey, `agent:${cleanId}`)
     };
   });
   return item;
@@ -203,20 +209,44 @@ export function editQueuedFollowup(
   }
   const remaining = existing.filter((item) => item.id !== itemId);
   const nonce = ctx.nextComposerInsertNonce();
+  const composerKey = `agent:${cleanId}`;
+  const hasRestoredAttachments =
+    Boolean(target.attachments && target.attachments.length > 0) ||
+    Boolean(target.fileAttachments && target.fileAttachments.length > 0);
   ctx.setState((prev) => ({
     ...prev,
     queuedFollowupsByAgent:
       remaining.length > 0
         ? withOwnRecordValue(prev.queuedFollowupsByAgent, cleanId, remaining)
         : omitRecordKey(prev.queuedFollowupsByAgent, cleanId),
-    draftsByKey: withOwnRecordValue(prev.draftsByKey, `agent:${cleanId}`, target.text),
+    draftsByKey: withOwnRecordValue(prev.draftsByKey, composerKey, target.text),
+    ...(hasRestoredAttachments
+      ? {
+          unsentAttachmentsByKey: withOwnRecordValue(prev.unsentAttachmentsByKey, composerKey, {
+            ...(target.attachments && target.attachments.length > 0
+              ? { images: target.attachments }
+              : {}),
+            ...(target.fileAttachments && target.fileAttachments.length > 0
+              ? { files: target.fileAttachments }
+              : {})
+          })
+        }
+      : {}),
     composerFocusNonce: prev.composerFocusNonce + 1,
     pendingComposerInsert: {
       agentId: cleanId,
       text: target.text,
       nonce,
       mode: 'replace',
-      ...(target.attachments ? { images: target.attachments } : {})
+      ...(target.attachments && target.attachments.length > 0
+        ? { images: target.attachments }
+        : {}),
+      ...(target.fileAttachments && target.fileAttachments.length > 0
+        ? { fileAttachments: target.fileAttachments }
+        : {}),
+      ...(target.referencedPeerAgentIds && target.referencedPeerAgentIds.length > 0
+        ? { referencedPeerAgentIds: target.referencedPeerAgentIds }
+        : {})
     }
   }));
 }
@@ -232,138 +262,4 @@ export async function drainNextQueuedFollowup(
     return;
   }
   await steerQueuedFollowup(ctx, cleanId, nextItem.id);
-}
-
-export async function retryTurnWithEngine(
-  ctx: WorkbenchStoreContext,
-  agentId: string,
-  assistantMessageId: string,
-  targetEngineType: AgentEngineType,
-  targetModelId: string
-): Promise<void> {
-  const cleanId = agentId.trim();
-  const state = ctx.getState();
-  const agent = state.agents.find((a) => a.agentId === cleanId);
-  if (!agent) {
-    return;
-  }
-  const agentMessages = ownRecordGet(state.messagesByAgent, cleanId) ?? [];
-  const assistantIdx = agentMessages.findIndex((m) => m.id === assistantMessageId);
-  if (assistantIdx === -1) {
-    return;
-  }
-  const targetAssistant = agentMessages[assistantIdx];
-  if (!targetAssistant || targetAssistant.role !== 'assistant') {
-    return;
-  }
-  let precedingUser: ChatTurnMessage | undefined;
-  for (let i = assistantIdx - 1; i >= 0; i -= 1) {
-    if (agentMessages[i]?.role === 'user') {
-      precedingUser = agentMessages[i];
-      break;
-    }
-  }
-  if (!precedingUser) {
-    return;
-  }
-
-  const versionKey = buildTurnVersionKey(cleanId, precedingUser.turn);
-  const snapshot: TurnVersionSnapshot = {
-    id: targetAssistant.id,
-    text: targetAssistant.text,
-    ...(targetAssistant.thinking !== undefined ? { thinking: targetAssistant.thinking } : {}),
-    ...(targetAssistant.toolSteps ? { toolSteps: targetAssistant.toolSteps } : {}),
-    ...(targetAssistant.modelId !== undefined ? { modelId: targetAssistant.modelId } : {}),
-    ...(targetAssistant.originEngineType !== undefined
-      ? { originEngineType: targetAssistant.originEngineType }
-      : {}),
-    createdAt: targetAssistant.createdAt
-  };
-
-  ctx.setState((prev) => {
-    const existingGroup = ownRecordGet(prev.turnVersionsByKey, versionKey);
-    const existingVersions = existingGroup?.versions ?? [];
-    const hasSnapshot = existingVersions.some((v) => v.id === snapshot.id);
-    const nextVersions = hasSnapshot ? existingVersions : [...existingVersions, snapshot];
-    return {
-      ...prev,
-      turnVersionsByKey: withOwnRecordValue(prev.turnVersionsByKey, versionKey, {
-        versions: nextVersions,
-        activeIndex: nextVersions.length
-      })
-    };
-  });
-
-  await updateAgentConfig(ctx, cleanId, {
-    engineType: targetEngineType,
-    modelId: targetModelId
-  });
-  if (ctx.isDisposed()) {
-    return;
-  }
-
-  const client = ctx.getClient();
-  if (ctx.getState().connectionMode === 'live' && client) {
-    try {
-      const rewound = await client.rewindToMessage({
-        agentId: cleanId,
-        projectId: agent.projectId,
-        messageId: precedingUser.id,
-        restoreFiles: false
-      });
-      if (!ctx.isDisposed() && ctx.getClient() === client) {
-        const remaining = persistedItemsToChatMessages(rewound.remainingMessages);
-        ctx.setState((prev) => ({
-          ...prev,
-          messages: [...prev.messages.filter((m) => m.agentId !== cleanId), ...remaining]
-        }));
-      }
-    } catch {
-      // Fall back to removing the retried turn locally before re-sending.
-      ctx.setState((prev) => ({
-        ...prev,
-        messages: prev.messages.filter(
-          (m) => m.agentId !== cleanId || m.turn < precedingUser!.turn
-        )
-      }));
-    }
-  } else {
-    ctx.setState((prev) => ({
-      ...prev,
-      messages: prev.messages.filter(
-        (m) => m.agentId !== cleanId || m.turn < precedingUser!.turn
-      )
-    }));
-  }
-
-  await ctx.sendPrompt(precedingUser.text, {
-    agentId: cleanId,
-    projectId: agent.projectId,
-    ...(precedingUser.attachments ? { attachments: precedingUser.attachments } : {}),
-    ...(precedingUser.fileAttachments ? { fileAttachments: precedingUser.fileAttachments } : {})
-  });
-}
-
-export function selectTurnVersion(
-  ctx: WorkbenchStoreContext,
-  versionKey: string,
-  activeIndex: number
-): void {
-  ctx.setState((prev) => {
-    const group = ownRecordGet(prev.turnVersionsByKey, versionKey);
-    if (!group) {
-      return prev;
-    }
-    const clamped = Math.max(0, Math.min(group.versions.length, activeIndex));
-    if (group.activeIndex === clamped) {
-      return prev;
-    }
-    return {
-      ...prev,
-      turnVersionsByKey: withOwnRecordValue(prev.turnVersionsByKey, versionKey, {
-        ...group,
-        activeIndex: clamped
-      })
-    };
-  });
 }

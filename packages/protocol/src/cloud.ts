@@ -1,4 +1,9 @@
-import type { AgentEngineType } from './collaboration.js';
+import type {
+  AgentEngineType,
+  PeerHandoffMetadata,
+  PeerOriginMetadata,
+  ReferencedPeerSnapshot
+} from './collaboration.js';
 import type { EventEnvelope } from './events.js';
 import type { MessageOriginEngineType } from './messages.js';
 import type { PersistedHandoffSummary } from './rpc/session.js';
@@ -332,6 +337,17 @@ export interface SyncedConversationMessagePayload {
   originEngineType?: MessageOriginEngineType;
   originModelId?: string;
   handoffSummary?: PersistedHandoffSummary;
+  referencedPeers?: ReferencedPeerSnapshot[];
+  peerOrigin?: PeerOriginMetadata;
+  peerHandoff?: PeerHandoffMetadata;
+  responseVersions?: Array<{
+    id: string;
+    text: string;
+    thinking?: string;
+    engineType?: AgentEngineType;
+    modelId?: string;
+    createdAt: number;
+  }>;
   calibratedTsMs: number;
   sourceDeviceId: string;
   attachmentsMeta?: Array<{

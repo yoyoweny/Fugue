@@ -12,6 +12,7 @@ import type {
   SyncedConversationMetaPayload
 } from '@fugue/protocol';
 import type { StandaloneMobileSession, SyncedMemoryItemPayload } from '../core/mobile-types';
+import { serializeMobileMessageForSync } from './sync-message-mapper';
 import type { LwwItemTimestampEntry, MobileStoreInternals } from './types';
 
 export async function calibrateStoreClockWithServer(
@@ -300,25 +301,17 @@ export async function enqueuePreLoginStateIntoOutbox(store: MobileStoreInternals
       if (msg.streaming || store.syncedLocalMessageIds.has(msg.id)) continue;
       store.syncedLocalMessageIds.add(msg.id);
       const msgTs = msg.calibratedTsMs ?? msg.createdAt;
-      const originEngineType = msg.originEngineType ?? (session.engineType ? undefined : 'direct');
-      const originModelId = msg.originModelId ?? msg.modelId;
       enqueueStoreConversationEvent(store, {
         eventId: msg.id,
         conversationId: session.sessionId,
         eventType: msg.role === 'user' ? 'message.user' : 'message.assistant_result',
         calibratedTsMs: msgTs,
-        payload: {
-          messageId: msg.id,
+        payload: serializeMobileMessageForSync({
+          msg,
           conversationId: session.sessionId,
-          role: msg.role,
-          text: msg.text,
-          ...(msg.modelId ? { modelId: msg.modelId } : {}),
-          ...(originEngineType ? { originEngineType } : {}),
-          ...(originModelId ? { originModelId } : {}),
-          ...(msg.handoffSummary ? { handoffSummary: msg.handoffSummary } : {}),
-          calibratedTsMs: msgTs,
-          sourceDeviceId: msg.sourceDeviceId ?? store.snapshot.deviceId
-        } satisfies SyncedConversationMessagePayload
+          deviceId: store.snapshot.deviceId,
+          originEngineTypeFallback: session.engineType ? undefined : 'direct'
+        })
       });
     }
   }

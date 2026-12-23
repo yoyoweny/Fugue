@@ -40,7 +40,8 @@ export async function submitDraftPrompt(
   if (
     !prompt &&
     (!clonedAttachments || clonedAttachments.length === 0) &&
-    (!clonedFileAttachments || clonedFileAttachments.length === 0)
+    (!clonedFileAttachments || clonedFileAttachments.length === 0) &&
+    (!referencedPeerAgentIds || referencedPeerAgentIds.length === 0)
   ) {
     return;
   }
@@ -64,6 +65,7 @@ export async function submitDraftPrompt(
     isolationMode: draft.isolationMode,
     engineType: draft.engineType,
     modelId: draft.modelId,
+    ...(draft.providerId ? { providerId: draft.providerId } : {}),
     reasoningEffort: normalizeReasoningEffort(draft.reasoningEffort) ?? 'default',
     acpConfigOptions: draft.acpConfigOptions ? { ...draft.acpConfigOptions } : undefined,
     permissionMode: normalizeExecutionPermissionMode(draft.permissionMode),
@@ -82,6 +84,9 @@ export async function submitDraftPrompt(
     }
   }
 
+  const firstPeerName = referencedPeerAgentIds?.length
+    ? ctx.getState().agents.find((a) => a.agentId === referencedPeerAgentIds[0])?.displayName
+    : undefined;
   const title =
     deriveAgentTitleFromPrompt(
       prompt ||
@@ -89,7 +94,9 @@ export async function submitDraftPrompt(
           ? clonedAttachments[0]?.fileName ?? 'Image'
           : clonedFileAttachments?.length
             ? clonedFileAttachments[0]?.fileName ?? 'File'
-            : ''),
+            : firstPeerName
+              ? `@${firstPeerName}`
+              : ''),
       24
     ) || ctx.getDefaultChatTitle();
   const isGitRepo = Boolean(gitInfo?.isGitRepo);
@@ -106,6 +113,8 @@ export async function submitDraftPrompt(
   const defaults = ctx.resolveDefaultAgentSpec();
   const engineType = draftSnapshot.engineType ?? defaults.engineType;
   const modelId = draftSnapshot.modelId.trim() || defaults.modelId;
+  const providerId =
+    engineType === 'native' ? draftSnapshot.providerId?.trim().toLowerCase() || undefined : undefined;
 
   let created: AgentInstanceSummary;
   if (!draftSnapshot.projectId) {
@@ -114,6 +123,7 @@ export async function submitDraftPrompt(
         displayName: title,
         engineType,
         modelId,
+        ...(providerId ? { providerId } : {}),
         reasoningEffort: draftSnapshot.reasoningEffort,
         ...(draftSnapshot.permissionMode !== undefined
           ? { permissionMode: draftSnapshot.permissionMode }
@@ -126,6 +136,7 @@ export async function submitDraftPrompt(
         displayName: title,
         engineType,
         modelId,
+        ...(providerId ? { providerId } : {}),
         isolationMode: 'shared_tree',
         ...(draftSnapshot.permissionMode !== undefined
           ? { permissionMode: draftSnapshot.permissionMode }
@@ -145,6 +156,7 @@ export async function submitDraftPrompt(
         displayName: title,
         engineType,
         modelId,
+        ...(providerId ? { providerId } : {}),
         isolationMode: effectiveIsolation,
         ...(resolvedBaseBranch ? { baseBranch: resolvedBaseBranch } : {}),
         reasoningEffort: draftSnapshot.reasoningEffort,
@@ -165,6 +177,7 @@ export async function submitDraftPrompt(
         displayName: title,
         engineType,
         modelId,
+        ...(providerId ? { providerId } : {}),
         isolationMode: effectiveIsolation,
         ...(resolvedBaseBranch ? { baseBranch: resolvedBaseBranch } : {}),
         ...(effectiveIsolation === 'git_worktree'
@@ -270,6 +283,7 @@ export async function submitDraftPrompt(
     ...prev,
     draftsByKey: omitRecordKey(prev.draftsByKey, draftComposerKey),
     unsentAttachmentsByKey: omitRecordKey(prev.unsentAttachmentsByKey, draftComposerKey),
+    unsentChipsByKey: omitRecordKey(prev.unsentChipsByKey, draftComposerKey),
     remoteTargetByKey: inheritedRemoteTarget
       ? withOwnRecordValue(
           omitRecordKey(prev.remoteTargetByKey, draftComposerKey),

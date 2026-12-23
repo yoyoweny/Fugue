@@ -324,7 +324,13 @@ export function useStageController({
     const trimmed = promptText.trim();
     const attached = promptAttachments ?? [];
     const fileAttached = promptFileAttachments ?? [];
-    if ((!trimmed && attached.length === 0 && fileAttached.length === 0) || isSendBlocked) return;
+    const peerIds = referencedPeerAgentIds ?? [];
+    if (
+      (!trimmed && attached.length === 0 && fileAttached.length === 0 && peerIds.length === 0) ||
+      isSendBlocked
+    ) {
+      return;
+    }
     const sendingKey = composerKey;
     if ((trimmed === '/new' || trimmed === '/clear') && attached.length === 0 && fileAttached.length === 0) {
       if (clearDraft) clearDraftForKey(sendingKey);

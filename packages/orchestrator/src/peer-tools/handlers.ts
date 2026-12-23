@@ -1,22 +1,21 @@
-import type { SandboxedTool } from '@fugue/protocol';
+import { resolveEnginePeerCollabCapability, type SandboxedTool } from '@fugue/protocol';
 import {
   GENERAL_WORKSPACE_PROJECT_ID,
   type LocalWorkspaceOrchestrator
 } from '../orchestrator.js';
+import { buildReadPeerContextResult, buildSendPeerMessageResult } from './read-context.js';
 import {
+  extractLatestPeerPreview,
   formatPeerToolError,
   readOptionalBoolean,
   readOptionalInt,
   readOptionalString,
-  readRequiredString,
-  summarizeMessageText,
-  truncateText
+  readRequiredString
 } from './helpers.js';
 import {
   DEFAULT_PEER_MAX_DEPTH,
   DEFAULT_PEER_REPLY_TIMEOUT_MS,
   MAX_PEER_PREVIEW_CHARS,
-  MAX_PEER_TURN_CHARS,
   type PeerToolScope,
   type PeerToolsHostBridge
 } from './types.js';
@@ -57,6 +56,13 @@ export function createPeerTools(
     },
     execute: async (args, ctx) => {
       try {
+        if (scope.allowSendPeerMessage?.() === false) {
+          return {
+            ok: false,
+            output:
+              'PermissionDenied: Peer agent collaboration is disabled (allowPeerAgentCollaboration=false).'
+          };
+        }
         const explicitProjectId = readOptionalString(args, 'projectId')?.trim();
         const effectiveProjectId =
           explicitProjectId && explicitProjectId.length > 0 ? explicitProjectId : scope.projectId;
@@ -93,6 +99,8 @@ export function createPeerTools(
           displayName: string;
           projectId: string;
           projectName: string;
+          engineType: string;
+          peerCollabCapability: string;
           modelId: string;
           lifecycleState: string;
           messageCount: number;
@@ -106,23 +114,19 @@ export function createPeerTools(
           const agents = orchestrator.store.listProjectAgents(proj.projectId);
           for (const agent of agents) {
             const messages = host.getAgentMessages(agent.agentId);
-            let lastPreview = '';
-            for (let i = messages.length - 1; i >= 0; i -= 1) {
-              const candidate = messages[i];
-              if (!candidate || (candidate.role !== 'user' && candidate.role !== 'assistant')) {
-                continue;
-              }
-              const summary = summarizeMessageText(candidate);
-              if (summary.length > 0) {
-                lastPreview = truncateText(summary.replace(/\s+/g, ' '), MAX_PEER_PREVIEW_CHARS);
-                break;
-              }
-            }
+            const lastPreview = extractLatestPeerPreview({
+              messages,
+              workspaceRoot: scope.workspaceRoot ?? proj.workspaceRoot,
+              maxChars: MAX_PEER_PREVIEW_CHARS
+            });
             peers.push({
               agentId: agent.agentId,
               displayName: agent.displayName,
               projectId: proj.projectId,
               projectName,
+              engineType: agent.engineType,
+              peerCollabCapability:
+                agent.peerCollabCapability ?? resolveEnginePeerCollabCapability(agent.engineType),
               modelId: agent.modelId,
               lifecycleState: agent.lifecycleState,
               messageCount: messages.length,
@@ -216,48 +220,14 @@ export function createPeerTools(
           }
         }
 
-        const allMessages = host.getAgentMessages(targetAgentId);
-        const readableTurns: Array<{
-          role: 'user' | 'assistant';
-          turnIndex: number;
-          text: string;
-          createdAt: number;
-        }> = [];
-
-        for (const msg of allMessages) {
-          if (msg.role !== 'user' && msg.role !== 'assistant') {
-            continue;
-          }
-          const text = summarizeMessageText(msg);
-          if (text.length === 0) {
-            continue;
-          }
-          readableTurns.push({
-            role: msg.role,
-            turnIndex: msg.turnIndex,
-            text: truncateText(text, MAX_PEER_TURN_CHARS),
-            createdAt: msg.createdAt
-          });
-        }
-
-        const recent = readableTurns.slice(-limit);
-        return {
-          ok: true,
-          output: JSON.stringify(
-            {
-              targetAgentId: targetAgent.agentId,
-              displayName: targetAgent.displayName,
-              projectId: targetAgent.projectId,
-              projectName,
-              modelId: targetAgent.modelId,
-              lifecycleState: targetAgent.lifecycleState,
-              totalMessages: readableTurns.length,
-              messages: recent
-            },
-            null,
-            2
-          )
-        };
+        return buildReadPeerContextResult({
+          targetAgent,
+          projectName,
+          targetRoot: project?.workspaceRoot ?? scope.workspaceRoot ?? '',
+          limit,
+          host,
+          scope
+        });
       } catch (err) {
         return formatPeerToolError(err);
       }
@@ -335,6 +305,7 @@ export function createPeerTools(
             targetProjectName: projectName,
             targetAgentId: targetAgent.agentId,
             targetAgentName: targetAgent.displayName,
+            message,
             ...(ctx.signal ? { signal: ctx.signal } : {})
           });
           if (!gate.allowed) {
@@ -369,10 +340,12 @@ export function createPeerTools(
           ...(ctx.signal ? { signal: ctx.signal } : {})
         });
 
-        return {
-          ok: true,
-          output: JSON.stringify(result, null, 2)
-        };
+        return buildSendPeerMessageResult({
+          targetAgent,
+          message,
+          result,
+          ...(scope.workspaceRoot !== undefined ? { workspaceRoot: scope.workspaceRoot } : {})
+        });
       } catch (err) {
         return formatPeerToolError(err);
       }

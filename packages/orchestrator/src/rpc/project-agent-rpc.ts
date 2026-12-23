@@ -41,10 +41,16 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
       ...(params as unknown as CreateAgentParams)
     };
     const baseBranch = readRpcOptionalString(params, 'baseBranch')?.trim() || undefined;
+    const providerId = readRpcOptionalString(params, 'providerId')?.trim().toLowerCase() || undefined;
     const reasoningEffort = readRpcOptionalReasoningEffort(params);
     const permissionMode = readRpcOptionalPermissionMode(params);
     if (baseBranch !== undefined) {
       createParams.baseBranch = baseBranch;
+    }
+    if (providerId !== undefined) {
+      createParams.providerId = providerId;
+    } else {
+      delete createParams.providerId;
     }
     if (reasoningEffort !== undefined) {
       createParams.reasoningEffort = reasoningEffort;
@@ -107,6 +113,7 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
       );
     }
     const modelId = readRpcOptionalString(params, 'modelId');
+    const providerId = readRpcOptionalString(params, 'providerId')?.trim().toLowerCase() || undefined;
     const rawIsolationMode = readRpcOptionalString(params, 'isolationMode');
     if (
       rawIsolationMode !== undefined &&
@@ -185,6 +192,7 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
       ...(displayName !== undefined ? { displayName } : {}),
       ...(rawEngineType !== undefined ? { engineType: rawEngineType as AgentEngineType } : {}),
       ...(modelId !== undefined ? { modelId } : {}),
+      ...(providerId !== undefined ? { providerId } : {}),
       ...(rawIsolationMode !== undefined ? { isolationMode: rawIsolationMode as WorkspaceIsolationMode } : {}),
       ...(effectiveEffortPatch !== undefined ? { reasoningEffort: effectiveEffortPatch } : {}),
       ...(permissionMode !== undefined ? { permissionMode } : {}),
@@ -220,9 +228,11 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
       persistAgentAcpConfigOptions(ctx.orchestrator, updated, acpConfigOptions, discovered);
     }
 
-    if (modelId !== undefined) {
+    if (modelId !== undefined || providerId !== undefined) {
       await ctx.sessionHost?.clearAgentModelProfile?.(updated.agentId);
-      if (modelId !== existing.modelId) await ctx.sessionHost?.onAgentModelChanged?.(updated.agentId, existing.modelId, updated.modelId);
+      if (modelId !== undefined && modelId !== existing.modelId) {
+        await ctx.sessionHost?.onAgentModelChanged?.(updated.agentId, existing.modelId, updated.modelId);
+      }
     }
     if (effectiveEffortPatch !== undefined) {
       ctx.sessionHost?.setAgentReasoningEffort?.(updated.agentId, effectiveEffortPatch);
@@ -378,6 +388,8 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
         configuredEnabled?.modelId ?? ctx.modelRegistry?.list()[0]?.id ?? 'gpt-4.1';
       const modelId =
         rawModelId && rawModelId.trim().length > 0 ? rawModelId.trim() : defaultModelId;
+      const providerId =
+        readRpcOptionalString(params, 'providerId')?.trim().toLowerCase() || undefined;
       const reasoningEffort = readRpcOptionalReasoningEffort(params);
       const permissionMode = readRpcOptionalPermissionMode(params);
 
@@ -387,6 +399,7 @@ export function registerAgentRpcMethods(ctx: ProjectRpcRegistrationContext): voi
         displayName,
         engineType,
         modelId,
+        ...(providerId !== undefined ? { providerId } : {}),
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
         ...(permissionMode !== undefined ? { permissionMode } : {})
       });

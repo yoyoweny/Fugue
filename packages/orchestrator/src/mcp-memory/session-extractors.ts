@@ -41,7 +41,8 @@ export function normalizeEngineLabel(engine: string | undefined): string {
 
 export function clipMcpOutput(text: string, maxChars = MCP_MEMORY_MAX_OUTPUT_CHARS): string {
   if (text.length <= maxChars) return text;
-  const notice = '\n... [output truncated at 12,000 chars]';
+  const formattedMax = maxChars === 12_000 ? '12,000' : maxChars.toLocaleString('en-US');
+  const notice = `\n... [output truncated at ${formattedMax} chars]`;
   return truncateCharsSafe(text, maxChars, notice);
 }
 

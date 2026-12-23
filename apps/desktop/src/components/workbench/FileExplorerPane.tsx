@@ -71,7 +71,9 @@ export function FileExplorerPane({
   const showMarkdownSource = activeFilePath
     ? Boolean(ownRecordGet(markdownSourceModeByPath, activeFilePath))
     : false;
-  const activeBreadcrumbParts = activeFilePath ? activeFilePath.split('/') : [];
+  const activeBreadcrumbParts = activeFilePath
+    ? activeFilePath.replace(/\\/g, '/').split('/').filter(Boolean)
+    : [];
 
   const highlightedLineNumber =
     typeof scrollLine === 'number' && Number.isFinite(scrollLine) && scrollLine >= 1

@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
   MAX_STATE_CARD_UTF8_BYTES,
-  scrubPersonalPathsInText,
   serializeStateCardJson
 } from '@fugue/client-core';
 import {
@@ -11,9 +10,10 @@ import {
 } from '@fugue/protocol';
 import { GENERAL_WORKSPACE_PROJECT_ID } from '../orchestrator.js';
 import {
+  collectReadablePeerTurns,
+  extractLatestPeerPreview,
+  MAX_PEER_MCP_OUTPUT_CHARS,
   MAX_PEER_PREVIEW_CHARS,
-  MAX_PEER_TURN_CHARS,
-  summarizeMessageText,
   truncateText,
   type PeerToolsHostBridge
 } from '../peer-tools/index.js';
@@ -126,22 +126,27 @@ export function createMcpPeerHostDeps(
 
 /**
  * Returns the live list of built-in MCP tools exposed for this session.
- * Immediately omits `fugue_send_peer_message` whenever `allowPeerAgentCollaboration` is false.
+ * Respects independent `shareCrossEngineMemory` (memory tools) and
+ * `allowPeerAgentCollaboration` (peer tools) preferences.
  */
 export function resolveActiveMcpMemoryToolDefinitions(
-  deps: Pick<McpMemoryToolDeps, 'peer'>
+  deps: Pick<McpMemoryToolDeps, 'peer' | 'isCrossEngineMemoryAllowed'>,
+  scope?: Pick<McpMemoryTokenScope, 'memoryAllowed'>
 ): readonly McpToolDefinition[] {
+  const allowMemory =
+    scope?.memoryAllowed !== false && deps.isCrossEngineMemoryAllowed?.() !== false;
+  const baseMemoryTools = allowMemory ? MCP_MEMORY_TOOL_DEFINITIONS : [];
   if (!deps.peer) {
-    return MCP_MEMORY_TOOL_DEFINITIONS;
+    return baseMemoryTools;
   }
   const allowSend = deps.peer.isPeerCollaborationAllowed?.() !== false;
   return allowSend
     ? [
-        ...MCP_MEMORY_TOOL_DEFINITIONS,
+        ...baseMemoryTools,
         ...MCP_PEER_READ_ONLY_TOOL_DEFINITIONS,
         MCP_PEER_SEND_TOOL_DEFINITION
       ]
-    : [...MCP_MEMORY_TOOL_DEFINITIONS, ...MCP_PEER_READ_ONLY_TOOL_DEFINITIONS];
+    : [...baseMemoryTools, ...MCP_PEER_READ_ONLY_TOOL_DEFINITIONS];
 }
 
 function resolveProjectLabel(projectId: string, projectName?: string): string {
@@ -170,6 +175,12 @@ export async function executeMcpPeerTool(params: {
   const effectiveSignal = activeRun?.signal;
 
   if (toolName === MCP_PEER_LIST_TOOL_NAME) {
+    if (peerDeps.isPeerCollaborationAllowed?.() === false) {
+      return {
+        isError: true,
+        text: 'PermissionDenied: Peer agent collaboration is disabled (allowPeerAgentCollaboration=false).'
+      };
+    }
     const rawProjectId = rawArgs['projectId'];
     if (rawProjectId !== undefined && typeof rawProjectId !== 'string') {
       return { isError: true, text: 'Invalid arguments: "projectId" must be a string.' };
@@ -207,17 +218,11 @@ export async function executeMcpPeerTool(params: {
       const agents = deps.orchestrator.store.listProjectAgents(proj.projectId);
       for (const agent of agents) {
         const messages = peerBridge.getAgentMessages(agent.agentId);
-        let lastPreview = '';
-        for (let i = messages.length - 1; i >= 0; i -= 1) {
-          const candidate = messages[i];
-          if (!candidate || (candidate.role !== 'user' && candidate.role !== 'assistant')) continue;
-          const summary = summarizeMessageText(candidate);
-          if (summary.length > 0) {
-            const clean = scrubPersonalPathsInText(summary.replace(/\s+/g, ' '), scope.workspaceRoot);
-            lastPreview = truncateText(clean, MAX_PEER_PREVIEW_CHARS);
-            break;
-          }
-        }
+        const lastPreview = extractLatestPeerPreview({
+          messages,
+          workspaceRoot: scope.workspaceRoot,
+          maxChars: MAX_PEER_PREVIEW_CHARS
+        });
         peers.push({
           agentId: agent.agentId,
           displayName: agent.displayName,
@@ -238,6 +243,12 @@ export async function executeMcpPeerTool(params: {
   }
 
   if (toolName === MCP_PEER_READ_TOOL_NAME) {
+    if (peerDeps.isPeerCollaborationAllowed?.() === false) {
+      return {
+        isError: true,
+        text: 'PermissionDenied: Peer agent collaboration is disabled (allowPeerAgentCollaboration=false).'
+      };
+    }
     const targetAgentId =
       typeof rawArgs['targetAgentId'] === 'string' ? rawArgs['targetAgentId'].trim() : '';
     if (!targetAgentId) {
@@ -284,6 +295,27 @@ export async function executeMcpPeerTool(params: {
       }
     }
 
+    const readCallId = `mcp_peer_read_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const readStartedAt = Date.now();
+    const pendingReadHandoff: PeerHandoffMetadata = {
+      direction: 'outgoing',
+      peerAgentId: targetAgent.agentId,
+      peerDisplayName: targetAgent.displayName,
+      peerEngineType: targetAgent.engineType,
+      status: 'pending'
+    };
+    await peerDeps.recordPeerHandoffEvent?.({
+      projectId: scope.projectId,
+      agentId: scope.agentId,
+      runId: effectiveRunId,
+      ...(activeRun?.groupId !== undefined ? { groupId: activeRun.groupId } : {}),
+      callId: readCallId,
+      toolName: MCP_PEER_READ_TOOL_NAME,
+      phase: 'started',
+      args: { targetAgentId: targetAgent.agentId, limit },
+      peerHandoff: pendingReadHandoff
+    });
+
     const clearance = await loadClearanceContext();
     const rawTargetMessages = peerBridge.getAgentMessages(targetAgent.agentId);
     const sanitizedMsgs = sanitizeMessagesForModelClearance({
@@ -316,48 +348,61 @@ export async function executeMcpPeerTool(params: {
         )
       : undefined;
 
-    const readableTurns: Array<{
-      role: 'user' | 'assistant';
-      turnIndex: number;
-      text: string;
-      createdAt: number;
-    }> = [];
-    for (const msg of sanitizedMsgs) {
-      if (msg.role !== 'user' && msg.role !== 'assistant') continue;
-      const summary = summarizeMessageText(msg);
-      if (!summary) continue;
-      const clean = scrubPersonalPathsInText(summary, targetRoot);
-      readableTurns.push({
-        role: msg.role,
-        turnIndex: msg.turnIndex,
-        text: truncateText(clean, MAX_PEER_TURN_CHARS),
-        createdAt: msg.createdAt
-      });
-    }
-
-    return {
-      text: clipMcpOutput(
-        JSON.stringify(
-          {
-            targetAgentId: targetAgent.agentId,
-            displayName: targetAgent.displayName,
-            projectId: targetAgent.projectId,
-            projectName: targetProjectName,
-            engineType: targetAgent.engineType,
-            modelId: targetAgent.modelId,
-            lifecycleState: targetAgent.lifecycleState,
-            peerCollabCapability:
-              targetAgent.peerCollabCapability ??
-              resolveEnginePeerCollabCapability(targetAgent.engineType),
-            stateCard: serializedCard?.card ?? null,
-            totalMessages: readableTurns.length,
-            messages: readableTurns.slice(-limit)
-          },
-          null,
-          2
-        )
-      )
+    const collected = collectReadablePeerTurns({
+      messages: sanitizedMsgs,
+      limit,
+      ...(targetRoot ? { workspaceRoot: targetRoot } : {})
+    });
+    const recentTurns = collected.messages;
+    const readSummary = recentTurns[recentTurns.length - 1]?.text
+      ? truncateText(recentTurns[recentTurns.length - 1]!.text, 240)
+      : serializedCard?.card?.slot6_currentActiveFocus
+        ? truncateText(serializedCard.card.slot6_currentActiveFocus, 240)
+        : undefined;
+    const finalReadHandoff: PeerHandoffMetadata = {
+      direction: 'outgoing',
+      peerAgentId: targetAgent.agentId,
+      peerDisplayName: targetAgent.displayName,
+      peerEngineType: targetAgent.engineType,
+      status: 'replied',
+      ...(readSummary !== undefined ? { summary: readSummary } : {})
     };
+    const responseJson = JSON.stringify(
+      {
+        targetAgentId: targetAgent.agentId,
+        displayName: targetAgent.displayName,
+        projectId: targetAgent.projectId,
+        projectName: targetProjectName,
+        engineType: targetAgent.engineType,
+        modelId: targetAgent.modelId,
+        lifecycleState: targetAgent.lifecycleState,
+        peerCollabCapability:
+          targetAgent.peerCollabCapability ??
+          resolveEnginePeerCollabCapability(targetAgent.engineType),
+        stateCard: serializedCard?.card ?? null,
+        totalMessages: collected.totalMessages,
+        ...(collected.skippedToolOnlyTurns > 0
+          ? { skippedToolOnlyTurns: collected.skippedToolOnlyTurns }
+          : {}),
+        messages: recentTurns
+      },
+      null,
+      2
+    );
+    await peerDeps.recordPeerHandoffEvent?.({
+      projectId: scope.projectId,
+      agentId: scope.agentId,
+      runId: effectiveRunId,
+      ...(activeRun?.groupId !== undefined ? { groupId: activeRun.groupId } : {}),
+      callId: readCallId,
+      toolName: MCP_PEER_READ_TOOL_NAME,
+      phase: 'finished',
+      ok: true,
+      outputPreview: truncateText(responseJson, 500),
+      durationMs: Math.max(0, Date.now() - readStartedAt),
+      peerHandoff: finalReadHandoff
+    });
+    return { text: clipMcpOutput(responseJson, MAX_PEER_MCP_OUTPUT_CHARS) };
   }
 
   if (toolName === MCP_PEER_SEND_TOOL_NAME) {

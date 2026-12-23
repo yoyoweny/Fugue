@@ -217,6 +217,7 @@ export async function renameAgent(ctx: WorkbenchStoreContext, agentId: string, d
 }
 
 const updateConfigSeqByAgent = new Map<string, number>();
+const preservedNativeEffortByAgent = new Map<string, ReasoningEffortLevel>();
 
 export async function updateAgentConfig(ctx: WorkbenchStoreContext, agentId: string, patch: UpdateAgentConfigPatch): Promise<void> {
   return runSerializedAgentConfigUpdate(agentId, () => executeUpdateAgentConfig(ctx, agentId, patch));
@@ -240,20 +241,49 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
 
   const cleanName = patch.displayName?.trim();
   const cleanModelId = patch.modelId?.trim();
+  const cleanProviderId = patch.providerId?.trim().toLowerCase() || undefined;
   let optimisticEffortMap: Record<string, ReasoningEffortLevel> | undefined;
+
+  const targetEngineType = patch.engineType ?? existing.engineType;
+  const switchedEngine = targetEngineType !== existing.engineType;
+  if (switchedEngine && existing.engineType === 'native' && targetEngineType !== 'native') {
+    const currentNativeEffort = prevAgentEffort ?? existing.reasoningEffort;
+    if (currentNativeEffort && currentNativeEffort !== 'default') {
+      preservedNativeEffortByAgent.set(agentId, currentNativeEffort);
+    }
+  }
+  const restoredNativeEffort: ReasoningEffortLevel | undefined =
+    switchedEngine &&
+    targetEngineType === 'native' &&
+    (patch.reasoningEffort === undefined || patch.reasoningEffort === 'default')
+      ? preservedNativeEffortByAgent.get(agentId)
+      : undefined;
+  const effectiveEffortPatch = restoredNativeEffort ?? patch.reasoningEffort;
+
+  const nextProviderId: string | undefined =
+    targetEngineType !== 'native'
+      ? undefined
+      : cleanProviderId !== undefined
+        ? cleanProviderId
+        : cleanModelId && cleanModelId !== existing.modelId
+          ? undefined
+          : existing.providerId;
 
   const optimistic: AgentInstanceSummary = {
     ...existing,
     ...(cleanName ? { displayName: cleanName } : {}),
     ...(patch.engineType !== undefined ? { engineType: patch.engineType } : {}),
     ...(cleanModelId ? { modelId: cleanModelId } : {}),
+    ...(nextProviderId !== undefined ? { providerId: nextProviderId } : { providerId: undefined }),
     ...(patch.isolationMode !== undefined ? { isolationMode: patch.isolationMode } : {}),
     ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {}),
     ...(patch.archived !== undefined
       ? { archivedAt: patch.archived ? (existing.archivedAt ?? Date.now()) : undefined }
       : {})
   };
-  const switchedEngine = optimistic.engineType !== existing.engineType;
+  if (optimistic.providerId === undefined) {
+    delete optimistic.providerId;
+  }
 
   if (switchedEngine) {
     trackEngineSelected(optimistic.engineType);
@@ -276,12 +306,20 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
         prevHandles: nextHandleStateByAgent, acpAgents: prev.acpAgents,
         agentId, engineType: optimistic.engineType, patchOptions: patch.acpConfigOptions
       });
+    } else if (cleanModelId && !switchedEngine && optimistic.engineType !== 'native') {
+      const existingHandle = ownRecordGet(nextHandleStateByAgent, agentId);
+      if (existingHandle) {
+        nextHandleStateByAgent = withOwnRecordValue(nextHandleStateByAgent, agentId, {
+          ...existingHandle,
+          currentModelId: cleanModelId
+        });
+      }
     }
     const nextEffortForState =
-      patch.reasoningEffort !== undefined
-        ? withOwnRecordValue(prev.reasoningEffortByAgent, agentId, patch.reasoningEffort)
+      effectiveEffortPatch !== undefined
+        ? withOwnRecordValue(prev.reasoningEffortByAgent, agentId, effectiveEffortPatch)
         : prev.reasoningEffortByAgent;
-    if (patch.reasoningEffort !== undefined) optimisticEffortMap = nextEffortForState;
+    if (effectiveEffortPatch !== undefined) optimisticEffortMap = nextEffortForState;
     return {
       ...prev,
       agents: prev.agents.map((agent) => (agent.agentId === agentId ? optimistic : agent)),
@@ -303,8 +341,9 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
       ...(cleanName ? { displayName: cleanName } : {}),
       ...(patch.engineType !== undefined ? { engineType: patch.engineType } : {}),
       ...(cleanModelId ? { modelId: cleanModelId } : {}),
+      ...(cleanProviderId !== undefined ? { providerId: cleanProviderId } : {}),
       ...(patch.isolationMode !== undefined ? { isolationMode: patch.isolationMode } : {}),
-      ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
+      ...(effectiveEffortPatch !== undefined ? { reasoningEffort: effectiveEffortPatch } : {}),
       ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {}),
       ...(patch.acpConfigOptions !== undefined ? { acpConfigOptions: patch.acpConfigOptions } : {}),
       ...(patch.archived !== undefined ? { archived: patch.archived } : {})
@@ -320,14 +359,21 @@ async function executeUpdateAgentConfig(ctx: WorkbenchStoreContext, agentId: str
         if (updated.reasoningEffort !== undefined && currentEffort !== updated.reasoningEffort) {
           nextEffort = withOwnRecordValue(nextEffort, agentId, updated.reasoningEffort);
           syncedEffortMap = nextEffort;
-        } else if (updated.reasoningEffort === undefined && currentEffort !== undefined && (patch.reasoningEffort !== undefined || switchedEngine)) {
+        } else if (
+          updated.reasoningEffort === undefined &&
+          currentEffort !== undefined &&
+          effectiveEffortPatch !== undefined &&
+          updated.engineType === 'native'
+        ) {
           nextEffort = omitRecordKey(nextEffort, agentId);
           syncedEffortMap = nextEffort;
         }
         return { ...prev, agents: prev.agents.map((a) => (a.agentId === agentId ? updated : a)), reasoningEffortByAgent: nextEffort };
       });
       if (syncedEffortMap !== undefined) writeStoredValue(STORAGE_KEYS.reasoningEffortByAgent, JSON.stringify(syncedEffortMap));
-      if (switchedEngine && updated.engineType !== 'native') shouldHydrateAfterSwitch = updated;
+      if (updated.engineType !== 'native' && switchedEngine) {
+        shouldHydrateAfterSwitch = updated;
+      }
     } catch (err) {
       if (updateConfigSeqByAgent.get(agentId) === reqSeq && !ctx.isDisposed() && ctx.getClient() === client) {
         let rolledBackEffortMap: Record<string, ReasoningEffortLevel> | undefined;

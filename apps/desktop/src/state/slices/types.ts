@@ -51,6 +51,7 @@ import type {
   WorkbenchPaneTab,
   WorkbenchTabId
 } from '../workbench-types';
+import type { ComposerChipState } from '../../components/chat/composer/composer-chips-types';
 
 export const GENERAL_PROJECT_ID = '__general__';
 export const GLOBAL_SSE_SCOPE = '__all__';
@@ -77,6 +78,7 @@ export interface NewChatDraftState {
   isolationMode: WorkspaceIsolationMode;
   engineType: AgentEngineType;
   modelId: string;
+  providerId?: string;
   reasoningEffort: ReasoningEffortLevel;
   acpConfigOptions?: Record<string, string>;
   permissionMode?: ExecutionPermissionMode;
@@ -169,6 +171,16 @@ export interface RemoteHostDispatchInput {
   prompt: string;
   runId: string;
   nextTurn: number;
+  clientMessageId?: string;
+  reasoningEffort?: ReasoningEffortLevel;
+  executionMode?: ExecutionMode;
+  permissionMode?: ExecutionPermissionMode;
+  swarmMode?: boolean;
+  attachments?: readonly ChatImageAttachment[];
+  fileAttachments?: readonly ChatFileAttachment[];
+  referencedPeerAgentIds?: readonly string[];
+  /** Optional override for remote history poll interval in ms (defaults to 1000ms). */
+  pollIntervalMs?: number;
 }
 
 export interface WorkbenchState extends WorkbenchDataset {
@@ -225,6 +237,8 @@ export interface WorkbenchState extends WorkbenchDataset {
     nonce: number;
     mode?: 'append' | 'replace' | 'chip';
     images?: ChatImageAttachment[];
+    fileAttachments?: ChatFileAttachment[];
+    referencedPeerAgentIds?: string[];
     peerAgentId?: string;
     workspaceFilePath?: string;
     quoteText?: string;
@@ -232,6 +246,8 @@ export interface WorkbenchState extends WorkbenchDataset {
   draftsByKey: Record<string, string>;
   /** Unsent image & file attachments per composer key (`agent:<id>` / `draft:*`), persisted across restarts. */
   unsentAttachmentsByKey: Record<string, PersistedUnsentAttachments>;
+  /** Unsent structured composer chips (peers, files, quotes, large pastes) hoisted across view/thread switches. */
+  unsentChipsByKey: Record<string, ComposerChipState>;
   /** Unsent composer drafts preserved when rewinding a conversation (`P1-09`), keyed by agentId. */
   previousDraftByAgent: Record<string, string>;
   composerFocusNonce: number;
@@ -304,6 +320,7 @@ export interface CreateWorkbenchAgentInput {
   displayName: string;
   engineType: AgentEngineType;
   modelId: string;
+  providerId?: string;
   projectId?: string;
   isolationMode?: WorkspaceIsolationMode;
   baseBranch?: string;
@@ -315,6 +332,7 @@ export interface CreateStandaloneChatOptions {
   displayName?: string;
   engineType?: AgentEngineType;
   modelId?: string;
+  providerId?: string;
   reasoningEffort?: ReasoningEffortLevel;
   permissionMode?: ExecutionPermissionMode;
 }
@@ -323,6 +341,7 @@ export interface CreateNewChatOptions {
   displayName?: string;
   engineType?: AgentEngineType;
   modelId?: string;
+  providerId?: string;
   reasoningEffort?: ReasoningEffortLevel;
   permissionMode?: ExecutionPermissionMode;
   isolationMode?: WorkspaceIsolationMode;
@@ -333,6 +352,7 @@ export interface UpdateAgentConfigPatch {
   displayName?: string;
   engineType?: AgentEngineType;
   modelId?: string;
+  providerId?: string;
   reasoningEffort?: ReasoningEffortLevel;
   permissionMode?: ExecutionPermissionMode;
   isolationMode?: WorkspaceIsolationMode;

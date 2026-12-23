@@ -3,7 +3,8 @@ import type {
   BlackboardTask,
   BoardMessage,
   PeerHandoffMetadata,
-  PeerOriginMetadata
+  PeerOriginMetadata,
+  ReferencedPeerSnapshot
 } from './collaboration.js';
 import type { AnchoredStateCard } from './context.js';
 import type { ChatFileAttachment, ChatImageAttachment, TokenUsage } from './messages.js';
@@ -26,7 +27,7 @@ export interface ContextProjectionTelemetry {
 export type AgentEventPayload =
   | { type: 'run.started'; modelId: string; workspaceRoot: string }
   | { type: 'run.paused'; reason: 'doom_loop' | 'approval_pending' | 'user_requested'; detail: string }
-  | { type: 'run.finished'; status: 'completed' | 'aborted' | 'failed'; totalUsage: TokenUsage; error?: string }
+  | { type: 'run.finished'; status: 'completed' | 'aborted' | 'failed'; totalUsage: TokenUsage; error?: string; hasPendingSteer?: boolean }
   | {
       type: 'message.user';
       turn: number;
@@ -39,6 +40,8 @@ export type AgentEventPayload =
       localFailedRollback?: boolean;
       /** Optional structured peer origin metadata when this message arrived from another agent. */
       peerOrigin?: PeerOriginMetadata;
+      /** Optional structured peer references explicitly attached or mentioned on this user turn. */
+      referencedPeers?: ReferencedPeerSnapshot[];
     }
   | {
       type: 'turn.llm_request';

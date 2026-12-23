@@ -13,6 +13,7 @@ import type {
   PersistedHandoffSummary,
   PersistedPendingApproval,
   PersistedToolStep,
+  ReferencedPeerSnapshot,
   SessionGetHistoryRpcResult,
   UserChoiceRequest
 } from '@fugue/protocol';
@@ -70,6 +71,7 @@ function appendChatItemsFromStoredMessages(params: {
   lastRewindSeq: number;
   fileAttachmentsByMessageId: ReadonlyMap<string, readonly ChatFileAttachment[]>;
   peerOriginByMessageId: ReadonlyMap<string, PeerOriginMetadata>;
+  referencedPeersByMessageId: ReadonlyMap<string, readonly ReferencedPeerSnapshot[]>;
   checkpointMessageIds: ReadonlySet<string>;
   toolStepsByRunId: ReadonlyMap<string, PersistedToolStep[]>;
   toolStepByCallId: ReadonlyMap<string, PersistedToolStep>;
@@ -84,6 +86,7 @@ function appendChatItemsFromStoredMessages(params: {
     lastRewindSeq,
     fileAttachmentsByMessageId,
     peerOriginByMessageId,
+    referencedPeersByMessageId,
     checkpointMessageIds,
     toolStepsByRunId,
     toolStepByCallId,
@@ -165,10 +168,12 @@ function appendChatItemsFromStoredMessages(params: {
       const fileAttachments =
         fileAttachmentsByMessageId.get(msg.id) ??
         (parsedAttachments.length > 0 ? parsedAttachments : undefined);
+      const referencedPeers = msg.referencedPeers ?? referencedPeersByMessageId.get(msg.id);
       if (
         (text.trim().length > 0 ||
           imageAttachments.length > 0 ||
-          (fileAttachments !== undefined && fileAttachments.length > 0)) &&
+          (fileAttachments !== undefined && fileAttachments.length > 0) ||
+          (referencedPeers !== undefined && referencedPeers.length > 0)) &&
         !isInternalSystemUserPromptText(text)
       ) {
         const peerOrigin = msg.peerOrigin ?? peerOriginByMessageId.get(msg.id);
@@ -184,6 +189,9 @@ function appendChatItemsFromStoredMessages(params: {
           ...(imageAttachments.length > 0 ? { attachments: imageAttachments } : {}),
           ...(fileAttachments && fileAttachments.length > 0
             ? { fileAttachments: [...fileAttachments] }
+            : {}),
+          ...(referencedPeers && referencedPeers.length > 0
+            ? { referencedPeers: referencedPeers.map((p) => ({ ...p })) }
             : {}),
           ...(peerOrigin !== undefined
             ? {
@@ -366,6 +374,7 @@ export function buildAgentHistory(
 
   const fileAttachmentsByMessageId = new Map<string, readonly ChatFileAttachment[]>();
   const peerOriginByMessageId = new Map<string, PeerOriginMetadata>();
+  const referencedPeersByMessageId = new Map<string, readonly ReferencedPeerSnapshot[]>();
   for (const env of agentEvents) {
     if (env.payload.type === 'message.user') {
       if (env.payload.fileAttachments && env.payload.fileAttachments.length > 0) {
@@ -373,6 +382,9 @@ export function buildAgentHistory(
       }
       if (env.payload.peerOrigin) {
         peerOriginByMessageId.set(env.payload.messageId, env.payload.peerOrigin);
+      }
+      if (env.payload.referencedPeers && env.payload.referencedPeers.length > 0) {
+        referencedPeersByMessageId.set(env.payload.messageId, env.payload.referencedPeers);
       }
     }
   }
@@ -391,6 +403,7 @@ export function buildAgentHistory(
       lastRewindSeq,
       fileAttachmentsByMessageId,
       peerOriginByMessageId,
+      referencedPeersByMessageId,
       checkpointMessageIds,
       toolStepsByRunId,
       toolStepByCallId,

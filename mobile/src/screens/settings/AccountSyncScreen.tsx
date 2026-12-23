@@ -5,6 +5,7 @@ import {
   Easing,
   KeyboardAvoidingView,
   Linking,
+  Platform,
   ScrollView,
   StyleSheet,
   TextInput
@@ -258,7 +259,10 @@ export function AccountSyncScreen({
   };
 
   return (
-    <KeyboardAvoidingView style={styles.flexOne} behavior="padding">
+    <KeyboardAvoidingView
+      style={styles.flexOne}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
       <ScrollView
         style={styles.scroll}
         contentContainerStyle={

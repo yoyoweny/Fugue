@@ -1,6 +1,7 @@
 import type { EventEnvelope } from '@fugue/protocol';
 import { extractArtifactsFromMarkdown } from '../core/mobile-helpers';
 import type { MobileChatMessage } from '../core/mobile-types';
+import { getHostRetryBinding } from './host-retry-registry';
 import { createEmptyHostCache } from './selectors';
 import { StreamingDeltaBatcher } from './stream-batcher';
 import type { MobileStoreInternals } from './types';
@@ -58,8 +59,16 @@ function applyBufferedRemoteDeltaBatch(
     a.agentId === agentId ? { ...a, lifecycleState: 'WORKING' as const } : a
   );
 
+  const retryBinding = getHostRetryBinding(store, sourceDeviceId, agentId);
+
   for (const seg of segments.values()) {
-    const streamId = `stream-${agentId}-${seg.runId}-${seg.turn}`;
+    const boundToRetry =
+      Boolean(retryBinding) &&
+      (!retryBinding?.activeRunId || retryBinding.activeRunId === seg.runId);
+    if (boundToRetry && retryBinding && !retryBinding.activeRunId) {
+      retryBinding.activeRunId = seg.runId;
+    }
+    const streamId = boundToRetry && retryBinding ? retryBinding.targetMsgId : `stream-${agentId}-${seg.runId}-${seg.turn}`;
     const existingIdx = messages.findIndex((m) => m.id === streamId);
     if (existingIdx >= 0) {
       const prev = messages[existingIdx]!;
@@ -76,6 +85,7 @@ function applyBufferedRemoteDeltaBatch(
           : prev.thinkingDurationMs;
       messages[existingIdx] = {
         ...prev,
+        ...(boundToRetry ? { runId: seg.runId } : {}),
         text: nextText,
         ...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
         ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),

@@ -7,6 +7,8 @@ import {
   withOwnRecordValue,
   writeStoredValue
 } from '../helpers/preferences-storage';
+import type { ComposerChipState } from '../../components/chat/composer/composer-chips-types';
+import { hasAnyComposerChips } from '../../components/chat/composer/composer-chips-types';
 import type { PersistedUnsentAttachments } from '../snapshot/types';
 import type { WorkbenchTabId } from '../workbench-types';
 import type { WorkbenchStoreContext } from './context';
@@ -236,6 +238,24 @@ export function setComposerAttachments(
             ...(hasImages ? { images: next.images } : {}),
             ...(hasFiles ? { files: next.files } : {})
           })
+  }));
+}
+
+export function setComposerChips(
+  ctx: WorkbenchStoreContext,
+  composerKey: string,
+  next: ComposerChipState | null
+): void {
+  const key = composerKey.trim();
+  if (!key) {
+    return;
+  }
+  ctx.setState((prev) => ({
+    ...prev,
+    unsentChipsByKey:
+      !next || !hasAnyComposerChips(next)
+        ? omitRecordKey(prev.unsentChipsByKey, key)
+        : withOwnRecordValue(prev.unsentChipsByKey, key, next)
   }));
 }
 

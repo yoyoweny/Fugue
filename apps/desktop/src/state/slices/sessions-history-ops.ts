@@ -93,6 +93,13 @@ export async function rewindToMessage(
         agentId: msg.agentId,
         runId: msg.runId ?? 'demo-run',
         ...(msg.modelId ? { modelId: msg.modelId } : {}),
+        ...(msg.originEngineType ? { originEngineType: msg.originEngineType } : {}),
+        ...(msg.handoffSummary ? { handoffSummary: msg.handoffSummary } : {}),
+        ...(msg.peerHandoff ? { peerHandoff: msg.peerHandoff } : {}),
+        ...(msg.peerOrigin ? { peerOrigin: msg.peerOrigin } : {}),
+        ...(msg.referencedPeers && msg.referencedPeers.length > 0
+          ? { referencedPeers: msg.referencedPeers.map((peer) => ({ ...peer })) }
+          : {}),
         role: msg.role,
         ...(msg.kind ? { kind: msg.kind } : {}),
         turn: msg.turn,

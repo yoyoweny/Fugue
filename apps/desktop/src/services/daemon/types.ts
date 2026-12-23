@@ -141,6 +141,7 @@ export interface CreateAgentRpcParams {
   displayName: string;
   engineType?: AgentEngineType;
   modelId: string;
+  providerId?: string;
   isolationMode?: WorkspaceIsolationMode;
   baseBranch?: string;
   worktreePath?: string;
@@ -153,6 +154,7 @@ export interface CreateStandaloneChatRpcParams {
   displayName?: string;
   engineType?: AgentEngineType;
   modelId?: string;
+  providerId?: string;
   reasoningEffort?: ReasoningEffortLevel;
   permissionMode?: ExecutionPermissionMode;
 }

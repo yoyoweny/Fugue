@@ -56,7 +56,11 @@ export interface ComposerToolbarProps {
   currentSelectorValue: string;
   modelSelectorOptions: readonly SelectMenuOption<string>[];
   onModelSelectionChange: (encoded: string) => void;
-  onSelectEngineModel: (engineType: AgentEngineType, modelId: string) => void;
+  onSelectEngineModel: (
+    engineType: AgentEngineType,
+    modelId: string,
+    providerId?: string
+  ) => void;
   onSelectAcpConfigOption?: (
     engineType: AgentEngineType,
     configId: string,

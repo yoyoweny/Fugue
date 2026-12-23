@@ -30,6 +30,8 @@ export interface McpMemoryEndpointConfig {
 
 export interface AcpMemoryMountPlan {
   readonly canMount: boolean;
+  readonly canMountMemory?: boolean;
+  readonly canMountPeer?: boolean;
   readonly resolveMcpServers?: (capabilities?: AcpAgentCapabilities) => AcpMcpServerSpec[];
   readonly onMcpMountFailed?: () => void;
 }
@@ -264,11 +266,19 @@ export function createMcpMemoryHostContext(
           lineageClearances: session?.observedLineageClearance ?? new Map()
         };
       },
+      isCrossEngineMemoryAllowed: () =>
+        state.getGeneralPreferences?.().shareCrossEngineMemory !== false,
       ...(peerBridge !== undefined ? { peer: createMcpPeerHostDeps(state, peerBridge) } : {})
     },
     validateLiveScope: (scope: McpMemoryTokenScope): boolean => {
       if (state.closed) return false;
-      if (state.getGeneralPreferences?.().shareCrossEngineMemory === false) {
+      const prefs = state.getGeneralPreferences?.();
+      const shareMemoryAllowed = prefs?.shareCrossEngineMemory !== false;
+      const peerCollabAllowed = prefs?.allowPeerAgentCollaboration !== false;
+      if (scope.memoryAllowed !== false && !shareMemoryAllowed) {
+        return false;
+      }
+      if (!shareMemoryAllowed && !peerCollabAllowed) {
         return false;
       }
       const agent = state.orchestrator.store.getAgent(scope.agentId);
@@ -312,53 +322,72 @@ export async function planAcpMemoryMcpMount(
   const bridgeScriptPath = resolveBridge(
     state.mcpMemoryEndpoint?.bridgeScriptPath ?? state.mcpMemoryBridgeScriptPath
   );
-  const canMount = params.shareCrossEngineMemory && Boolean(endpointUrl);
+  const allowPeerCollab = state.getGeneralPreferences?.().allowPeerAgentCollaboration !== false;
+  const existingEntry =
+    params.engineType !== 'native'
+      ? state.acpProcessPool.getEntry(params.agentId, params.engineType)
+      : undefined;
+  const storedHandle =
+    params.engineType !== 'native'
+      ? state.orchestrator?.store?.getEngineHandle?.(params.agentId, params.engineType)
+      : undefined;
+  const knownCaps = existingEntry?.initializeResult.agentCapabilities ?? storedHandle?.capabilities;
+  const knownSupportsHttp = knownCaps?.mcpCapabilities?.http === true;
+  const knownExplicitlyNoHttp = knownCaps !== undefined && !knownSupportsHttp;
+  const transportAvailable = Boolean(bridgeScriptPath) || knownSupportsHttp || !knownExplicitlyNoHttp;
+  const canMountMemory = Boolean(endpointUrl) && params.shareCrossEngineMemory && transportAvailable;
+  const canMountPeer = Boolean(endpointUrl) && allowPeerCollab && transportAvailable;
+  const canMount = canMountMemory || canMountPeer;
 
-  if (!params.shareCrossEngineMemory) {
+  if (!canMount) {
     state.mcpMemoryTokens.revokeForAgent(params.agentId, params.engineType);
   }
 
-  if (params.engineType !== 'native') {
-    const existingEntry = state.acpProcessPool.getEntry(params.agentId, params.engineType);
-    if (existingEntry) {
-      // P1-5: Avoid thrashing non-HTTP warm entries when bridgeScriptPath is absent.
-      const existingSupportsHttp =
-        existingEntry.initializeResult.agentCapabilities?.mcpCapabilities?.http === true;
-      const expectedForExisting = canMount && (existingSupportsHttp || Boolean(bridgeScriptPath));
-      if (
-        existingEntry.memoryMcpMounted !== undefined &&
-        existingEntry.memoryMcpMounted !== expectedForExisting
-      ) {
+  if (params.engineType !== 'native' && existingEntry) {
+    const existingSupportsHttp =
+      existingEntry.initializeResult.agentCapabilities?.mcpCapabilities?.http === true;
+    const expectedForExisting = canMount && (existingSupportsHttp || Boolean(bridgeScriptPath));
+    if (
+      existingEntry.memoryMcpMounted !== undefined &&
+      existingEntry.memoryMcpMounted !== expectedForExisting
+    ) {
+      await state.acpProcessPool.evict(params.agentId, params.engineType).catch(() => undefined);
+    } else if (expectedForExisting && existingEntry.memoryMcpMounted === true) {
+      const stillValid = state.mcpMemoryTokens.touchForAgentEngine(
+        params.agentId,
+        params.engineType
+      );
+      if (!stillValid) {
         await state.acpProcessPool.evict(params.agentId, params.engineType).catch(() => undefined);
-      } else if (expectedForExisting && existingEntry.memoryMcpMounted === true) {
-        // P1-1: If the warm entry's token expired or was revoked, evict so next turn re-mounts fresh.
-        const stillValid = state.mcpMemoryTokens.touchForAgentEngine(
-          params.agentId,
-          params.engineType
-        );
-        if (!stillValid) {
-          await state.acpProcessPool.evict(params.agentId, params.engineType).catch(() => undefined);
-        }
       }
     }
   }
 
   if (!canMount || !endpointUrl) {
-    return { canMount: false };
+    return {
+      canMount: false,
+      canMountMemory: false,
+      canMountPeer: false,
+      resolveMcpServers: () => []
+    };
   }
 
   return {
     canMount: true,
+    canMountMemory,
+    canMountPeer,
     onMcpMountFailed: () => {
       state.mcpMemoryTokens.revokeForAgent(params.agentId, params.engineType);
     },
     resolveMcpServers: (capabilities?: AcpAgentCapabilities): AcpMcpServerSpec[] => {
       if (state.closed) return [];
       const liveUrl = state.mcpMemoryEndpoint?.getUrl()?.trim();
-      if (!liveUrl || state.getGeneralPreferences?.().shareCrossEngineMemory === false) {
+      const livePrefs = state.getGeneralPreferences?.();
+      const liveShareMemory = livePrefs?.shareCrossEngineMemory !== false;
+      const liveAllowPeer = livePrefs?.allowPeerAgentCollaboration !== false;
+      if (!liveUrl || (!liveShareMemory && !liveAllowPeer)) {
         return [];
       }
-      // P1-1: Never mint a token if the pool entry was concurrently evicted or already exited.
       if (params.engineType !== 'native') {
         const activeEntry = state.acpProcessPool.getEntry(params.agentId, params.engineType);
         if (!activeEntry || activeEntry.transport.isExited()) {
@@ -381,6 +410,7 @@ export async function planAcpMemoryMcpMount(
         allowedClearanceTiers,
         workspaceRoot: params.workspaceRoot,
         engineType: params.engineType,
+        memoryAllowed: liveShareMemory,
         replaceForAgentEngine: true
       });
       const spec = buildMemoryMcpServerSpec({

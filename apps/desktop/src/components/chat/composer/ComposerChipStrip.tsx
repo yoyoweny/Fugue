@@ -35,7 +35,7 @@ export interface ComposerChipStripProps {
 }
 
 function getBaseName(relPath: string): string {
-  const clean = relPath.replace(/\/+$/, '');
+  const clean = relPath.replace(/\\/g, '/').replace(/\/+$/, '');
   const parts = clean.split('/');
   return parts[parts.length - 1] || relPath;
 }

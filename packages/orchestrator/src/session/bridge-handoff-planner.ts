@@ -14,6 +14,7 @@ import { REMOTE_SYNC_EVENT_RUN_PREFIX } from '../cloud/types.js';
 import { sanitizeHandoffFallback, type AcpMemoryMountPlan } from '../mcp-memory/index.js';
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type { CrossProjectPeerAccessRequest } from '../peer-tools.js';
+import { formatAttachedFileContentBlock } from '../store.js';
 import type { SessionBridgeRegistry } from './bridge-registry.js';
 import type { BridgeTerminalStatus } from './bridge-transcript.js';
 import { resolveBridgeDispatchModel } from './model-helpers.js';
@@ -193,11 +194,12 @@ export async function planBridgeHandoffAndSessionHint(params: {
           docClearances: session.observedDocClearance, lineageClearances: session.observedLineageClearance
         }));
 
+  const canMountMemoryMcp = memoryMount.canMountMemory ?? memoryMount.canMount;
   let cachedFullProjection: { mounted: boolean; promise: Promise<CrossEngineContextHandoff | undefined> } | undefined;
   const buildFullProjectionFallback: ((memoryMcpMounted?: boolean) => Promise<CrossEngineContextHandoff | undefined>) | undefined =
     projectionMessages.length > 0
       ? (overrideMounted?: boolean) => {
-          const mounted = overrideMounted ?? memoryMount.canMount;
+          const mounted = overrideMounted ?? canMountMemoryMcp;
           if (cachedFullProjection && cachedFullProjection.mounted === mounted) return cachedFullProjection.promise;
           const promise = (async () => {
             const rawCard = shareCrossEngineMemory ? await loadStateCard(project.projectId, agent.agentId).catch(() => undefined) : undefined;
@@ -241,7 +243,7 @@ export async function planBridgeHandoffAndSessionHint(params: {
         messages: safeDelta.messages, targetEngine: engineType, lastSyncedTurn: handle.lastSyncedTurn,
         ...(fromEngine !== undefined ? { fromEngine } : {}),
         ...(safeDelta.stateCard !== undefined ? { stateCard: safeDelta.stateCard } : {}),
-        workspaceRoot: effectiveWorkspaceRoot, memoryMcpMounted: memoryMount.canMount
+        workspaceRoot: effectiveWorkspaceRoot, memoryMcpMounted: canMountMemoryMcp
       });
       if (builtDelta.summaryMarkdown.length > 0) {
         plannedHandoffMode = 'delta_catchup';
@@ -297,9 +299,10 @@ export async function planBridgeHandoffAndSessionHint(params: {
       }
     : undefined;
 
+  const canMountPeerMcp = memoryMount.canMountPeer ?? memoryMount.canMount;
   const effectivePeerCollabCapability =
     bridge.capabilities?.peerCollabCapability ??
-    resolveEnginePeerCollabCapability(engineType, { mcpSupported: memoryMount.canMount });
+    resolveEnginePeerCollabCapability(engineType, { mcpSupported: canMountPeerMcp });
   const peerContextPrefix = await buildPeerContextPrefixForBridge({
     orchestrator,
     project,
@@ -318,9 +321,17 @@ export async function planBridgeHandoffAndSessionHint(params: {
     sanitizeForTarget,
     ...(ensureCrossProjectPeerAccess !== undefined ? { ensureCrossProjectPeerAccess } : {})
   });
+  const fileAttachmentBlocks = (context.params.fileAttachments ?? []).map((att) =>
+    formatAttachedFileContentBlock(att)
+  );
+  const promptWithFiles = [context.params.prompt, ...fileAttachmentBlocks]
+    .filter((segment) => segment.trim().length > 0)
+    .join('\n\n');
   const basePromptText = peerContextPrefix
-    ? `${peerContextPrefix}\n\n---\n\n${context.params.prompt}`
-    : context.params.prompt;
+    ? promptWithFiles
+      ? `${peerContextPrefix}\n\n---\n\n${promptWithFiles}`
+      : peerContextPrefix
+    : promptWithFiles;
   const dispatchPromptText =
     !isAcpEngine && context.executionMode === 'plan'
       ? `${BRIDGE_PLAN_MODE_PREFIX}\n\n${basePromptText}`
@@ -330,6 +341,9 @@ export async function planBridgeHandoffAndSessionHint(params: {
     dispatchParams: {
       ...scope, initialSeq: orchestrator.getLatestEventSeq(project.projectId),
       workspaceRoot: effectiveWorkspaceRoot, prompt: dispatchPromptText, signal: controller.signal,
+      ...(context.params.attachments && context.params.attachments.length > 0
+        ? { attachments: context.params.attachments }
+        : {}),
       ...(dispatchModel !== undefined ? { model: dispatchModel } : {}),
       ...(effectiveReasoningEffort !== undefined ? { reasoningEffort: effectiveReasoningEffort } : {}),
       ...(resolvedBridgePermMode !== undefined ? { permissionMode: resolvedBridgePermMode } : {}),

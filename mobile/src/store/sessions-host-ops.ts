@@ -17,29 +17,30 @@ export async function sendStoreHostRelayPrompt(
   options: SendPromptOptions | undefined,
   savedTargetKey: string
 ): Promise<{ queued?: boolean }> {
-  const cache = store.snapshot.hostWorkspaces[deviceId];
-  const projectId = cache?.selectedProjectId;
-  const agentId = cache?.selectedAgentId;
+  const resolvedDeviceId = options?.targetOverride?.deviceId ?? deviceId;
+  const cache = store.snapshot.hostWorkspaces[resolvedDeviceId];
+  const projectId = options?.targetOverride?.projectId ?? cache?.selectedProjectId;
+  const agentId = options?.targetOverride?.agentId ?? cache?.selectedAgentId;
 
-  if (!projectId || !agentId) {
+  if (!cache || !projectId || !agentId) {
     store.restoreDraft(savedTargetKey, prompt);
-    store.raiseUiError('ERR_RPC_FAILED', store.buildHostErrorParams(deviceId), savedTargetKey);
+    store.raiseUiError('ERR_RPC_FAILED', store.buildHostErrorParams(resolvedDeviceId), savedTargetKey);
     throw new Error('Select a project and agent on the host computer first.');
   }
 
-  const lan = store.getLanEndpoint(deviceId);
+  const lan = store.getLanEndpoint(resolvedDeviceId);
   if (/^\/compact(?:\s+|$)/i.test(prompt)) {
     const focus = prompt.replace(/^\/compact\s*/i, '').trim() || undefined;
     try {
       const rpcParams = { projectId, agentId, ...(focus ? { focus } : {}) };
       if (lan) await store.lanClient.callRpc(lan, 'session.compact', rpcParams);
-      else await store.relayClient.callRpc(deviceId, 'session.compact', rpcParams);
+      else await store.relayClient.callRpc(resolvedDeviceId, 'session.compact', rpcParams);
       return {};
     } catch (err) {
       store.restoreDraft(savedTargetKey, prompt);
       store.raiseUiError(
         store.classifyErrorCode(err, 'ERR_RPC_FAILED'),
-        store.buildHostErrorParams(deviceId),
+        store.buildHostErrorParams(resolvedDeviceId),
         savedTargetKey
       );
       throw err;
@@ -60,6 +61,9 @@ export async function sendStoreHostRelayPrompt(
     optimistic: true,
     ...(options?.attachments ? { attachments: [...options.attachments] } : {}),
     ...(options?.fileAttachments ? { fileAttachments: [...options.fileAttachments] } : {}),
+    ...(options?.referencedPeers && options.referencedPeers.length > 0
+      ? { referencedPeers: [...options.referencedPeers] }
+      : {}),
     createdAt: now,
     calibratedTsMs: store.calibratedNowMs(),
     sourceDeviceId: store.snapshot.deviceId
@@ -68,7 +72,7 @@ export async function sendStoreHostRelayPrompt(
   store.updateSnapshot({
     hostWorkspaces: {
       ...store.snapshot.hostWorkspaces,
-      [deviceId]: {
+      [resolvedDeviceId]: {
         ...cache,
         messagesByAgent: {
           ...cache.messagesByAgent,
@@ -96,7 +100,7 @@ export async function sendStoreHostRelayPrompt(
   try {
     const result = lan
       ? await store.lanClient.sendPrompt(lan, sendParams)
-      : await store.relayClient.sendPrompt(deviceId, sendParams);
+      : await store.relayClient.sendPrompt(resolvedDeviceId, sendParams);
     return { queued: result.queued };
   } catch (err) {
     const latestCache = store.snapshot.hostWorkspaces[deviceId];

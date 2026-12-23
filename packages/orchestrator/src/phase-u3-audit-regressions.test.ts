@@ -1662,7 +1662,7 @@ describe('Phase U3 Blind-Audit Round 1 Regressions (P0-1..P0-2, P1-1..P1-6, P2-1
           shareCrossEngineMemory: true,
           resolveBridgeScriptPath: () => undefined
         });
-        expect(missingBridgePlan.canMount).toBe(true);
+        expect(missingBridgePlan.canMount).toBe(false);
         expect(nonHttpPool.hasWarm('warm_non_http_agent', 'acp:gemini')).toBe(true);
         expect(nonHttpPool.getEntry('warm_non_http_agent', 'acp:gemini')?.sessionId).toBe(warmSessionId);
         expect(missingBridgePlan.resolveMcpServers?.({ mcpCapabilities: { http: false } })).toEqual([]);

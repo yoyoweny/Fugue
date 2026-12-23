@@ -30,7 +30,7 @@ import {
   selectStoreAssistantMessageVersion,
   type RetryAssistantEngineParams
 } from './sessions-turn-actions';
-import { convertStoreQueuedToSteer, createStoreStandaloneSession, deleteStoreStandaloneSession, enqueueStorePrompt, renameStoreStandaloneSession, respondStoreToToolApproval, respondStoreToUserChoice, retractStoreQueuedPrompt, selectStoreStandaloneSession, sendStorePrompt, sendStoreQueuedPromptNow, setStoreActiveDirectModel, setStoreActiveReasoningEffort, stopStoreActiveRun, tryStoreAutoDequeueForTarget } from './sessions-slice';
+import { consumeStoreRetractedQueueAssets, convertStoreQueuedToSteer, createStoreStandaloneSession, deleteStoreStandaloneSession, enqueueStorePrompt, renameStoreStandaloneSession, respondStoreToToolApproval, respondStoreToUserChoice, retractStoreQueuedPrompt, selectStoreStandaloneSession, sendStorePrompt, sendStoreQueuedPromptNow, setStoreActiveDirectModel, setStoreActiveReasoningEffort, stopStoreActiveRun, tryStoreAutoDequeueForTarget, type RetractedQueueAssets } from './sessions-slice';
 import { hydrateMobileStoreFromStorage, persistMobileStoreToStorage, resetMobileLocalCache, ensureStoreConversationLoaded } from './storage-hydration';
 import { syncStoreAllDomains, syncStoreSingleDomain } from './sync-legacy';
 import { buildStoreConversationMetaPayload, calibrateStoreClockWithServer, enqueueStoreConversationEvent, flushAndPullStoreDeltasBestEffort, getOrDeriveStoreKeyMaterial, ingestStoreSyncDeltaFrame, pullStoreRemoteDeltas, pushStoreOutboxDeltas, recordStoreLocalLwwAndEnqueue, unlockStoreE2eeAndSync } from './sync-outbox-slice';
@@ -361,6 +361,9 @@ export class MobileStore implements MobileStoreInternals {
     return enqueueStorePrompt(this, rawPrompt, options, targetKey);
   }
   retractQueuedPrompt(queueId: string): QueuedMobilePrompt | null { return retractStoreQueuedPrompt(this, queueId); }
+  consumeRetractedQueueAssets(targetKey?: string): RetractedQueueAssets | null {
+    return consumeStoreRetractedQueueAssets(this, targetKey ?? this.getActiveTargetKey());
+  }
   sendQueuedPromptNow(queueId: string): Promise<SendPromptResult | null> { return sendStoreQueuedPromptNow(this, queueId); }
   convertQueuedToSteer(queueId: string): Promise<SendPromptResult | null> { return convertStoreQueuedToSteer(this, queueId); }
   tryAutoDequeueForTarget(targetKey: string): void { tryStoreAutoDequeueForTarget(this, targetKey); }

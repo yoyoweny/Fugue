@@ -116,15 +116,20 @@ export function reconstructToolSteps(
               existingStep.outputPreview ?? block.content.slice(0, 500);
             existingStep.finishedAt = existingStep.finishedAt ?? entry.message.createdAt;
           }
-        } else if (block.content.startsWith('TOOL_INTERRUPTED_BY_APP_RESTART:')) {
+        } else if (
+          block.content.startsWith('TOOL_INTERRUPTED_BY_APP_RESTART:') ||
+          toolCallMetaById.has(block.callId)
+        ) {
           const callMeta = toolCallMetaById.get(block.callId);
           const stepRunId = callMeta?.runId ?? fallbackRunId;
+          const isInterrupted = block.content.startsWith('TOOL_INTERRUPTED_BY_APP_RESTART:');
+          const isFailed = isInterrupted || block.isError;
           const synthStep: PersistedToolStep = {
             callId: block.callId,
             toolName: block.toolName,
             args: callMeta?.args ?? {},
-            status: 'failed',
-            ok: false,
+            status: isFailed ? 'failed' : 'completed',
+            ok: !isFailed,
             outputPreview: block.content.slice(0, 500),
             startedAt: callMeta?.createdAt ?? entry.message.createdAt,
             finishedAt: entry.message.createdAt

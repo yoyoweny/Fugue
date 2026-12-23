@@ -184,13 +184,15 @@ export function useAppLifecycle({
     openSettings,
     onNewStandaloneChat,
     onAddProjectFlow,
-    hasActiveAgent
+    hasActiveAgent,
+    anyDialogOpen
   });
   menuHandlersRef.current = {
     openSettings,
     onNewStandaloneChat,
     onAddProjectFlow,
-    hasActiveAgent
+    hasActiveAgent,
+    anyDialogOpen
   };
 
   // Native macOS / desktop top menu bar action bridge
@@ -200,6 +202,9 @@ export function useAppLifecycle({
     void listenNativeMenuActions((actionId) => {
       if (disposed) return;
       const current = menuHandlersRef.current;
+      if (current.anyDialogOpen) {
+        return;
+      }
       switch (actionId) {
         case 'check-updates':
           void store.checkForUpdate({ silent: false, source: 'menu' });

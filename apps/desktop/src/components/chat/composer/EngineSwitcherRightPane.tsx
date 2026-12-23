@@ -31,7 +31,11 @@ export interface EngineSwitcherRightPaneProps {
   validEffortValue: ReasoningEffortLevel;
   availableEffortOptions: readonly ReasoningEffortLevel[];
   onKeyDown: (ev: KeyboardEvent<HTMLDivElement>) => void;
-  onSelectEngineModel: (engineType: AgentEngineType, modelId: string) => void;
+  onSelectEngineModel: (
+    engineType: AgentEngineType,
+    modelId: string,
+    providerId?: string
+  ) => void;
   onSelectRemoteTarget?: (encodedRemoteKey: string) => void;
   onSelectAcpConfigOption?: (
     engineType: AgentEngineType,
@@ -345,11 +349,11 @@ export function EngineSwitcherRightPane({
                       effectiveModelId === item.modelId;
                     return (
                       <button
-                        key={item.modelId}
+                        key={`${item.providerId ?? item.provider}:${item.modelId}`}
                         type="button"
                         data-testid={`switcher-direct-model-${item.modelId}`}
                         onClick={() => {
-                          onSelectEngineModel('native', item.modelId);
+                          onSelectEngineModel('native', item.modelId, item.providerId);
                           onClose();
                         }}
                         className={`flex h-8 w-full items-center justify-between gap-2 rounded-[10px] px-2.5 text-left text-[12.5px] transition-colors duration-150 cursor-pointer ${

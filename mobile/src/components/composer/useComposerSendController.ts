@@ -3,6 +3,7 @@ import { Keyboard } from 'react-native';
 import type {
   ChatFileAttachment,
   ChatImageAttachment,
+  MobileReferencedPeerSnapshot,
   QueuedMobilePrompt,
   UserChoiceRequest
 } from '../../core';
@@ -30,6 +31,7 @@ export interface UseComposerSendControllerParams {
     outFiles: ChatFileAttachment[];
     outSnippets: PastedTextSnippet[];
     outPeerIds?: string[];
+    outPeerSnapshots?: MobileReferencedPeerSnapshot[];
   };
   onChangeDraft: (text: string) => void;
   onClearQuote?: () => void;
@@ -37,13 +39,15 @@ export interface UseComposerSendControllerParams {
     text: string,
     attachments: ChatImageAttachment[],
     fileAttachments: ChatFileAttachment[],
-    referencedPeerAgentIds?: string[]
+    referencedPeerAgentIds?: string[],
+    referencedPeers?: MobileReferencedPeerSnapshot[]
   ) => void;
   onSteerSend?: (
     text: string,
     attachments: ChatImageAttachment[],
     fileAttachments: ChatFileAttachment[],
-    referencedPeerAgentIds?: string[]
+    referencedPeerAgentIds?: string[],
+    referencedPeers?: MobileReferencedPeerSnapshot[]
   ) => void;
   onSubmitChoiceCustomAnswer?: (choice: UserChoiceRequest, customText: string) => void;
   onStop: () => void;
@@ -76,12 +80,13 @@ export function useComposerSendController({
   const dispatchComposedPrompt = useCallback(
     (asSteer = false) => {
       triggerLightImpactHaptic(effectiveHaptics);
-      const { outImgs, outFiles, outSnippets, outPeerIds } = consumeAttachments();
+      const { outImgs, outFiles, outSnippets, outPeerIds, outPeerSnapshots } = consumeAttachments();
       const assembled = assemblePromptWithSnippetsAndQuote(draftText, outSnippets, activeQuote);
       const peerIds = outPeerIds && outPeerIds.length > 0 ? outPeerIds : undefined;
+      const peerSnapshots = outPeerSnapshots && outPeerSnapshots.length > 0 ? outPeerSnapshots : undefined;
       onClearQuote?.();
-      if (asSteer && onSteerSend) onSteerSend(assembled, outImgs, outFiles, peerIds);
-      else onSend(assembled, outImgs, outFiles, peerIds);
+      if (asSteer && onSteerSend) onSteerSend(assembled, outImgs, outFiles, peerIds, peerSnapshots);
+      else onSend(assembled, outImgs, outFiles, peerIds, peerSnapshots);
     },
     [activeQuote, consumeAttachments, draftText, effectiveHaptics, onClearQuote, onSend, onSteerSend]
   );

@@ -16,9 +16,11 @@ import {
   type EventEnvelope,
   type MessageOriginEngineType,
   type MessageRole,
+  type PeerOriginMetadata,
   type PersistedHandoffSummary,
   type ProjectWorkspace,
   type ProviderFamily,
+  type ReferencedPeerSnapshot,
   type SwarmBoardEntry,
   type SwarmSessionSnapshot,
   type SwarmWorkerStatus,
@@ -89,6 +91,7 @@ export function toAgentInstanceSummary(row: SqlRow): AgentInstanceSummary {
     throw new Error(`Invalid lifecycle_state in agents table: ${lifecycleState}`);
   }
 
+  const providerId = asOptionalString(row.provider_id);
   const baseBranch = asOptionalString(row.base_branch);
   const worktreePath = asOptionalString(row.worktree_path);
   const worktreeBranch = asOptionalString(row.worktree_branch);
@@ -110,6 +113,7 @@ export function toAgentInstanceSummary(row: SqlRow): AgentInstanceSummary {
     lifecycleState,
     createdAt: asNumber(row.created_at, 'created_at')
   };
+  if (providerId !== undefined) summary.providerId = providerId;
   if (baseBranch !== undefined) summary.baseBranch = baseBranch;
   if (worktreePath !== undefined) summary.worktreePath = worktreePath;
   if (worktreeBranch !== undefined) summary.worktreeBranch = worktreeBranch;
@@ -242,6 +246,61 @@ export function toStoredSessionMessage(row: SqlRow): StoredSessionMessage {
       // Ignore malformed legacy metadata
     }
   }
+  let peerOrigin: PeerOriginMetadata | undefined;
+  const rawPeerOrigin = asOptionalString(row.peer_origin_json);
+  if (rawPeerOrigin) {
+    try {
+      const parsed = JSON.parse(rawPeerOrigin) as Partial<PeerOriginMetadata>;
+      if (
+        parsed &&
+        typeof parsed.senderAgentId === 'string' &&
+        typeof parsed.senderDisplayName === 'string' &&
+        typeof parsed.senderEngineType === 'string' &&
+        isValidAgentEngineType(parsed.senderEngineType)
+      ) {
+        peerOrigin = {
+          senderAgentId: parsed.senderAgentId,
+          senderDisplayName: parsed.senderDisplayName,
+          senderEngineType: parsed.senderEngineType,
+          ...(typeof parsed.senderProjectId === 'string'
+            ? { senderProjectId: parsed.senderProjectId }
+            : {})
+        };
+      }
+    } catch {
+      // Ignore malformed legacy metadata
+    }
+  }
+  let referencedPeers: ReferencedPeerSnapshot[] | undefined;
+  const rawReferencedPeers = asOptionalString(row.referenced_peers_json);
+  if (rawReferencedPeers) {
+    try {
+      const parsed = JSON.parse(rawReferencedPeers) as unknown;
+      if (Array.isArray(parsed)) {
+        const clean = parsed
+          .filter(
+            (item): item is ReferencedPeerSnapshot =>
+              Boolean(item) &&
+              typeof item === 'object' &&
+              typeof (item as Partial<ReferencedPeerSnapshot>).agentId === 'string' &&
+              typeof (item as Partial<ReferencedPeerSnapshot>).displayName === 'string' &&
+              typeof (item as Partial<ReferencedPeerSnapshot>).engineType === 'string' &&
+              isValidAgentEngineType((item as Partial<ReferencedPeerSnapshot>).engineType!)
+          )
+          .map((item) => ({
+            agentId: item.agentId,
+            displayName: item.displayName,
+            engineType: item.engineType,
+            ...(typeof item.projectId === 'string' ? { projectId: item.projectId } : {})
+          }));
+        if (clean.length > 0) {
+          referencedPeers = clean;
+        }
+      }
+    } catch {
+      // Ignore malformed legacy metadata
+    }
+  }
   return {
     projectId: asString(row.project_id, 'project_id'),
     agentId: asString(row.agent_id, 'agent_id'),
@@ -257,7 +316,9 @@ export function toStoredSessionMessage(row: SqlRow): StoredSessionMessage {
       ...(originProvider !== undefined ? { originProvider } : {}),
       ...(role === 'assistant' && modelId !== undefined ? { originModelId: modelId } : {}),
       ...(originEngineType !== undefined ? { originEngineType } : {}),
-      ...(handoffSummary !== undefined ? { handoffSummary } : {})
+      ...(handoffSummary !== undefined ? { handoffSummary } : {}),
+      ...(peerOrigin !== undefined ? { peerOrigin } : {}),
+      ...(referencedPeers !== undefined ? { referencedPeers } : {})
     }
   };
 }

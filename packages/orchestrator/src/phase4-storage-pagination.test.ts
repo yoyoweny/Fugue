@@ -71,15 +71,42 @@ describe('Phase 4 — SQLite auto_vacuum, Storage & Safe Cache Cleanup, Paginati
       const vaultPath = path.join(dataDir, 'vault.enc');
       fs.writeFileSync(vaultPath, 'encrypted-secret-blob', 'utf8');
 
-      // Seed disposable cache artifacts, logs, and temp files inside cache/log subdirs
+      // Seed disposable cache artifacts, logs, and temp files:
+      // 1) Expired (> 7 days) unreferenced files -> MUST be reclaimed
+      const expiredTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
       const traceArtifact = path.join(dataDir, '.trace', 'artifacts', 'old-dump.txt');
       fs.mkdirSync(path.dirname(traceArtifact), { recursive: true });
       fs.writeFileSync(traceArtifact, 'x'.repeat(24_000), 'utf8');
+      fs.utimesSync(traceArtifact, expiredTime, expiredTime);
       const diagLog = path.join(dataDir, 'logs', 'daemon-debug.log');
       fs.mkdirSync(path.dirname(diagLog), { recursive: true });
       fs.writeFileSync(diagLog, 'log-line\n'.repeat(1_000), 'utf8');
+      fs.utimesSync(diagLog, expiredTime, expiredTime);
       const tmpFile = path.join(dataDir, '.trace', 'scratch.tmp');
       fs.writeFileSync(tmpFile, 'temp-bytes'.repeat(500), 'utf8');
+      fs.utimesSync(tmpFile, expiredTime, expiredTime);
+
+      // 2) Fresh (< 7 days) artifact -> MUST be retained by 7-day retention policy
+      const freshArtifact = path.join(dataDir, '.trace', 'artifacts', 'fresh-dump.txt');
+      fs.writeFileSync(freshArtifact, 'fresh-artifact-data', 'utf8');
+
+      // 3) Expired (> 7 days) artifact referenced by an active (non-archived) agent -> MUST be protected
+      const protectedArtifact = path.join(dataDir, '.trace', 'artifacts', 'active-ref-dump.txt');
+      fs.writeFileSync(protectedArtifact, 'active-agent-artifact', 'utf8');
+      fs.utimesSync(protectedArtifact, expiredTime, expiredTime);
+      orchestrator.store.upsertAgentMessage({
+        projectId: project.projectId,
+        agentId: agent.agentId,
+        seqOrder: 1,
+        runId: 'run-keep',
+        message: {
+          id: 'msg-keep-2',
+          role: 'assistant',
+          turnIndex: 1,
+          blocks: [{ type: 'text', text: `Artifact saved to ${protectedArtifact}` }],
+          createdAt: 1_700_000_000_500
+        }
+      });
 
       const rpc = async <T,>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
         const res = await fetch(`${addr.baseUrl}/rpc`, {
@@ -118,7 +145,12 @@ describe('Phase 4 — SQLite auto_vacuum, Storage & Safe Cache Cleanup, Paginati
       expect(cleared.ok).toBe(true);
       expect(cleared.reclaimedArtifactsCount + cleared.reclaimedLogFilesCount).toBeGreaterThanOrEqual(3);
       expect(cleared.freedBytes).toBeGreaterThanOrEqual(30_000);
-      expect(cleared.stats.artifactsBytes).toBe(0);
+      expect(fs.existsSync(traceArtifact)).toBe(false);
+      expect(fs.existsSync(diagLog)).toBe(false);
+      expect(fs.existsSync(tmpFile)).toBe(false);
+      // 7-day retention & active-agent artifact protection MUST hold:
+      expect(fs.existsSync(freshArtifact)).toBe(true);
+      expect(fs.existsSync(protectedArtifact)).toBe(true);
       expect(cleared.stats.logsBytes).toBe(0);
 
       // Verify 100% preservation of precious user files and SQLite conversations
@@ -126,7 +158,7 @@ describe('Phase 4 — SQLite auto_vacuum, Storage & Safe Cache Cleanup, Paginati
       expect(fs.readFileSync(skillPath, 'utf8')).toContain('Precious Skill');
       expect(fs.readFileSync(vaultPath, 'utf8')).toBe('encrypted-secret-blob');
       const history = orchestrator.getAgentHistory(project.projectId, agent.agentId);
-      expect(history.messages).toHaveLength(1);
+      expect(history.messages).toHaveLength(2);
       expect(history.messages[0]?.text).toBe('Keep this conversation forever');
     } finally {
       await gateway.stop();

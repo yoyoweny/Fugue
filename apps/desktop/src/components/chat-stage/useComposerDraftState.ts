@@ -13,9 +13,11 @@ import type { NewChatDraftState, PersistedUnsentAttachments } from '../../state/
 import {
   MAX_FILE_ATTACHMENTS,
   MAX_IMAGE_ATTACHMENTS,
+  MAX_IMAGE_ATTACHMENT_BYTES,
   MAX_TEXT_FILE_EXTRACT_CHARS,
   SUPPORTED_IMAGE_MIME_TYPES
 } from '../chat/ChatComposer';
+import { compressBase64ImageAttachment } from '../chat/composer/image-compress';
 
 export interface UseComposerDraftStateParams {
   composerKey: string;
@@ -33,6 +35,8 @@ export interface UseComposerDraftStateParams {
     nonce: number;
     mode?: 'append' | 'replace' | 'chip';
     images?: ChatImageAttachment[];
+    fileAttachments?: ChatFileAttachment[];
+    referencedPeerAgentIds?: string[];
     peerAgentId?: string;
     workspaceFilePath?: string;
     quoteText?: string;
@@ -233,18 +237,30 @@ export function useComposerDraftState({
 
     const acceptedImages: ChatImageAttachment[] = [];
     const acceptedFiles: ChatFileAttachment[] = [];
+    let imageError: string | null = null;
     for (const item of picked) {
       if (
         item.kind === 'image' &&
         item.contentBase64 &&
         SUPPORTED_IMAGE_MIME_TYPES.has(item.mimeType as ChatImageAttachment['mimeType'])
       ) {
-        acceptedImages.push({
-          id: `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
-          mimeType: item.mimeType as ChatImageAttachment['mimeType'],
-          dataBase64: item.contentBase64,
-          fileName: item.fileName
-        });
+        const compressed = await compressBase64ImageAttachment(
+          item.contentBase64,
+          item.mimeType as ChatImageAttachment['mimeType'],
+          item.fileName
+        );
+        if (compressed && compressed.compressedBytes > MAX_IMAGE_ATTACHMENT_BYTES) {
+          imageError = `Image still exceeds 8 MB after compression: ${item.fileName}`;
+          continue;
+        }
+        if (compressed?.dataBase64) {
+          acceptedImages.push({
+            id: `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+            mimeType: compressed.mimeType,
+            dataBase64: compressed.dataBase64,
+            fileName: item.fileName
+          });
+        }
         continue;
       }
       if (item.content !== undefined && !item.isBinary) {
@@ -281,7 +297,9 @@ export function useComposerDraftState({
     if (acceptedFiles.length > 0) {
       setFileAttachments((prev) => [...prev, ...acceptedFiles].slice(0, MAX_FILE_ATTACHMENTS));
     }
-    if (acceptedImages.length > 0 || acceptedFiles.length > 0) {
+    if (imageError) {
+      setSubmitError(imageError);
+    } else if (acceptedImages.length > 0 || acceptedFiles.length > 0) {
       setSubmitError(null);
     }
     return true;
@@ -339,13 +357,29 @@ export function useComposerDraftState({
     const isReplace = pendingComposerInsert.mode === 'replace';
     const snippet = isReplace ? pendingComposerInsert.text : pendingComposerInsert.text.trim();
     const insertedImages = pendingComposerInsert.images ?? [];
+    const insertedFiles = pendingComposerInsert.fileAttachments ?? [];
+    const insertedPeerIds = pendingComposerInsert.referencedPeerAgentIds ?? [];
     const targetKey = `agent:${pendingComposerInsert.agentId}`;
     if (insertedImages.length > 0) {
       setAttachmentsForKey(targetKey, (prev) =>
         [...prev, ...insertedImages].slice(0, MAX_IMAGE_ATTACHMENTS)
       );
     }
-    if (isReplace || snippet || insertedImages.length > 0) {
+    if (insertedFiles.length > 0) {
+      setFileAttachmentsForKey(targetKey, (prev) =>
+        [...prev, ...insertedFiles].slice(0, MAX_FILE_ATTACHMENTS)
+      );
+    }
+    for (const peerAgentId of insertedPeerIds) {
+      onInsertChip?.({ peerAgentId });
+    }
+    if (
+      isReplace ||
+      snippet ||
+      insertedImages.length > 0 ||
+      insertedFiles.length > 0 ||
+      insertedPeerIds.length > 0
+    ) {
       if (isReplace || snippet) {
         setDraftForKey(targetKey, (prev) => {
           if (isReplace) {
@@ -366,7 +400,7 @@ export function useComposerDraftState({
       });
     }
     onConsumeComposerInsert?.();
-  }, [pendingComposerInsert, activeAgent, isDraftMode, composerRef, onInsertChip, onConsumeComposerInsert, setAttachmentsForKey, setDraftForKey, setSubmitError]);
+  }, [pendingComposerInsert, activeAgent, isDraftMode, composerRef, onInsertChip, onConsumeComposerInsert, setAttachmentsForKey, setFileAttachmentsForKey, setDraftForKey, setSubmitError]);
 
   const lastHandledFocusNonceRef = useRef(composerFocusNonce);
   useEffect(() => {

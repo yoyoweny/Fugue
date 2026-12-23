@@ -7,6 +7,7 @@ import {
   type ProcessGroupKiller,
   type SpawnLike
 } from '../codex/index.js';
+import { spawnBridgeProcess } from '../win32-spawn.js';
 
 export interface DiscoverAcpBinaryOptions {
   env?: NodeJS.ProcessEnv;
@@ -136,9 +137,9 @@ function buildExecutableCandidates(
     return [command];
   }
   return [
-    command,
     ...exts.map((ext) => `${command}${ext}`),
-    ...exts.map((ext) => `${command}${ext.toLowerCase()}`)
+    ...exts.map((ext) => `${command}${ext.toLowerCase()}`),
+    command
   ];
 }
 
@@ -228,8 +229,10 @@ export function probeAcpBinaryVersion(options: {
   timeoutMs: number;
   spawnImpl: SpawnLike;
   killProcessGroupImpl: ProcessGroupKiller;
+  platform?: NodeJS.Platform;
 }): Promise<boolean> {
   const { command, env, timeoutMs, spawnImpl, killProcessGroupImpl } = options;
+  const platform = options.platform ?? process.platform;
   return new Promise<boolean>((resolve) => {
     let settled = false;
     const finish = (ok: boolean): void => {
@@ -241,12 +244,18 @@ export function probeAcpBinaryVersion(options: {
 
     let child: ChildProcess;
     try {
-      child = spawnImpl(command, ['--version'], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env,
-        detached: process.platform !== 'win32',
-        windowsHide: true
-      });
+      child = spawnBridgeProcess(
+        spawnImpl,
+        command,
+        ['--version'],
+        {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env,
+          detached: platform !== 'win32',
+          windowsHide: true
+        },
+        platform
+      );
     } catch {
       resolve(false);
       return;

@@ -1,7 +1,11 @@
 import type {
+  CloudDeviceSummary,
   SystemClearCachesRpcResult,
   SystemStorageStatsRpcResult
 } from '@fugue/protocol';
+import { formatEngineLabel } from '../../i18n';
+import { setRemoteExecutionTarget } from './cloud-remote-relay';
+import { syncCloudNow } from './cloud-sync-slice';
 import type { WorkbenchStoreContext } from './context';
 import { selectAgent } from './sessions-slice';
 
@@ -10,13 +14,21 @@ export function insertComposerChip(
   agentId: string,
   chip: { peerAgentId?: string; workspaceFilePath?: string; quoteText?: string }
 ): void {
-  const cleanId = agentId.trim() || ctx.getState().activeAgentId || '__draft__';
   if (!chip.peerAgentId && !chip.workspaceFilePath && !chip.quoteText) {
     return;
+  }
+  const initialState = ctx.getState();
+  const resolvedAgentId = agentId.trim() || initialState.activeAgentId;
+  let cleanId = resolvedAgentId || '__draft__';
+  if (!resolvedAgentId && !initialState.newChatDraft) {
+    ctx.startNewChatDraft(null);
+    cleanId = '__draft__';
   }
   const nonce = ctx.nextComposerInsertNonce();
   ctx.setState((prev) => ({
     ...prev,
+    activeMainView: 'chat',
+    activeTab: 'chat',
     composerFocusNonce: prev.composerFocusNonce + 1,
     pendingComposerInsert: {
       agentId: cleanId,
@@ -28,6 +40,56 @@ export function insertComposerChip(
       ...(chip.quoteText ? { quoteText: chip.quoteText } : {})
     }
   }));
+}
+
+export async function takeOverRemoteDevice(
+  ctx: WorkbenchStoreContext,
+  device: CloudDeviceSummary
+): Promise<boolean> {
+  if (ctx.isDisposed()) return false;
+  const state = ctx.getState();
+  if (!state.cloudStatus.loggedIn) {
+    return false;
+  }
+  void syncCloudNow(ctx).catch(() => undefined);
+
+  const latest = ctx.getState();
+  let composerKey = latest.activeAgentId
+    ? `agent:${latest.activeAgentId}`
+    : latest.newChatDraft
+      ? latest.newChatDraft.projectId
+        ? `draft:project:${latest.newChatDraft.projectId}`
+        : 'draft:standalone'
+      : '';
+  if (!composerKey) {
+    ctx.startNewChatDraft(null);
+    composerKey = 'draft:standalone';
+  }
+
+  const primaryEngine = device.engines.find((e) => e.available) ?? device.engines[0];
+  const engineType = primaryEngine?.engineType ?? 'native';
+  const modelId = primaryEngine?.modelId?.trim() || (engineType === 'native' ? 'default' : engineType);
+  const locale = ctx.preferChineseLocale() ? 'zh-CN' : 'en';
+  const displayName = primaryEngine?.displayName || formatEngineLabel(engineType, locale);
+
+  setRemoteExecutionTarget(ctx, composerKey, {
+    deviceId: device.deviceId,
+    deviceName: device.name,
+    engineType,
+    modelId,
+    displayName
+  });
+  dismissRelayDevice(ctx, device.deviceId);
+  ctx.setState((prev) => ({
+    ...prev,
+    activeMainView: 'chat',
+    activeTab: 'chat',
+    composerFocusNonce: prev.composerFocusNonce + 1,
+    statusBanner: ctx.preferChineseLocale()
+      ? `已接管 ${device.name} · ${displayName}，正在同步最新对话记录。`
+      : `Took over ${device.name} · ${displayName} and synced latest session state.`
+  }));
+  return true;
 }
 
 export function jumpToPeerAgent(ctx: WorkbenchStoreContext, peerAgentId: string): void {

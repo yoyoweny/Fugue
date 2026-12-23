@@ -221,5 +221,8 @@ export const EN_US_CHAT: MobileChatStrings = {
   peerHandoffOpenLink: '↗ Open',
   peerHandoffSentHeading: 'Sent',
   peerHandoffReplyHeading: 'Reply',
-  peerOriginFrom: (name, engine) => `← From ${name} (${engine})`
+  peerOriginFrom: (name, engine) => `← From ${name} (${engine})`,
+  retryBackToPreviousVersion: (ver, total) => `Back to reply (${ver}/${total})`,
+  retryRetryAgain: 'Retry',
+  retryCancelledNotice: 'Retry canceled · kept previous reply'
 };

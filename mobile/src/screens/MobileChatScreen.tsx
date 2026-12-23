@@ -221,6 +221,7 @@ export function MobileChatScreen({
       ) : (
         <MessageList
           listRef={ctrl.listRef}
+          activeThreadKey={store.getActiveTargetKey()}
           messages={ctrl.messages}
           defaultEngineType={ctrl.defaultEngineType}
           artifactsByMessage={ctrl.artifactsByMessage}
@@ -292,6 +293,12 @@ export function MobileChatScreen({
                 ...(prevUser.attachments ? { attachments: prevUser.attachments } : {}),
                 ...(prevUser.fileAttachments
                   ? { fileAttachments: prevUser.fileAttachments }
+                  : {}),
+                ...(prevUser.referencedPeers?.length
+                  ? {
+                      referencedPeers: prevUser.referencedPeers,
+                      referencedPeerAgentIds: prevUser.referencedPeers.map((p) => p.agentId)
+                    }
                   : {})
               })
               .catch(() => undefined);
@@ -318,6 +325,9 @@ export function MobileChatScreen({
               store.selectStandaloneSession(loc.sessionId);
             }
           }}
+          canResolvePeer={(peerAgentId, projectId) =>
+            findPeerAgentLocation(snapshot, peerAgentId, projectId) !== null
+          }
           defaultExpandPeerHandoff={defaultExpandPeerHandoff}
           errorNode={errorNode}
         />

@@ -241,6 +241,11 @@ export async function enqueueLocalStateDiffs(ctx: DeltaLocalDiffContext): Promis
         ...(originEngineType !== undefined ? { originEngineType } : {}),
         ...(originModelId !== undefined ? { originModelId } : {}),
         ...(entry.handoffSummary !== undefined ? { handoffSummary: entry.handoffSummary } : {}),
+        ...(entry.referencedPeers && entry.referencedPeers.length > 0
+          ? { referencedPeers: entry.referencedPeers }
+          : {}),
+        ...(entry.peerOrigin !== undefined ? { peerOrigin: entry.peerOrigin } : {}),
+        ...(entry.peerHandoff !== undefined ? { peerHandoff: entry.peerHandoff } : {}),
         calibratedTsMs,
         sourceDeviceId: deviceId
       };

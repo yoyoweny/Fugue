@@ -1,25 +1,9 @@
-import type { PeerCollabCapability } from '@fugue/protocol';
 import React from 'react';
 import { Pressable, Text, View } from 'react-native';
-import type {
-  ChatFileAttachment,
-  ChatImageAttachment,
-  HapticsIntensity,
-  MobileChatMessage,
-  QueuedMobilePrompt,
-  ReasoningEffortLevel,
-  SwarmSessionSnapshot,
-  UserChoiceRequest,
-  VoiceEngineMode,
-  VoiceLanguageMode,
-  VoiceTriggerMode
-} from '../core';
-import type { MobileStrings, ResolvedMobileLocale } from '../i18n/mobile-i18n';
-import { STUDIO_METRICS, STUDIO_SPACING, type StudioPalette } from '../theme/monochrome-studio';
+import { STUDIO_METRICS, STUDIO_SPACING } from '../theme/monochrome-studio';
 import {
   triggerLightImpactHaptic,
-  triggerMediumImpactHaptic,
-  type VoiceSttCredentials
+  triggerMediumImpactHaptic
 } from '../utils/native-bridge';
 import { SparkleEngineIcon } from './MobileIcons';
 import {
@@ -32,81 +16,19 @@ import { ComposerNoticeStrips } from './composer/ComposerNoticeStrips';
 import { ComposerSnippetQuoteStrip } from './composer/ComposerSnippetQuoteStrip';
 import { PastedSnippetPreviewModal } from './composer/PastedSnippetPreviewModal';
 import { PeerMentionTray } from './composer/PeerMentionTray';
-import type { PastedTextSnippet, QuotedMessageContext } from './composer/paste-snippet-model';
-import type { PeerReferenceCandidate, ReferencedPeerChip } from './composer/peer-mention-model';
+import type {
+  ExternalComposerInsertCommand,
+  MobileComposerProps
+} from './composer/composer-types';
 import { useComposerSendController } from './composer/useComposerSendController';
 import { composerStyles as styles } from './composer/composer-styles';
 import { PhoneComposerCapsule } from './composer/PhoneComposerCapsule';
 import { WideComposerBar } from './composer/WideComposerBar';
-import type { WideComposerToolbarModel } from './composer/wide-composer-model';
 import { useComposerState } from './composer/useComposerState';
 import { useComposerVoice } from './composer/useComposerVoice';
 import { VoiceOverlayBar } from './composer/VoiceOverlayBar';
 
-export interface MobileComposerProps {
-  palette: StudioPalette;
-  t: MobileStrings;
-  locale: ResolvedMobileLocale;
-  hapticsEnabled: boolean;
-  hapticsIntensity?: HapticsIntensity;
-  voiceEngine?: VoiceEngineMode;
-  voiceLanguage?: VoiceLanguageMode;
-  voiceTriggerMode?: VoiceTriggerMode;
-  draftText: string;
-  isRunning: boolean;
-  isPocketMode: boolean;
-  activeHostName?: string;
-  activeMessages: readonly MobileChatMessage[];
-  activeSwarm?: SwarmSessionSnapshot | null;
-  queuedPrompts: readonly QueuedMobilePrompt[];
-  pendingChoice?: UserChoiceRequest;
-  readonlySetupMode?: boolean;
-  isUnconfigured?: boolean;
-  isWideComposer?: boolean;
-  wideToolbarModel?: WideComposerToolbarModel;
-  sendCommandSeq?: number;
-  steerCommandSeq?: number;
-  activeQuote?: QuotedMessageContext | null;
-  peerCandidates?: readonly PeerReferenceCandidate[];
-  activePeerCapability?: PeerCollabCapability;
-  initialPeerChips?: readonly ReferencedPeerChip[];
-  initialPastedSnippets?: readonly PastedTextSnippet[];
-  onClearQuote?: () => void;
-  contextPillLabel?: string;
-  contextPillOnlineDot?: boolean;
-  sttCredentials?: VoiceSttCredentials;
-  bottomInset: number;
-  dockedTray?: React.ReactNode;
-  offlinePocketBannerText?: string;
-  summaryHandoffNotice?: { id: string; text: string } | null;
-  onDismissSummaryHandoff?: (id: string) => void;
-  onChangeDraft: (text: string) => void;
-  onOpenModelSheet?: () => void;
-  onOpenModelSheetSegment?: (segment: 'models' | 'computers') => void;
-  onSelectReasoningEffort?: (effort: ReasoningEffortLevel) => void;
-  onOpenAddModel?: () => void;
-  onSend: (
-    text: string,
-    attachments: ChatImageAttachment[],
-    fileAttachments: ChatFileAttachment[],
-    referencedPeerAgentIds?: string[]
-  ) => void;
-  onSteerSend?: (
-    text: string,
-    attachments: ChatImageAttachment[],
-    fileAttachments: ChatFileAttachment[],
-    referencedPeerAgentIds?: string[]
-  ) => void;
-  onSubmitChoiceCustomAnswer?: (choice: UserChoiceRequest, customText: string) => void;
-  onStop: () => void;
-  onSendQueuedNow: (queueId: string) => void;
-  onConvertQueuedToSteer: (queueId: string) => void;
-  onRetractQueued: (queueId: string) => void;
-  onOpenSwarmBoard?: () => void;
-  onPressLiveActivity?: () => void;
-  onPressReadonlySetup?: () => void;
-  onUnconfiguredSendAttempt?: () => void;
-}
+export type { ExternalComposerInsertCommand, MobileComposerProps };
 
 /**
  * Floating monochrome Studio composer supporting Phone single-row pill (`< 768pt`)
@@ -122,6 +44,7 @@ export function MobileComposer({
   voiceEngine = 'auto',
   voiceLanguage = 'system',
   voiceTriggerMode = 'hold',
+  activeTargetKey,
   draftText,
   isRunning,
   isPocketMode,
@@ -136,12 +59,14 @@ export function MobileComposer({
   wideToolbarModel,
   sendCommandSeq = 0,
   steerCommandSeq = 0,
+  externalInsertCommand,
   activeQuote,
   peerCandidates = [],
   activePeerCapability = 'bidirectional',
   initialPeerChips,
   initialPastedSnippets,
   onClearQuote,
+  onConsumeRetractedAssets,
   contextPillLabel,
   contextPillOnlineDot,
   sttCredentials,
@@ -183,6 +108,10 @@ export function MobileComposer({
   const ui = useComposerState({
     isRunning,
     isVoiceActive,
+    activeTargetKey,
+    queuedPromptsCount: queuedPrompts.length,
+    externalInsertCommand,
+    onConsumeRetractedAssets,
     activeMessages,
     activeSwarm,
     draftText,

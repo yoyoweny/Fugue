@@ -1,11 +1,63 @@
+import type { ChatFileAttachment, ChatImageAttachment } from '@fugue/protocol';
 import {
   POCKET_DIRECT_NODE_ID,
+  type MobileReferencedPeerSnapshot,
   type QueuedMobilePrompt
 } from '../core/mobile-types';
 import { generateShortId } from './selectors';
 import { sendStorePocketDirectPrompt } from './sessions-direct';
 import { sendStoreHostRelayPrompt } from './sessions-host-ops';
 import type { MobileStoreInternals, SendPromptOptions, SendPromptResult } from './types';
+
+export interface RetractedQueueAssets {
+  attachments?: ChatImageAttachment[];
+  fileAttachments?: ChatFileAttachment[];
+  referencedPeers?: MobileReferencedPeerSnapshot[];
+}
+
+const retractedAssetsByStore = new WeakMap<
+  MobileStoreInternals,
+  Map<string, RetractedQueueAssets>
+>();
+
+function recordRetractedAssets(
+  store: MobileStoreInternals,
+  targetKey: string,
+  assets: RetractedQueueAssets
+): void {
+  if (!assets.attachments?.length && !assets.fileAttachments?.length && !assets.referencedPeers?.length) {
+    return;
+  }
+  let map = retractedAssetsByStore.get(store);
+  if (!map) {
+    map = new Map();
+    retractedAssetsByStore.set(store, map);
+  }
+  map.set(targetKey, assets);
+}
+
+export function consumeStoreRetractedQueueAssets(
+  store: MobileStoreInternals,
+  targetKey: string
+): RetractedQueueAssets | null {
+  const map = retractedAssetsByStore.get(store);
+  const hit = map?.get(targetKey) ?? null;
+  if (hit) map?.delete(targetKey);
+  return hit;
+}
+
+export function parseHostTargetKey(
+  targetKey: string
+): { deviceId: string; projectId: string; agentId: string } | null {
+  if (!targetKey.startsWith('host:')) return null;
+  const parts = targetKey.split(':');
+  if (parts.length < 4) return null;
+  const deviceId = parts[1];
+  const projectId = parts[2];
+  const agentId = parts.slice(3).join(':');
+  if (!deviceId || !projectId || !agentId) return null;
+  return { deviceId, projectId, agentId };
+}
 
 export function enqueueStorePrompt(
   store: MobileStoreInternals,
@@ -28,6 +80,9 @@ export function enqueueStorePrompt(
     ...(options?.swarmMode ? { swarmMode: options.swarmMode } : {}),
     ...(options?.referencedPeerAgentIds && options.referencedPeerAgentIds.length > 0
       ? { referencedPeerAgentIds: [...options.referencedPeerAgentIds] }
+      : {}),
+    ...(options?.referencedPeers && options.referencedPeers.length > 0
+      ? { referencedPeers: [...options.referencedPeers] }
       : {}),
     createdAt: store.nowFn()
   };
@@ -65,6 +120,11 @@ export function retractStoreQueuedPrompt(
   if (!removed) return null;
   const existingDraft = store.snapshot.draftsByTargetKey[removed.targetKey] ?? '';
   const mergedDraft = existingDraft ? `${removed.prompt}\n${existingDraft}` : removed.prompt;
+  recordRetractedAssets(store, removed.targetKey, {
+    ...(removed.attachments ? { attachments: removed.attachments } : {}),
+    ...(removed.fileAttachments ? { fileAttachments: removed.fileAttachments } : {}),
+    ...(removed.referencedPeers ? { referencedPeers: removed.referencedPeers } : {})
+  });
   store.restoreDraft(removed.targetKey, mergedDraft);
   return removed;
 }
@@ -83,13 +143,18 @@ export async function dispatchPromptToTargetKey(
     await sendStorePocketDirectPrompt(store, prompt, options, targetKey, sessionId);
     return { mode: 'pocket-direct' };
   }
-  if (targetKey.startsWith('host:')) {
-    const parts = targetKey.split(':');
-    const deviceId = parts[1] ?? store.snapshot.selectedNodeId;
-    if (!store.isHostReachable(deviceId)) {
+  const parsedHost = parseHostTargetKey(targetKey);
+  if (parsedHost) {
+    if (!store.isHostReachable(parsedHost.deviceId)) {
       return store.sendPrompt(prompt, options);
     }
-    const res = await sendStoreHostRelayPrompt(store, deviceId, prompt, options, targetKey);
+    const res = await sendStoreHostRelayPrompt(
+      store,
+      parsedHost.deviceId,
+      prompt,
+      { ...options, targetOverride: parsedHost },
+      targetKey
+    );
     return { mode: 'host-relay', queued: res.queued };
   }
   return store.sendPrompt(prompt, options);
@@ -108,6 +173,7 @@ export async function sendStoreQueuedPromptNow(
     reasoningEffort: removed.reasoningEffort,
     swarmMode: removed.swarmMode,
     referencedPeerAgentIds: removed.referencedPeerAgentIds,
+    referencedPeers: removed.referencedPeers,
     forceImmediate: true
   });
 }
@@ -127,6 +193,7 @@ export async function convertStoreQueuedToSteer(
     reasoningEffort: removed.reasoningEffort,
     swarmMode: removed.swarmMode,
     referencedPeerAgentIds: removed.referencedPeerAgentIds,
+    referencedPeers: removed.referencedPeers,
     steerLive: true
   });
 }
@@ -145,6 +212,7 @@ export function tryStoreAutoDequeueForTarget(
     reasoningEffort: popped.reasoningEffort,
     swarmMode: popped.swarmMode,
     referencedPeerAgentIds: popped.referencedPeerAgentIds,
+    referencedPeers: popped.referencedPeers,
     forceImmediate: true
   }).catch(() => undefined);
 }

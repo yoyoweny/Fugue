@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type {
   AgentInstanceSummary,
   CanonicalMessage,
+  ChatFileAttachment,
+  ChatImageAttachment,
   ExecutionMode,
   ProjectWorkspace,
   ReasoningEffortLevel,
@@ -21,9 +23,11 @@ import {
 } from './interaction-supersede.js';
 import {
   buildUserContentBlocksForHost,
-  extractCanonicalMessageText,
-  formatWakeupMessageText
+  extractDrainedInboxPayload,
+  formatWakeupMessageText,
+  mergePendingSteeringOptions
 } from './message-helpers.js';
+import { resolveReferencedPeerAgents, toReferencedPeerSnapshots } from './peer-context-injection.js';
 import { assertAgentInProject } from './session-state.js';
 import type {
   ActiveRunState,
@@ -111,7 +115,10 @@ export async function sendSessionPrompt(
   const prompt = params.prompt.trim();
   const hasAttachments = Boolean(params.attachments && params.attachments.length > 0);
   const hasFileAttachments = Boolean(params.fileAttachments && params.fileAttachments.length > 0);
-  if (!prompt && !hasAttachments && !hasFileAttachments) {
+  const hasReferencedPeers = Boolean(
+    params.referencedPeerAgentIds && params.referencedPeerAgentIds.length > 0
+  );
+  if (!prompt && !hasAttachments && !hasFileAttachments && !hasReferencedPeers) {
     throw new OrchestratorValidationError('Session prompt must be non-empty.');
   }
 
@@ -132,22 +139,34 @@ export async function sendSessionPrompt(
     const userMessageId =
       params.clientMessageId?.trim() || `steer_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = deps.nowFn();
+    const resolvedPeers = toReferencedPeerSnapshots(
+      resolveReferencedPeerAgents({
+        orchestrator: deps.orchestrator,
+        projectId: project.projectId,
+        callerAgentId: agent.agentId,
+        prompt,
+        ...(params.referencedPeerAgentIds !== undefined
+          ? { referencedPeerAgentIds: params.referencedPeerAgentIds }
+          : {})
+      })
+    );
 
     session.inbox.push({
       id: userMessageId,
       role: 'user',
       turnIndex: nextTurnBase + 1,
       blocks: buildUserContentBlocksForHost(prompt, params.attachments, params.fileAttachments),
-      createdAt: now
+      createdAt: now,
+      ...(resolvedPeers.length > 0 ? { referencedPeers: resolvedPeers } : {})
     });
     session.pendingSteeringFollowup = true;
-    session.pendingSteeringOptions = {
-      ...(params.reasoningEffort !== undefined ? { reasoningEffort: params.reasoningEffort } : {}),
-      ...(params.permissionMode !== undefined ? { permissionMode: params.permissionMode } : {}),
-      ...(params.executionMode !== undefined ? { executionMode: params.executionMode } : {}),
-      ...(params.swarmMode !== undefined ? { swarmMode: params.swarmMode } : {}),
-      ...(session.inbox.length === 1 ? { clientMessageId: userMessageId } : {})
-    };
+    session.pendingSteeringOptions = mergePendingSteeringOptions({
+      prev: session.pendingSteeringOptions,
+      incoming: params,
+      resolvedPeers,
+      userMessageId,
+      inboxCount: session.inbox.length
+    });
 
     const memberships = deps.orchestrator.store.listActiveMembershipsForAgent(agent.agentId);
     const groupId = memberships[0]?.group.groupId;
@@ -166,7 +185,8 @@ export async function sendSessionPrompt(
         ...(hasAttachments ? { attachments: params.attachments!.map((a) => ({ ...a })) } : {}),
         ...(hasFileAttachments
           ? { fileAttachments: params.fileAttachments!.map((f) => ({ ...f })) }
-          : {})
+          : {}),
+        ...(resolvedPeers.length > 0 ? { referencedPeers: resolvedPeers } : {})
       }
     });
     await deps.trace.appendEvent(userEvent).catch(() => {});
@@ -238,7 +258,10 @@ export async function runSessionAgent(
   const prompt = params.prompt.trim();
   const hasAttachments = Boolean(params.attachments && params.attachments.length > 0);
   const hasFileAttachments = Boolean(params.fileAttachments && params.fileAttachments.length > 0);
-  if (!prompt && !hasAttachments && !hasFileAttachments) {
+  const hasReferencedPeers = Boolean(
+    params.referencedPeerAgentIds && params.referencedPeerAgentIds.length > 0
+  );
+  if (!prompt && !hasAttachments && !hasFileAttachments && !hasReferencedPeers) {
     throw new OrchestratorValidationError('Session prompt must be non-empty.');
   }
 
@@ -312,6 +335,33 @@ export function handleOrchestratorWakeup(deps: InboxSteererDeps, event: AgentWak
   triggerQueuedWakeupRun(deps, project, agent, session);
 }
 
+export function prePersistPendingSteeredInbox(params: {
+  orchestrator: LocalWorkspaceOrchestrator;
+  projectId: string;
+  agentId: string;
+  runId: string;
+  modelId: string;
+  session: AgentSessionState;
+}): boolean {
+  const { orchestrator, projectId, agentId, runId, modelId, session } = params;
+  if (!session.pendingSteeringFollowup || session.inbox.length === 0) {
+    return false;
+  }
+  try {
+    orchestrator.store.appendOrUpdateAgentMessages({
+      projectId,
+      agentId,
+      startIndex: session.messages.length,
+      messages: session.inbox,
+      runId,
+      modelId
+    });
+  } catch {
+    // Best-effort pre-persistence so hydrateAgentHistory never drops queued steering
+  }
+  return true;
+}
+
 export function triggerQueuedWakeupRun(
   deps: Pick<InboxSteererDeps, 'isClosed' | 'launchRun' | 'onRunError'>,
   project: ProjectWorkspace,
@@ -324,6 +374,10 @@ export function triggerQueuedWakeupRun(
     permissionMode?: SessionSendRpcParams['permissionMode'];
     executionMode?: ExecutionMode;
     swarmMode?: boolean;
+    attachments?: readonly ChatImageAttachment[];
+    fileAttachments?: readonly ChatFileAttachment[];
+    referencedPeerAgentIds?: readonly string[];
+    suppressUserMessageEvent?: boolean;
   }
 ): void {
   if (session.activeRun || session.inbox.length === 0 || deps.isClosed()) {
@@ -331,8 +385,14 @@ export function triggerQueuedWakeupRun(
   }
 
   const drained = session.inbox.splice(0, session.inbox.length);
-  const combinedPrompt = drained.map(extractCanonicalMessageText).join('\n\n---\n\n').trim();
-  if (!combinedPrompt) {
+  const { combinedPrompt, attachments: effectiveImages, fileAttachments: effectiveFiles, referencedPeerAgentIds: effectivePeerIds } =
+    extractDrainedInboxPayload(drained, options);
+  if (
+    !combinedPrompt &&
+    effectiveImages.length === 0 &&
+    effectiveFiles.length === 0 &&
+    effectivePeerIds.length === 0
+  ) {
     return;
   }
 
@@ -345,7 +405,11 @@ export function triggerQueuedWakeupRun(
     agentId: agent.agentId,
     prompt: combinedPrompt,
     userMessageSource: options?.userMessageSource ?? 'wakeup',
+    ...(options?.suppressUserMessageEvent ? { suppressUserMessageEvent: true } : {}),
     ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+    ...(effectiveImages.length > 0 ? { attachments: effectiveImages } : {}),
+    ...(effectiveFiles.length > 0 ? { fileAttachments: effectiveFiles } : {}),
+    ...(effectivePeerIds.length > 0 ? { referencedPeerAgentIds: effectivePeerIds } : {}),
     ...(options?.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
     ...(options?.permissionMode !== undefined ? { permissionMode: options.permissionMode } : {}),
     ...(options?.executionMode !== undefined ? { executionMode: options.executionMode } : {}),

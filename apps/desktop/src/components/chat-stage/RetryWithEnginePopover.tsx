@@ -19,7 +19,11 @@ export interface RetryWithEnginePopoverProps {
   currentModelId?: string;
   versionGroup?: TurnVersionGroup;
   versionKey?: string;
-  onRetryWithEngine: (engineType: AgentEngineType, modelId: string) => void;
+  onRetryWithEngine: (
+    engineType: AgentEngineType,
+    modelId: string,
+    providerId?: string
+  ) => void;
   onSelectTurnVersion?: (versionKey: string, nextIndex: number) => void;
 }
 
@@ -179,12 +183,12 @@ export function RetryWithEnginePopover({
                   currentEngineType === 'native' && currentModelId === model.modelId;
                 return (
                   <button
-                    key={model.modelId}
+                    key={`${model.providerId ?? model.provider}:${model.modelId}`}
                     type="button"
                     role="menuitem"
                     onClick={() => {
                       setOpen(false);
-                      onRetryWithEngine('native', model.modelId);
+                      onRetryWithEngine('native', model.modelId, model.providerId);
                     }}
                     className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
                   >

@@ -125,18 +125,77 @@ export function deriveApprovalDirectoryScope(
 }
 
 export interface SummarizedApprovalCard {
-  kind: 'shell' | 'file' | 'generic';
+  kind: 'shell' | 'file' | 'peer' | 'generic';
   title: string;
   command?: string;
   cwd?: string;
   filePath?: string;
+  peerAction?: 'send' | 'read' | 'list';
+  sourceProjectName?: string;
+  targetProjectName?: string;
+  targetAgentId?: string;
+  targetAgentName?: string;
+  targetEngineType?: string;
+  peerMessage?: string;
+}
+
+function classifyPeerApprovalTool(toolName: string): 'send' | 'read' | 'list' | undefined {
+  const normalized = toolName.trim().toLowerCase().replace(/^mcp__[^_]+__/, '');
+  if (normalized === 'send_peer_message' || normalized === 'fugue_send_peer_message') {
+    return 'send';
+  }
+  if (normalized === 'read_peer_context' || normalized === 'fugue_read_peer_context') {
+    return 'read';
+  }
+  if (normalized === 'list_peer_agents' || normalized === 'fugue_list_peer_agents') {
+    return 'list';
+  }
+  return undefined;
 }
 
 export function summarizeApprovalCard(
   toolName: string,
   args: Record<string, unknown>,
-  m: Messages
+  m: Messages,
+  locale?: 'en' | 'zh-CN'
 ): SummarizedApprovalCard {
+  const peerAction = classifyPeerApprovalTool(toolName);
+  if (peerAction) {
+    const zh = locale ? locale === 'zh-CN' : m.approval.allowOnce === '允许一次';
+    const title =
+      peerAction === 'send'
+        ? zh
+          ? '跨项目协作委托'
+          : 'Cross-Project Delegation'
+        : peerAction === 'read'
+          ? zh
+            ? '读取跨项目同伴摘要'
+            : 'Read Cross-Project Peer Context'
+          : zh
+            ? '查看跨项目同伴列表'
+            : 'List Cross-Project Peers';
+    const targetAgentId = getStringArg(args, 'targetAgentId') ?? getStringArg(args, 'agentId');
+    const targetAgentName = getStringArg(args, 'targetAgentName') ?? targetAgentId;
+    const sourceProjectName = getStringArg(args, 'sourceProjectName');
+    const targetProjectName = getStringArg(args, 'targetProjectName');
+    const targetEngineType = getStringArg(args, 'targetEngineType');
+    const peerMessage =
+      peerAction === 'send'
+        ? (getStringArg(args, 'message') ?? getStringArg(args, 'prompt'))
+        : undefined;
+    return {
+      kind: 'peer',
+      title,
+      peerAction,
+      ...(sourceProjectName ? { sourceProjectName } : {}),
+      ...(targetProjectName ? { targetProjectName } : {}),
+      ...(targetAgentId ? { targetAgentId } : {}),
+      ...(targetAgentName ? { targetAgentName } : {}),
+      ...(targetEngineType ? { targetEngineType } : {}),
+      ...(peerMessage ? { peerMessage } : {})
+    };
+  }
+
   const command = getStringArg(args, 'command');
   const cwd = getStringArg(args, 'cwd');
   const filePath = getStringArg(args, 'path') ?? getStringArg(args, 'filePath');
@@ -153,7 +212,7 @@ export function summarizeApprovalCard(
   return { kind: 'generic', title: m.approval.genericActionTitle(toolName), filePath };
 }
 
-export type ApprovalButtonAction = 'allow_once' | 'allow_directory' | 'decline';
+export type ApprovalButtonAction = 'allow_once' | 'allow_session' | 'allow_directory' | 'decline';
 
 export function invokeApprovalDecision(
   action: ApprovalButtonAction,
@@ -172,6 +231,10 @@ export function invokeApprovalDecision(
 ): void {
   if (action === 'allow_once') {
     params.onResolveApproval(params.key, true, undefined, false);
+    return;
+  }
+  if (action === 'allow_session') {
+    params.onResolveApproval(params.key, true, undefined, true);
     return;
   }
   if (action === 'allow_directory') {

@@ -92,6 +92,9 @@ export function applySchemaAndMigrations(conn: DbConnection): void {
   if (!agentColumns.some((col) => col.name === 'session_allow_rules_json')) {
     conn.exec("ALTER TABLE agents ADD COLUMN session_allow_rules_json TEXT NOT NULL DEFAULT '[]';");
   }
+  if (!agentColumns.some((col) => col.name === 'provider_id')) {
+    conn.exec('ALTER TABLE agents ADD COLUMN provider_id TEXT;');
+  }
 
   backfillSwarmWorkersFromLegacyJson(conn);
 
@@ -106,6 +109,12 @@ export function applySchemaAndMigrations(conn: DbConnection): void {
   }
   if (!sessionMsgColumns.some((col) => col.name === 'handoff_summary_json')) {
     conn.exec('ALTER TABLE session_messages ADD COLUMN handoff_summary_json TEXT;');
+  }
+  if (!sessionMsgColumns.some((col) => col.name === 'peer_origin_json')) {
+    conn.exec('ALTER TABLE session_messages ADD COLUMN peer_origin_json TEXT;');
+  }
+  if (!sessionMsgColumns.some((col) => col.name === 'referenced_peers_json')) {
+    conn.exec('ALTER TABLE session_messages ADD COLUMN referenced_peers_json TEXT;');
   }
   conn.exec(
     'CREATE INDEX IF NOT EXISTS idx_session_messages_agent_turn ON session_messages(agent_id, turn_index, seq_order);'

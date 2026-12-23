@@ -27,6 +27,7 @@ import {
   readStoredPreference,
   readStoredReasoningMap,
   readStoredRightPanelWidth,
+  readStoredTurnVersions,
   STORAGE_KEYS,
   VALID_LOCALES,
   VALID_SHORTCUTS,
@@ -188,6 +189,7 @@ export function buildInitialWorkbenchState(
     pendingComposerInsert: null,
     draftsByKey: initialSnapshot?.draftsByKey ?? {},
     unsentAttachmentsByKey: initialSnapshot?.unsentAttachmentsByKey ?? {},
+    unsentChipsByKey: {},
     previousDraftByAgent: {},
     composerFocusNonce: 0,
     pinnedAgentIds: readStoredPinnedAgentIds(),
@@ -212,7 +214,7 @@ export function buildInitialWorkbenchState(
     messagesByAgentId: initialMessagesByAgent,
     historyPaginationByAgent: {},
     queuedFollowupsByAgent: {},
-    turnVersionsByKey: {},
+    turnVersionsByKey: readStoredTurnVersions(),
     lastPeerJumpBack: null,
     dismissedRelayDeviceIds: []
   };

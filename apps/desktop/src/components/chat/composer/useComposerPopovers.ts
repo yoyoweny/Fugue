@@ -16,6 +16,7 @@ import type {
 import type { EffectiveLocale } from '../../../i18n';
 import type { NewChatDraftState, SendShortcutPreference } from '../../../state/workbench-store';
 import { filterSlashCommands, type SlashCommandItem } from './constants';
+import type { PeerDragPayload } from './composer-chips-types';
 import {
   applyAtMentionSelection,
   buildUnifiedMentionCandidates,
@@ -35,6 +36,7 @@ export interface UseComposerPopoversParams {
   onCompactSession?: () => void | Promise<void>;
   onNewStandaloneChat: () => void;
   onSubmit: (options?: { forceSteer?: boolean }) => void;
+  onAddPeerChip?: (peer: PeerDragPayload) => void;
   onBackspaceEmpty?: () => void;
   isWorking?: boolean;
   sendShortcut: SendShortcutPreference;
@@ -59,6 +61,7 @@ export function useComposerPopovers({
   onCompactSession,
   onNewStandaloneChat,
   onSubmit,
+  onAddPeerChip,
   onBackspaceEmpty,
   isWorking = false,
   sendShortcut,
@@ -154,6 +157,36 @@ export function useComposerPopovers({
       if (!mentionCtx) {
         return;
       }
+      if (candidate.kind === 'agent' && onAddPeerChip) {
+        const before = draft.slice(0, mentionCtx.startIndex);
+        const after = draft.slice(mentionCaret);
+        const nextText =
+          before.endsWith(' ') && after.startsWith(' ')
+            ? `${before}${after.slice(1)}`
+            : `${before}${after}`;
+        const nextCaret = before.length;
+        onAddPeerChip({
+          agentId: candidate.agentId,
+          displayName: candidate.label,
+          engineType: candidate.engineType,
+          ...(candidate.projectId ? { projectId: candidate.projectId } : {}),
+          ...(candidate.lifecycleState ? { lifecycleState: candidate.lifecycleState } : {}),
+          ...(candidate.peerCollabCapability !== undefined
+            ? { peerCollabCapability: candidate.peerCollabCapability }
+            : {})
+        });
+        onDraftChange(nextText);
+        setMentionCtx(null);
+        setMentionDismissedAt(null);
+        window.requestAnimationFrame(() => {
+          const el = composerRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(nextCaret, nextCaret);
+          }
+        });
+        return;
+      }
       const { nextText, nextCaret } = applyAtMentionSelection(
         draft,
         mentionCtx.startIndex,
@@ -171,7 +204,7 @@ export function useComposerPopovers({
         }
       });
     },
-    [composerRef, draft, mentionCaret, mentionCtx, onDraftChange]
+    [composerRef, draft, mentionCaret, mentionCtx, onAddPeerChip, onDraftChange]
   );
 
   const handleSelectSlashCommand = useCallback(

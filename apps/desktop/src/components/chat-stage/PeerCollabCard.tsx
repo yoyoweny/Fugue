@@ -60,20 +60,21 @@ export function PeerCollabCard({
 
   const isPending = handoff.status === 'pending' || toolStep?.status === 'running';
   const isFailed = handoff.status === 'failed' || toolStep?.status === 'failed';
-  const isReadOnly = toolStep?.toolName === 'fugue_read_peer_context';
+  const isReadOnly =
+    toolStep?.toolName === 'read_peer_context' || toolStep?.toolName === 'fugue_read_peer_context';
 
-  const statusText = isReadOnly
+  const statusText = isPending
     ? zh
-      ? '已注入只读摘要'
-      : 'Read-only summary injected'
-    : isPending
+      ? '处理中'
+      : 'Working'
+    : isFailed
       ? zh
-        ? '处理中'
-        : 'Working'
-      : isFailed
+        ? '调用失败'
+        : 'Failed'
+      : isReadOnly
         ? zh
-          ? '调用失败'
-          : 'Failed'
+          ? '已注入只读摘要'
+          : 'Read-only summary injected'
         : zh
           ? '已回复'
           : 'Replied';

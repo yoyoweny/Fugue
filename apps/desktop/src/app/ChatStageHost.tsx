@@ -131,6 +131,7 @@ export function ChatStageHost({
       initialScrollTop: activeAgent ? ownRecordGet(s.scrollTopByAgent, activeAgent.agentId) : undefined,
       draftsByKey: s.draftsByKey,
       unsentAttachmentsByKey: s.unsentAttachmentsByKey,
+      unsentChipsByKey: s.unsentChipsByKey,
       inspectorTurns: s.inspectorTurns,
       acpHandleState: activeAgent ? ownRecordGet(s.acpHandleStateByAgent, activeAgent.agentId) : undefined,
       acpScanning: s.acpScanning,
@@ -286,8 +287,10 @@ export function ChatStageHost({
       onScrollTopChange={(agentId, scrollTop) => store.setAgentScrollTop(agentId, scrollTop)}
       persistedDraftsByKey={stageSlice.draftsByKey}
       persistedAttachmentsByKey={stageSlice.unsentAttachmentsByKey}
+      persistedChipsByKey={stageSlice.unsentChipsByKey}
       onPersistDraft={(key, text) => store.setComposerDraft(key, text)}
       onPersistAttachments={(key, next) => store.setComposerAttachments(key, next)}
+      onPersistChips={(key, next) => store.setComposerChips(key, next)}
       onSubmitChoice={(callId, answer) =>
         activeAgent ? store.submitUserChoice(activeAgent.agentId, callId, answer) : undefined
       }
@@ -323,12 +326,13 @@ export function ChatStageHost({
       turnVersionsByKey={stageSlice.turnVersionsByKey}
       onRetryWithEngine={
         activeAgent
-          ? (assistantMsgId, engineType, modelId) => {
+          ? (assistantMsgId, engineType, modelId, providerId) => {
               void store.retryTurnWithEngine(
                 activeAgent.agentId,
                 assistantMsgId,
                 engineType,
-                modelId
+                modelId,
+                providerId
               );
             }
           : undefined
@@ -402,7 +406,9 @@ export function ChatStageHost({
       onDraftAddProject={() => onAddProject(true)}
       onDraftBranchChange={(branch) => store.setDraftBranch(branch)}
       onDraftIsolationChange={(mode) => store.setDraftIsolationMode(mode)}
-      onDraftModelChange={(engineType, modelId) => store.setDraftModel(engineType, modelId)}
+      onDraftModelChange={(engineType, modelId, providerId) =>
+        store.setDraftModel(engineType, modelId, providerId)
+      }
       onDraftEffortChange={(effort) => store.setDraftReasoningEffort(effort)}
       onDraftAcpConfigOptionChange={(engineType, configId, value, targetModelId, maybeEffort) =>
         store.setDraftAcpConfigOption(engineType, configId, value, targetModelId, maybeEffort)

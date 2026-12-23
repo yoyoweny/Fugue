@@ -1,23 +1,23 @@
-import { scrubPersonalPathsInText } from '@fugue/client-core';
 import type {
   AgentEngineType,
   AgentInstanceSummary,
   AnchoredStateCard,
   CanonicalMessage,
   PeerCollabCapability,
-  ProjectWorkspace
+  ProjectWorkspace,
+  ReferencedPeerSnapshot
 } from '@fugue/protocol';
 import { GENERAL_WORKSPACE_PROJECT_ID, type LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import {
+  collectReadablePeerTurns,
   MAX_PEER_TURN_CHARS,
-  summarizeMessageText,
   truncateText,
   type CrossProjectPeerAccessRequest
 } from '../peer-tools/index.js';
 
 const MAX_INJECTED_PEERS = 5;
 const MAX_INJECTED_TURNS_PER_PEER = 6;
-const MAX_PEER_INJECTION_CHARS = 6_000;
+const MAX_PEER_INJECTION_CHARS = 16_000;
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -31,9 +31,31 @@ function hasMentionInPrompt(prompt: string, token: string): boolean {
   return re.test(prompt);
 }
 
+function resolveProjectDisplayName(
+  orchestrator: LocalWorkspaceOrchestrator,
+  projectId: string
+): string {
+  if (projectId === GENERAL_WORKSPACE_PROJECT_ID) {
+    return 'Standalone Chats';
+  }
+  return orchestrator.store.getProject(projectId)?.name ?? projectId;
+}
+
+export function toReferencedPeerSnapshots(
+  peers: readonly AgentInstanceSummary[]
+): ReferencedPeerSnapshot[] {
+  return peers.map((peer) => ({
+    agentId: peer.agentId,
+    displayName: peer.displayName,
+    engineType: peer.engineType,
+    projectId: peer.projectId
+  }));
+}
+
 /**
  * Resolves peer agents referenced explicitly via `referencedPeerAgentIds` OR via `@DisplayName` / `@agentId`
- * mentions in the prompt (excluding self, deduplicated, capped to `MAX_INJECTED_PEERS`).
+ * mentions in the prompt across ALL non-archived projects + Standalone Chats (prioritizing the current
+ * project first, excluding self, deduplicated, capped to `MAX_INJECTED_PEERS`).
  */
 export function resolveReferencedPeerAgents(params: {
   orchestrator: LocalWorkspaceOrchestrator;
@@ -60,11 +82,21 @@ export function resolveReferencedPeerAgents(params: {
   }
 
   if (prompt.includes('@')) {
-    const projectPeers = orchestrator.store
-      .listProjectAgents(projectId)
-      .filter((peer) => !seenIds.has(peer.agentId))
-      .sort((a, b) => b.displayName.length - a.displayName.length);
-    for (const peer of projectPeers) {
+    const sameProjectPeers: AgentInstanceSummary[] = [];
+    const crossProjectPeers: AgentInstanceSummary[] = [];
+    for (const proj of orchestrator.store.listProjects()) {
+      for (const peer of orchestrator.store.listProjectAgents(proj.projectId)) {
+        if (seenIds.has(peer.agentId) || peer.archivedAt !== undefined) continue;
+        if (peer.projectId === projectId) {
+          sameProjectPeers.push(peer);
+        } else {
+          crossProjectPeers.push(peer);
+        }
+      }
+    }
+    sameProjectPeers.sort((a, b) => b.displayName.length - a.displayName.length);
+    crossProjectPeers.sort((a, b) => b.displayName.length - a.displayName.length);
+    for (const peer of [...sameProjectPeers, ...crossProjectPeers]) {
       if (
         hasMentionInPrompt(prompt, peer.displayName) ||
         hasMentionInPrompt(prompt, peer.agentId)
@@ -77,6 +109,55 @@ export function resolveReferencedPeerAgents(params: {
   }
 
   return resolved;
+}
+
+/**
+ * Builds a concise dynamic-tail pointer for Native engine runs whenever the user dragged
+ * peer agent chips (`referencedPeerAgentIds`) or mentioned `@DisplayName` / `@agentId`,
+ * telling the model the exact peer identifiers and Native tool names (`read_peer_context`,
+ * `send_peer_message`).
+ */
+export function buildPeerReferencePrefixForNative(params: {
+  orchestrator: LocalWorkspaceOrchestrator;
+  projectId: string;
+  callerAgentId: string;
+  prompt: string;
+  referencedPeerAgentIds?: readonly string[];
+  allowPeerCollaboration?: boolean;
+}): { prefix?: string; referencedPeers: ReferencedPeerSnapshot[] } {
+  const peers = resolveReferencedPeerAgents({
+    orchestrator: params.orchestrator,
+    projectId: params.projectId,
+    callerAgentId: params.callerAgentId,
+    prompt: params.prompt,
+    ...(params.referencedPeerAgentIds !== undefined
+      ? { referencedPeerAgentIds: params.referencedPeerAgentIds }
+      : {})
+  });
+  const referencedPeers = toReferencedPeerSnapshots(peers);
+  if (peers.length === 0) {
+    return { referencedPeers };
+  }
+  const refs = peers
+    .map((p) => {
+      const projName = resolveProjectDisplayName(params.orchestrator, p.projectId);
+      return `${p.displayName} (agentId=${p.agentId}, project=${projName}, engine=${p.engineType})`;
+    })
+    .join('; ');
+  if (params.allowPeerCollaboration === false) {
+    return {
+      referencedPeers,
+      prefix: `## Referenced Peer Agent(s)\nThe user referenced: ${refs}. Peer agent collaboration is currently disabled in Settings (allowPeerAgentCollaboration=false); inform the user if they need peer access enabled.`
+    };
+  }
+  return {
+    referencedPeers,
+    prefix: [
+      '## Referenced Peer Agent(s)',
+      `The user referenced: ${refs}.`,
+      'Use `read_peer_context` (with `targetAgentId`) to read their recent turns and state card, or `send_peer_message` (with `targetAgentId` and `message`) to collaborate with them.'
+    ].join('\n')
+  };
 }
 
 function formatStateCardLines(card: AnchoredStateCard): string[] {
@@ -135,11 +216,13 @@ export async function buildPeerContextPrefixForBridge(params: {
   });
   if (peers.length === 0) return undefined;
 
-  // Bidirectional engines already have MCP tools; supply a lightweight pointer when peers were explicitly referenced.
+  // Bidirectional engines have MCP tools; supply a lightweight pointer whenever peers were dragged OR @mentioned.
   if (params.peerCollabCapability === 'bidirectional') {
-    if (!params.referencedPeerAgentIds?.length) return undefined;
     const refs = peers
-      .map((p) => `${p.displayName} (agentId=${p.agentId}, engine=${p.engineType})`)
+      .map((p) => {
+        const projName = resolveProjectDisplayName(params.orchestrator, p.projectId);
+        return `${p.displayName} (agentId=${p.agentId}, project=${projName}, engine=${p.engineType})`;
+      })
       .join('; ');
     return `[Referenced peer agent(s): ${refs} — use fugue_read_peer_context or fugue_send_peer_message when needed]`;
   }
@@ -191,16 +274,21 @@ export async function buildPeerContextPrefixForBridge(params: {
         peerLines.push('#### State Card', ...cardLines);
       }
     }
-    const turns: string[] = [];
-    for (const msg of safe.messages) {
-      if (msg.role !== 'user' && msg.role !== 'assistant') continue;
-      const summary = summarizeMessageText(msg);
-      if (!summary) continue;
-      const label = msg.role === 'user' ? 'User' : 'Assistant';
-      const clean = scrubPersonalPathsInText(summary, peerRoot);
-      turns.push(`- **${label}**: ${truncateText(clean, Math.min(MAX_PEER_TURN_CHARS, 500))}`);
-    }
-    const recentTurns = turns.slice(-MAX_INJECTED_TURNS_PER_PEER);
+    const perPeerBudget = Math.max(
+      2_000,
+      Math.floor((MAX_PEER_INJECTION_CHARS - 1_500) / Math.max(1, peers.length))
+    );
+    const collected = collectReadablePeerTurns({
+      messages: safe.messages,
+      limit: MAX_INJECTED_TURNS_PER_PEER,
+      ...(peerRoot ? { workspaceRoot: peerRoot } : {}),
+      maxCharsPerTurn: Math.min(MAX_PEER_TURN_CHARS, perPeerBudget),
+      totalBudgetChars: perPeerBudget
+    });
+    const recentTurns = collected.messages.map((turn) => {
+      const label = turn.role === 'user' ? 'User' : 'Assistant';
+      return `- **${label}**: ${turn.text}`;
+    });
     if (recentTurns.length > 0) {
       peerLines.push('#### Recent Turns', ...recentTurns);
     } else if (!safe.stateCard) {

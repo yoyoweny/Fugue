@@ -1,7 +1,4 @@
-import type {
-  SyncedConversationMessagePayload,
-  TokenUsage
-} from '@fugue/protocol';
+import type { TokenUsage } from '@fugue/protocol';
 import { BUILTIN_DIRECT_MODELS } from '../core/direct';
 import { extractArtifactsFromMarkdown, redactDiagnosticText } from '../core/mobile-helpers';
 import {
@@ -10,9 +7,11 @@ import {
   type StandaloneMobileSession
 } from '../core/mobile-types';
 import { mirrorPocketTurnToBoundHostWorkspace } from './host-thread-bridge';
+import { buildReferencedPeersFallbackDirective } from './peer-fallback-context';
 import { preparePocketDirectHandoff } from './pocket-handoff';
 import { generateShortId } from './selectors';
 import { StreamingDeltaBatcher } from './stream-batcher';
+import { serializeMobileMessageForSync } from './sync-message-mapper';
 import { buildDeterministicMobileStateCard } from './sync-state-plan';
 import type { MobileStoreInternals, SendPromptOptions } from './types';
 
@@ -37,28 +36,6 @@ function buildPocketSystemInstruction(
   }
   if (extraDirective) parts.push(extraDirective);
   return parts.join('\n\n');
-}
-
-function buildReferencedPeersFallbackDirective(
-  store: MobileStoreInternals,
-  referencedPeerAgentIds?: readonly string[]
-): string | undefined {
-  if (!referencedPeerAgentIds || referencedPeerAgentIds.length === 0) return undefined;
-  const lines: string[] = [];
-  for (const agentId of referencedPeerAgentIds) {
-    for (const host of store.snapshot.hostDevices) {
-      const cache = store.snapshot.hostWorkspaces[host.deviceId];
-      if (!cache) continue;
-      for (const proj of cache.projects) {
-        const match = (cache.agentsByProject[proj.projectId] ?? []).find((a) => a.agentId === agentId);
-        if (match) {
-          lines.push(`- @${match.displayName} (${match.engineType} · ${proj.name} on ${host.name}): ${match.lifecycleState}`);
-        }
-      }
-    }
-  }
-  if (lines.length === 0) return undefined;
-  return `<referenced_peer_agents_readonly>\nUser referenced peer agents (read-only context):\n${lines.join('\n')}\n</referenced_peer_agents_readonly>`;
 }
 
 export async function sendStorePocketDirectPrompt(
@@ -124,6 +101,14 @@ export async function sendStorePocketDirectPrompt(
   if (store.activeDirectAbortController) {
     store.activeDirectAbortController.abort();
     store.activeDirectAbortController = null;
+    // Mark any prior streaming message finalized immediately so aborted steer runs never spin endlessly.
+    store.updateStandaloneSession(session.sessionId, (s) => ({
+      ...s,
+      messages: s.messages.map((m) =>
+        m.streaming ? { ...m, streaming: false, completedAt: store.nowFn() } : m
+      ),
+      updatedAt: store.nowFn()
+    }));
   }
 
   const handoffResult = preparePocketDirectHandoff({
@@ -139,16 +124,21 @@ export async function sendStorePocketDirectPrompt(
   const cleanedUserPrompt = isPlanSlash ? prompt.replace(/^\/plan\s*/i, '').trim() || prompt : prompt;
   const projectScopeId = session.boundProjectId ?? GENERAL_WORKSPACE_PROJECT_ID;
 
+  const latestSessionAfterAbort =
+    store.snapshot.standaloneSessions.find((s) => s.sessionId === resolvedId) ?? session;
   const userMsg: MobileChatMessage = {
     id: generateShortId('umsg'),
     projectId: projectScopeId,
     agentId: session.sessionId,
     runId,
     role: 'user',
-    turn: nextTurn,
+    turn: latestSessionAfterAbort.messages.length + 1,
     text: prompt,
     ...(options?.attachments ? { attachments: [...options.attachments] } : {}),
     ...(options?.fileAttachments ? { fileAttachments: [...options.fileAttachments] } : {}),
+    ...(options?.referencedPeers && options.referencedPeers.length > 0
+      ? { referencedPeers: [...options.referencedPeers] }
+      : {}),
     modelId: modelSpec.modelId,
     originEngineType: 'direct',
     originModelId: modelSpec.modelId,
@@ -179,13 +169,15 @@ export async function sendStorePocketDirectPrompt(
   };
 
   const nextTitle =
-    session.messages.length === 0 && cleanedUserPrompt ? cleanedUserPrompt.slice(0, 40) : session.title;
+    latestSessionAfterAbort.messages.length === 0 && cleanedUserPrompt
+      ? cleanedUserPrompt.slice(0, 40)
+      : latestSessionAfterAbort.title;
 
   const updatedSessionAfterUser: StandaloneMobileSession = {
-    ...session,
+    ...latestSessionAfterAbort,
     title: nextTitle,
     executionMode: 'pocket-direct',
-    messages: [...session.messages, userMsg, assistantPlaceholder],
+    messages: [...latestSessionAfterAbort.messages, userMsg, assistantPlaceholder],
     updatedAt: userTs
   };
 
@@ -200,35 +192,17 @@ export async function sendStorePocketDirectPrompt(
     payload: store.buildConversationMetaPayload(updatedSessionAfterUser, userTs),
     calibratedTsMs: userTs
   });
-  const attachmentsMeta = [
-    ...(options?.attachments ?? []).map((img, i) => ({
-      id: img.id ?? `img_${i}`,
-      ...(img.fileName ? { fileName: img.fileName } : {}),
-      mimeType: img.mimeType
-    })),
-    ...(options?.fileAttachments ?? []).map((f) => ({
-      id: f.id,
-      fileName: f.fileName,
-      ...(f.mimeType ? { mimeType: f.mimeType } : {})
-    }))
-  ];
   store.enqueueConversationEvent({
     eventId: userMsg.id,
     conversationId: session.sessionId,
     eventType: 'message.user',
     calibratedTsMs: userTs,
-    payload: {
-      messageId: userMsg.id,
+    payload: serializeMobileMessageForSync({
+      msg: userMsg,
       conversationId: session.sessionId,
-      role: 'user',
-      text: prompt,
-      modelId: modelSpec.modelId,
-      originEngineType: 'direct',
-      originModelId: modelSpec.modelId,
-      calibratedTsMs: userTs,
-      sourceDeviceId: store.snapshot.deviceId,
-      ...(attachmentsMeta.length > 0 ? { attachmentsMeta } : {})
-    } satisfies SyncedConversationMessagePayload
+      deviceId: store.snapshot.deviceId,
+      originEngineTypeFallback: 'direct'
+    })
   });
 
   const abortController = new AbortController();
@@ -374,24 +348,41 @@ export async function sendStorePocketDirectPrompt(
           });
         }
       }
+      const finalizedAssistant = latestSession?.messages.find((m) => m.id === assistantMsgId);
       store.enqueueConversationEvent({
         eventId: assistantMsgId,
         conversationId: session.sessionId,
         eventType: 'message.assistant_result',
         calibratedTsMs: doneCalibratedTs,
-        payload: {
-          messageId: assistantMsgId,
-          conversationId: session.sessionId,
-          role: 'assistant',
-          text: accText,
-          modelId: modelSpec.modelId,
-          originEngineType: 'direct',
-          originModelId: modelSpec.modelId,
-          ...(handoffResult.handoffSummary ? { handoffSummary: handoffResult.handoffSummary } : {}),
-          calibratedTsMs: doneCalibratedTs,
-          sourceDeviceId: store.snapshot.deviceId
-        } satisfies SyncedConversationMessagePayload
+        payload: finalizedAssistant
+          ? serializeMobileMessageForSync({
+              msg: finalizedAssistant,
+              conversationId: session.sessionId,
+              deviceId: store.snapshot.deviceId,
+              originEngineTypeFallback: 'direct'
+            })
+          : {
+              messageId: assistantMsgId,
+              conversationId: session.sessionId,
+              role: 'assistant',
+              text: accText,
+              modelId: modelSpec.modelId,
+              originEngineType: 'direct',
+              originModelId: modelSpec.modelId,
+              ...(handoffResult.handoffSummary ? { handoffSummary: handoffResult.handoffSummary } : {}),
+              calibratedTsMs: doneCalibratedTs,
+              sourceDeviceId: store.snapshot.deviceId
+            }
       });
+    } else if (!store.deletedConversationIds.has(session.sessionId)) {
+      store.updateStandaloneSession(session.sessionId, (s) => ({
+        ...s,
+        messages: s.messages.map((m) =>
+          m.id === assistantMsgId && m.streaming
+            ? { ...m, streaming: false, completedAt: store.nowFn() }
+            : m
+        )
+      }));
     }
   } catch (err) {
     if (abortController.signal.aborted || store.deletedConversationIds.has(session.sessionId)) return;

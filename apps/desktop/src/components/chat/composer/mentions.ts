@@ -1,5 +1,7 @@
 import type {
+  AgentEngineType,
   AgentInstanceSummary,
+  PeerCollabCapability,
   ProjectWorkspace,
   WorkspaceTreeEntry
 } from '@fugue/protocol';
@@ -15,6 +17,11 @@ export type UnifiedMentionCandidate =
   | {
       kind: 'agent';
       id: string;
+      agentId: string;
+      engineType: AgentEngineType;
+      projectId?: string;
+      lifecycleState?: string;
+      peerCollabCapability?: PeerCollabCapability;
       label: string;
       insertText: string;
       subtitle?: string;
@@ -46,7 +53,7 @@ export function flattenWorkspaceTreeEntries(
       if (out.length >= maxEntries) {
         return;
       }
-      const cleanPath = node.path.replace(/^[./\\]+/, '').trim();
+      const cleanPath = node.path.replace(/\\/g, '/').replace(/^[./]+/, '').trim();
       if (cleanPath) {
         const lastSlash = cleanPath.lastIndexOf('/');
         const name = lastSlash >= 0 ? cleanPath.slice(lastSlash + 1) : node.name || cleanPath;
@@ -150,6 +157,13 @@ export function buildUnifiedMentionCandidates(params: {
     out.push({
       kind: 'agent',
       id: `agent:${agent.agentId}`,
+      agentId: agent.agentId,
+      engineType: agent.engineType,
+      ...(agent.projectId ? { projectId: agent.projectId } : {}),
+      lifecycleState: agent.lifecycleState,
+      ...(agent.peerCollabCapability !== undefined
+        ? { peerCollabCapability: agent.peerCollabCapability }
+        : {}),
       label: agent.displayName,
       insertText: agent.displayName,
       subtitle: projectMap.get(agent.projectId) ?? agent.modelId

@@ -85,26 +85,42 @@ export function createFileSystemDocumentStore(): MobileDocumentStore {
       const root = resolveRootUri();
       if (!root) return { conversationDocCount: 0, totalBytes: 0 };
       try {
+        let totalBytes = 0;
+        let conversationDocCount = 0;
+
         const convRoot = `${root}conversations/`;
         const rootInfo = await FileSystem.getInfoAsync(convRoot);
-        if (!rootInfo.exists || !rootInfo.isDirectory) {
-          return { conversationDocCount: 0, totalBytes: 0 };
+        if (rootInfo.exists && rootInfo.isDirectory) {
+          const segments = await FileSystem.readDirectoryAsync(convRoot);
+          conversationDocCount = segments.length;
+          for (const seg of segments) {
+            const dirUri = `${convRoot}${seg}/`;
+            const files = await FileSystem.readDirectoryAsync(dirUri).catch(() => [] as string[]);
+            const infos = await Promise.all(
+              files.map((f) => FileSystem.getInfoAsync(`${dirUri}${f}`).catch(() => null))
+            );
+            for (const info of infos) {
+              if (info && info.exists && !info.isDirectory && typeof info.size === 'number') {
+                totalBytes += info.size;
+              }
+            }
+          }
         }
-        const segments = await FileSystem.readDirectoryAsync(convRoot);
-        let totalBytes = 0;
-        for (const seg of segments) {
-          const dirUri = `${convRoot}${seg}/`;
-          const files = await FileSystem.readDirectoryAsync(dirUri).catch(() => [] as string[]);
-          const infos = await Promise.all(
-            files.map((f) => FileSystem.getInfoAsync(`${dirUri}${f}`).catch(() => null))
+
+        const indexRoot = `${root}index/`;
+        const indexInfo = await FileSystem.getInfoAsync(indexRoot);
+        if (indexInfo.exists && indexInfo.isDirectory) {
+          const idxFiles = await FileSystem.readDirectoryAsync(indexRoot).catch(() => [] as string[]);
+          const idxInfos = await Promise.all(
+            idxFiles.map((f) => FileSystem.getInfoAsync(`${indexRoot}${f}`).catch(() => null))
           );
-          for (const info of infos) {
+          for (const info of idxInfos) {
             if (info && info.exists && !info.isDirectory && typeof info.size === 'number') {
               totalBytes += info.size;
             }
           }
         }
-        return { conversationDocCount: segments.length, totalBytes };
+        return { conversationDocCount, totalBytes };
       } catch {
         return { conversationDocCount: 0, totalBytes: 0 };
       }
