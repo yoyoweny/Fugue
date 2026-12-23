@@ -1,6 +1,21 @@
 export { getEnabledAuthProviders, loadCloudConfigFromEnv, normalizePrivateKeyPem } from './config.js';
 export { createDefaultEmailSender } from './email-sender.js';
 export {
+  acceptsGzipEncoding,
+  HTTP_GZIP_THRESHOLD_BYTES
+} from './http-compression.js';
+export {
+  type CloudStorageStats,
+  type CompactSyncEventsOptions,
+  type CompactSyncEventsResult
+} from './store/sync-compaction.js';
+export {
+  deflateWsPayload,
+  inflateWsPayload,
+  negotiatePermessageDeflate,
+  WS_DEFLATE_THRESHOLD_BYTES
+} from './ws/permessage-deflate.js';
+export {
   decodeJwtHeader,
   fromBase64Url,
   generateOpaqueToken,

@@ -19,6 +19,15 @@ import type {
 import { DevicesRepo } from './store/devices-repo.js';
 import { initCloudSchema, pruneExpiredAuthData } from './store/schema.js';
 import type { SqliteContext } from './store/sqlite-helpers.js';
+import {
+  compactAllUsersSyncEventsInStore,
+  compactUserSyncEventsInStore,
+  readPragmaInt,
+  readSqliteStorageStats,
+  type CloudStorageStats,
+  type CompactSyncEventsOptions,
+  type CompactSyncEventsResult
+} from './store/sync-compaction.js';
 import { SyncRepo } from './store/sync-repo.js';
 import { TokensRepo } from './store/tokens-repo.js';
 import { UsersRepo } from './store/users-repo.js';
@@ -38,6 +47,7 @@ import type {
 
 export class SqliteCloudStore implements CloudStore, SqliteContext {
   readonly db: DatabaseSync;
+  private readonly dbPath: string;
   private txDepth = 0;
   private closed = false;
 
@@ -50,9 +60,13 @@ export class SqliteCloudStore implements CloudStore, SqliteContext {
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
+    this.dbPath = dbPath;
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
+    if (readPragmaInt(this.db, 'page_count', 'page_count') === 0) {
+      this.db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
+    }
     if (dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;');
     }
@@ -114,6 +128,23 @@ export class SqliteCloudStore implements CloudStore, SqliteContext {
       return 0;
     }
     return this.withTransaction(() => pruneExpiredAuthData(this.db, now));
+  }
+
+  compactUserSyncEvents(
+    userId: string,
+    options: CompactSyncEventsOptions = {}
+  ): CompactSyncEventsResult {
+    return compactUserSyncEventsInStore(this, userId, options);
+  }
+
+  compactAllUsersSyncEvents(
+    options: CompactSyncEventsOptions = {}
+  ): CompactSyncEventsResult[] {
+    return compactAllUsersSyncEventsInStore(this, options);
+  }
+
+  getStorageStats(): CloudStorageStats {
+    return readSqliteStorageStats(this.db, this.dbPath);
   }
 
   getUserById(userId: string): CloudUserProfile | null {

@@ -1,12 +1,21 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
+  buildWsUpgradeResponse,
   computeWebSocketAcceptKey,
   encodeWebSocketFrame,
+  rejectUpgrade,
   tryDecodeWebSocketFrame
 } from './ws/frame-codec.js';
+import {
+  deflateWsPayload,
+  inflateWsPayload,
+  negotiatePermessageDeflate,
+  WS_DEFLATE_THRESHOLD_BYTES,
+  WsInflateLimitError
+} from './ws/permessage-deflate.js';
 
-export { computeWebSocketAcceptKey, encodeWebSocketFrame };
+export { computeWebSocketAcceptKey, encodeWebSocketFrame, rejectUpgrade };
 
 export type WsMessageHandler = (data: string | Buffer, isBinary: boolean) => void;
 export type WsCloseHandler = (code: number, reason: string) => void;
@@ -17,8 +26,11 @@ export class NativeWebSocket {
   private readonly socket: Duplex;
   private readonly maxPayloadBytes: number;
   private readonly requireClientMask: boolean;
+  private readonly permessageDeflate: boolean;
+  private readonly compressionThresholdBytes: number;
   private buffer: Buffer = Buffer.alloc(0);
   private fragmentOpcode: number | null = null;
+  private fragmentCompressed = false;
   private fragmentChunks: Buffer[] = [];
   private fragmentTotalBytes = 0;
   private closeSent = false;
@@ -35,11 +47,16 @@ export class NativeWebSocket {
       maxPayloadBytes?: number;
       requireClientMask?: boolean;
       initialHead?: Buffer;
+      permessageDeflate?: boolean;
+      compressionThresholdBytes?: number;
     } = {}
   ) {
     this.socket = socket;
     this.maxPayloadBytes = options.maxPayloadBytes ?? 8 * 1024 * 1024;
     this.requireClientMask = options.requireClientMask ?? true;
+    this.permessageDeflate = options.permessageDeflate ?? false;
+    this.compressionThresholdBytes =
+      options.compressionThresholdBytes ?? WS_DEFLATE_THRESHOLD_BYTES;
 
     if (options.initialHead && options.initialHead.length > 0) {
       this.buffer = Buffer.from(options.initialHead);
@@ -80,6 +97,10 @@ export class NativeWebSocket {
     return !this.closed && !this.closeSent && !this.socket.destroyed;
   }
 
+  get isCompressed(): boolean {
+    return this.permessageDeflate;
+  }
+
   onMessage(handler: WsMessageHandler): () => void {
     this.messageHandlers.add(handler);
     return () => {
@@ -112,7 +133,18 @@ export class NativeWebSocket {
     if (!this.isOpen) {
       return false;
     }
-    const frame = encodeWebSocketFrame(0x1, Buffer.from(text, 'utf8'), {
+    const raw = Buffer.from(text, 'utf8');
+    let payload: Buffer = raw;
+    let rsv1 = false;
+    if (this.permessageDeflate && raw.length > this.compressionThresholdBytes) {
+      const deflated = deflateWsPayload(raw);
+      if (deflated && deflated.length < raw.length) {
+        payload = deflated;
+        rsv1 = true;
+      }
+    }
+    const frame = encodeWebSocketFrame(0x1, payload, {
+      rsv1,
       mask: !this.requireClientMask
     });
     return this.writeRaw(frame);
@@ -231,7 +263,8 @@ export class NativeWebSocket {
     while (!this.closed && this.buffer.length >= 2) {
       const decoded = tryDecodeWebSocketFrame(this.buffer, {
         maxPayloadBytes: this.maxPayloadBytes,
-        requireClientMask: this.requireClientMask
+        requireClientMask: this.requireClientMask,
+        allowRsv1: this.permessageDeflate
       });
       if (decoded.status === 'incomplete') {
         return;
@@ -241,7 +274,7 @@ export class NativeWebSocket {
         return;
       }
 
-      const { fin, opcode, payload, consumedBytes } = decoded.frame;
+      const { fin, rsv1, opcode, payload, consumedBytes } = decoded.frame;
       this.buffer = this.buffer.subarray(consumedBytes);
 
       if (opcode >= 0x8) {
@@ -257,9 +290,12 @@ export class NativeWebSocket {
           return;
         }
         if (fin) {
-          this.emitDataMessage(opcode, payload);
+          if (!this.deliverMaybeCompressedMessage(opcode, payload, rsv1)) {
+            return;
+          }
         } else {
           this.fragmentOpcode = opcode;
+          this.fragmentCompressed = rsv1;
           this.fragmentChunks = [payload];
           this.fragmentTotalBytes = payload.length;
         }
@@ -279,11 +315,15 @@ export class NativeWebSocket {
         this.fragmentChunks.push(payload);
         if (fin) {
           const mergedOpcode = this.fragmentOpcode;
+          const compressed = this.fragmentCompressed;
           const fullPayload = Buffer.concat(this.fragmentChunks);
           this.fragmentOpcode = null;
+          this.fragmentCompressed = false;
           this.fragmentChunks = [];
           this.fragmentTotalBytes = 0;
-          this.emitDataMessage(mergedOpcode, fullPayload);
+          if (!this.deliverMaybeCompressedMessage(mergedOpcode, fullPayload, compressed)) {
+            return;
+          }
         }
         continue;
       }
@@ -291,6 +331,25 @@ export class NativeWebSocket {
       this.failProtocol(1002, `Unsupported opcode ${opcode}`);
       return;
     }
+  }
+
+  private deliverMaybeCompressedMessage(
+    opcode: number,
+    payload: Buffer,
+    compressed: boolean
+  ): boolean {
+    let resolvedPayload = payload;
+    if (compressed) {
+      try {
+        resolvedPayload = inflateWsPayload(payload, this.maxPayloadBytes);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Compressed WebSocket payload failed';
+        this.failProtocol(err instanceof WsInflateLimitError ? 1009 : 1002, msg);
+        return false;
+      }
+    }
+    this.emitDataMessage(opcode, resolvedPayload);
+    return true;
   }
 
   private emitDataMessage(opcode: number, payload: Buffer): void {
@@ -302,53 +361,31 @@ export class NativeWebSocket {
   }
 }
 
-export function rejectUpgrade(
-  socket: Duplex,
-  statusCode: number,
-  reason: string
-): void {
-  if (!socket.destroyed) {
-    socket.write(
-      `HTTP/1.1 ${statusCode} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`
-    );
-    socket.destroy();
-  }
-}
-
 export function upgradeToWebSocket(
   req: IncomingMessage,
   socket: Duplex,
   head: Buffer,
-  options: { maxPayloadBytes?: number } = {}
+  options: { maxPayloadBytes?: number; enablePermessageDeflate?: boolean; compressionThresholdBytes?: number } = {}
 ): NativeWebSocket | null {
   const upgradeHeader = req.headers.upgrade?.toLowerCase();
   const wsKey = req.headers['sec-websocket-key'];
   const wsVersion = req.headers['sec-websocket-version'];
-
-  if (
-    upgradeHeader !== 'websocket' ||
-    typeof wsKey !== 'string' ||
-    wsKey.trim().length === 0 ||
-    wsVersion !== '13'
-  ) {
+  if (upgradeHeader !== 'websocket' || typeof wsKey !== 'string' || !wsKey.trim() || wsVersion !== '13') {
     rejectUpgrade(socket, 400, 'Bad Request');
     return null;
   }
 
-  const acceptKey = computeWebSocketAcceptKey(wsKey);
-  socket.write(
-    [
-      'HTTP/1.1 101 Switching Protocols',
-      'Upgrade: websocket',
-      'Connection: Upgrade',
-      `Sec-WebSocket-Accept: ${acceptKey}`,
-      '\r\n'
-    ].join('\r\n')
-  );
+  const deflate =
+    options.enablePermessageDeflate === false
+      ? { enabled: false }
+      : negotiatePermessageDeflate(req.headers['sec-websocket-extensions']);
+  socket.write(buildWsUpgradeResponse(computeWebSocketAcceptKey(wsKey), deflate.responseHeader));
 
   return new NativeWebSocket(socket, {
-    ...(options.maxPayloadBytes !== undefined
-      ? { maxPayloadBytes: options.maxPayloadBytes }
+    ...(options.maxPayloadBytes !== undefined ? { maxPayloadBytes: options.maxPayloadBytes } : {}),
+    permessageDeflate: deflate.enabled,
+    ...(options.compressionThresholdBytes !== undefined
+      ? { compressionThresholdBytes: options.compressionThresholdBytes }
       : {}),
     requireClientMask: true,
     initialHead: head

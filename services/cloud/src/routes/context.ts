@@ -6,6 +6,7 @@ import type {
   CloudUserProfile
 } from '@fugue/protocol';
 import { sha256Hex, signAccessToken, verifyAccessToken } from '../jwt-tokens.js';
+import { maybeCompressJsonResponse, readHttpBodyWithCompression } from '../http-compression.js';
 import type { CloudRelayHub } from '../relay-hub.js';
 import {
   CloudHttpError,
@@ -213,7 +214,9 @@ export class CloudRouteContext {
     res.statusCode = statusCode;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
-    res.end(JSON.stringify(body));
+    const encoded = Buffer.from(JSON.stringify(body), 'utf8');
+    const payload = maybeCompressJsonResponse(req, res, encoded);
+    res.end(payload);
   }
 
   sendHtml(req: IncomingMessage, res: ServerResponse, statusCode: number, html: string): void {
@@ -226,21 +229,7 @@ export class CloudRouteContext {
   }
 
   async readRawBody(req: IncomingMessage): Promise<string> {
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    for await (const chunk of req) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      totalBytes += buf.length;
-      if (totalBytes > this.config.maxJsonBodyBytes) {
-        throw new CloudHttpError(
-          413,
-          'payload_too_large',
-          'Request body exceeds maximum allowed size'
-        );
-      }
-      chunks.push(buf);
-    }
-    return Buffer.concat(chunks).toString('utf8');
+    return readHttpBodyWithCompression(req, this.config.maxJsonBodyBytes);
   }
 
   async readJsonBody<T = Record<string, unknown>>(

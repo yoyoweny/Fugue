@@ -18,6 +18,11 @@ import type {
   E2eeEncryptedEnvelope,
   EventEnvelope
 } from '@fugue/protocol';
+import type {
+  CloudStorageStats,
+  CompactSyncEventsOptions,
+  CompactSyncEventsResult
+} from './store/sync-compaction.js';
 
 export type OAuthProvider = Exclude<CloudAuthProvider, 'email'>;
 
@@ -311,6 +316,9 @@ export interface CloudStore {
 
   ping?(): boolean;
   pruneExpired?(now: number): number;
+  compactUserSyncEvents?(userId: string, options?: CompactSyncEventsOptions): CompactSyncEventsResult;
+  compactAllUsersSyncEvents?(options?: CompactSyncEventsOptions): CompactSyncEventsResult[];
+  getStorageStats?(): CloudStorageStats;
   close(): void;
 }
 

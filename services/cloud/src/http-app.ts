@@ -125,11 +125,13 @@ export async function handleCloudHttpRequest(
 
   try {
     if (method === 'GET' && (path === '/healthz' || path === '/v1/health')) {
+      const storageStats = ctx.store.getStorageStats?.();
       ctx.sendJson(req, res, 200, {
         ok: true,
         service: '@fugue/cloud',
         version: '0.8.4',
-        providers: getEnabledAuthProviders(ctx.config)
+        providers: getEnabledAuthProviders(ctx.config),
+        ...(storageStats ? { storageBytes: storageStats.storageBytes } : {})
       });
       return;
     }
@@ -137,12 +139,14 @@ export async function handleCloudHttpRequest(
     if (method === 'GET' && path === '/readyz') {
       const dbOk = ctx.store.ping ? ctx.store.ping() : true;
       const stats = ctx.relayHub.getStats();
+      const storageStats = ctx.store.getStorageStats?.();
       ctx.sendJson(req, res, dbOk ? 200 : 503, {
         ok: dbOk,
         service: '@fugue/cloud',
         version: '0.8.4',
         db: dbOk ? 'ok' : 'unavailable',
-        relay: stats
+        relay: stats,
+        ...(storageStats ? { storageBytes: storageStats.storageBytes } : {})
       });
       return;
     }
@@ -276,6 +280,9 @@ export async function handleCloudHttpRequest(
     });
   } catch (err) {
     if (err instanceof CloudHttpError) {
+      if (err.statusCode === 413 && !res.headersSent && !res.destroyed) {
+        res.setHeader('Connection', 'close');
+      }
       ctx.sendJson(req, res, err.statusCode, {
         error: err.code,
         message: err.message,

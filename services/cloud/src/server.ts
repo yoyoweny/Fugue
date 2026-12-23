@@ -158,10 +158,16 @@ export class FugueCloudServer {
     });
 
     this.pruneTimer = setInterval(() => {
+      const now = Date.now();
       try {
-        this.store.pruneExpired?.(Date.now());
+        this.store.pruneExpired?.(now);
+        this.store.compactAllUsersSyncEvents?.({
+          now,
+          minEventsThreshold: 500,
+          incrementalVacuumPages: 200
+        });
       } catch {
-        // Ignore opportunistic pruning errors if store is shutting down.
+        // Ignore opportunistic pruning/compaction errors if store is shutting down.
       }
     }, 15 * 60 * 1000);
     this.pruneTimer.unref();
