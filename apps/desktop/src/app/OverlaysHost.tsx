@@ -114,6 +114,7 @@ export function OverlaysHost({
     store,
     (s: WorkbenchState) => ({
       agents: s.agents,
+      acpAgents: s.acpAgents,
       newChatDraft: s.newChatDraft,
       themePreference: s.themePreference,
       kbCollections: s.kbCollections,
@@ -144,6 +145,7 @@ export function OverlaysHost({
         projects={realProjects}
         agents={overlaySlice.agents}
         activeAgent={activeAgent ?? null}
+        acpAgents={overlaySlice.acpAgents}
         enabledModels={enabledModels}
         workspaceTree={overlaySlice.workspaceTree}
         themePreference={overlaySlice.themePreference}
@@ -152,6 +154,10 @@ export function OverlaysHost({
           store.searchSessionMessages({ query, includeArchived: true, limit: 10 })
         }
         onSelectAgent={onSelectAgent}
+        onInsertPeerChip={(peerAgentId) => {
+          const targetId = activeAgent?.agentId ?? '__draft__';
+          store.insertComposerChip(targetId, { peerAgentId });
+        }}
         onSelectProject={onSelectProject}
         onOpenFile={(filePath) => {
           if (activeAgent) {
@@ -162,12 +168,16 @@ export function OverlaysHost({
             });
           }
         }}
-        onSwitchModel={(modelId) => {
+        onAttachFileChip={(filePath) => {
+          const targetId = activeAgent?.agentId ?? '__draft__';
+          store.insertComposerChip(targetId, { workspaceFilePath: filePath });
+        }}
+        onSwitchModel={(modelId, engineType = 'native') => {
           if (overlaySlice.newChatDraft) {
-            store.setDraftModel('native', modelId);
+            store.setDraftModel(engineType, modelId);
           } else if (activeAgent) {
             void store.updateAgentConfig(activeAgent.agentId, {
-              engineType: 'native',
+              engineType,
               modelId
             });
           }

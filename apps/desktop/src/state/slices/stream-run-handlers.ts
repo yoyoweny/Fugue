@@ -10,6 +10,7 @@ import { omitRecordKey, ownRecordGet, setOwnRecordValue, withOwnRecordValue } fr
 import type { ChatTurnMessage, InspectorTurnTelemetry } from '../workbench-types';
 import { deriveAcpHealthMap } from './acp-slice';
 import type { WorkbenchStoreContext } from './context';
+import { drainNextQueuedFollowup } from './quiet-power-ops';
 import { GENERAL_PROJECT_ID, LONG_RUN_NOTIFICATION_THRESHOLD_MS } from './types';
 
 export function handleRunAndTurnEnvelope(
@@ -55,7 +56,8 @@ export function handleRunAndTurnEnvelope(
             runId: envelope.runId,
             turn: payload.turn,
             ...(incomingAttachments ? { attachments: incomingAttachments } : {}),
-            ...(incomingFileAttachments ? { fileAttachments: incomingFileAttachments } : {})
+            ...(incomingFileAttachments ? { fileAttachments: incomingFileAttachments } : {}),
+            ...(payload.peerOrigin ? { peerOrigin: payload.peerOrigin } : {})
           };
           return { ...prev, messages: nextMessages };
         }
@@ -78,7 +80,8 @@ export function handleRunAndTurnEnvelope(
             id: payload.messageId,
             turn: payload.turn,
             ...(incomingAttachments ? { attachments: incomingAttachments } : {}),
-            ...(incomingFileAttachments ? { fileAttachments: incomingFileAttachments } : {})
+            ...(incomingFileAttachments ? { fileAttachments: incomingFileAttachments } : {}),
+            ...(payload.peerOrigin ? { peerOrigin: payload.peerOrigin } : {})
           };
           return { ...prev, messages: nextMessages };
         }
@@ -94,6 +97,7 @@ export function handleRunAndTurnEnvelope(
           text: payload.text,
           ...(incomingAttachments ? { attachments: incomingAttachments } : {}),
           ...(incomingFileAttachments ? { fileAttachments: incomingFileAttachments } : {}),
+          ...(payload.peerOrigin ? { peerOrigin: payload.peerOrigin } : {}),
           createdAt: envelope.timestamp
         };
         return {
@@ -292,6 +296,7 @@ export function handleRunAndTurnEnvelope(
       if (payload.status === 'completed' && !ctx.isStaleHistoricalEnvelope(envelope, prevLastSeenSeq)) {
         // Hydrate persisted originEngineType / handoffSummary & live ACP handleState (models/configOptions)
         void ctx.hydrateAgentHistory(envelope.projectId, envelope.agentId).catch(() => undefined);
+        void drainNextQueuedFollowup(ctx, envelope.agentId).catch(() => undefined);
         if (agentForTelemetry && agentForTelemetry.engineType !== 'native') {
           const liveClient = ctx.getClient();
           if (liveClient && ctx.getState().connectionMode === 'live') {

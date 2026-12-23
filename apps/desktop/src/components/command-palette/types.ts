@@ -1,4 +1,6 @@
 import type {
+  AcpAgentDescriptor,
+  AgentEngineType,
   AgentInstanceSummary,
   ProjectWorkspace,
   ProviderModelConfigItem,
@@ -32,6 +34,7 @@ export type CommandPaletteItem =
       subtitle?: string;
       archived?: boolean;
       agentId: string;
+      engineType?: AgentEngineType;
     }
   | {
       id: string;
@@ -61,6 +64,8 @@ export type CommandPaletteItem =
       title: string;
       subtitle?: string;
       modelId: string;
+      engineType: AgentEngineType;
+      brandKey?: string;
     }
   | {
       id: string;
@@ -81,6 +86,7 @@ export interface BuildCommandPaletteItemsInput {
   projects: readonly ProjectWorkspace[];
   agents: readonly AgentInstanceSummary[];
   activeAgent: AgentInstanceSummary | null;
+  acpAgents?: readonly AcpAgentDescriptor[];
   enabledModels: readonly ProviderModelConfigItem[];
   workspaceTree?: readonly WorkspaceTreeEntry[];
   themePreference: ThemePreference;
@@ -93,15 +99,18 @@ export interface CommandPaletteProps {
   projects: readonly ProjectWorkspace[];
   agents: readonly AgentInstanceSummary[];
   activeAgent: AgentInstanceSummary | null;
+  acpAgents?: readonly AcpAgentDescriptor[];
   enabledModels: readonly ProviderModelConfigItem[];
   workspaceTree?: readonly WorkspaceTreeEntry[];
   themePreference: ThemePreference;
   onClose: () => void;
   onSearchMessages: (query: string) => Promise<SessionSearchHit[]>;
   onSelectAgent: (agentId: string) => void;
+  onInsertPeerChip?: (agentId: string) => void;
   onSelectProject: (projectId: string) => void;
   onOpenFile: (filePath: string) => void;
-  onSwitchModel: (modelId: string) => void;
+  onAttachFileChip?: (filePath: string) => void;
+  onSwitchModel: (modelId: string, engineType?: AgentEngineType) => void;
   onNewChat: () => void;
   onToggleTheme: () => void;
   onCheckUpdates: () => void;

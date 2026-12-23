@@ -24,6 +24,7 @@ export async function submitDraftPrompt(
   options?: {
     attachments?: readonly ChatImageAttachment[];
     fileAttachments?: readonly ChatFileAttachment[];
+    referencedPeerAgentIds?: readonly string[];
   }
 ): Promise<void> {
   if (ctx.isDisposed()) {
@@ -32,6 +33,10 @@ export async function submitDraftPrompt(
   const prompt = text.trim();
   const clonedAttachments = cloneAttachments(options?.attachments);
   const clonedFileAttachments = cloneFileAttachments(options?.fileAttachments);
+  const referencedPeerAgentIds =
+    options?.referencedPeerAgentIds && options.referencedPeerAgentIds.length > 0
+      ? [...options.referencedPeerAgentIds]
+      : undefined;
   if (
     !prompt &&
     (!clonedAttachments || clonedAttachments.length === 0) &&
@@ -43,7 +48,8 @@ export async function submitDraftPrompt(
   if (!draft) {
     await ctx.sendPrompt(prompt, {
       ...(clonedAttachments ? { attachments: clonedAttachments } : {}),
-      ...(clonedFileAttachments ? { fileAttachments: clonedFileAttachments } : {})
+      ...(clonedFileAttachments ? { fileAttachments: clonedFileAttachments } : {}),
+      ...(referencedPeerAgentIds ? { referencedPeerAgentIds } : {})
     });
     return;
   }
@@ -281,6 +287,7 @@ export async function submitDraftPrompt(
     projectId: created.projectId,
     swarmMode: draftSnapshot.swarmMode,
     ...(clonedAttachments ? { attachments: clonedAttachments } : {}),
-    ...(clonedFileAttachments ? { fileAttachments: clonedFileAttachments } : {})
+    ...(clonedFileAttachments ? { fileAttachments: clonedFileAttachments } : {}),
+    ...(referencedPeerAgentIds ? { referencedPeerAgentIds } : {})
   });
 }

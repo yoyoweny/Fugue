@@ -42,6 +42,7 @@
     --accent-contrast: #FFFCF8;
     --accent-soft: rgba(178, 82, 43, 0.095);
     --accent-soft-hover: rgba(178, 82, 43, 0.16);
+    --accent-border: rgba(178, 82, 43, 0.24);
     --accent-selection: rgba(178, 82, 43, 0.18);
     --accent-focus-ring: rgba(178, 82, 43, 0.40);
 
@@ -123,6 +124,7 @@
       --accent-contrast: #16110E;
       --accent-soft: rgba(223, 142, 98, 0.13);
       --accent-soft-hover: rgba(223, 142, 98, 0.20);
+      --accent-border: rgba(223, 142, 98, 0.28);
       --accent-selection: rgba(223, 142, 98, 0.24);
       --accent-focus-ring: rgba(212, 132, 90, 0.48);
 
@@ -192,6 +194,7 @@
     --accent-contrast: #16110E;
     --accent-soft: rgba(223, 142, 98, 0.13);
     --accent-soft-hover: rgba(223, 142, 98, 0.20);
+    --accent-border: rgba(223, 142, 98, 0.28);
     --accent-selection: rgba(223, 142, 98, 0.24);
     --accent-focus-ring: rgba(212, 132, 90, 0.48);
 
@@ -884,6 +887,28 @@
 
 .md-prose-compact .md-code-block {
   background: var(--surface-canvas);
+}
+
+/* Quiet Power micro-interaction entrance (160ms fade + 2px lift, respects reduced motion) */
+@keyframes fg-quiet-enter-kf {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.fg-quiet-enter {
+  animation: fg-quiet-enter-kf 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fg-quiet-enter {
+    animation: none;
+  }
 }
 
 /* Custom scrollbar fallback */

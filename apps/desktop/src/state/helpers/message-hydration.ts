@@ -154,6 +154,8 @@ export function persistedItemsToChatMessages(items: readonly PersistedChatItem[]
       ...(item.modelId !== undefined ? { modelId: item.modelId } : {}),
       ...(item.originEngineType !== undefined ? { originEngineType: item.originEngineType } : {}),
       ...(item.handoffSummary !== undefined ? { handoffSummary: item.handoffSummary } : {}),
+      ...(item.peerHandoff !== undefined ? { peerHandoff: item.peerHandoff } : {}),
+      ...(item.peerOrigin !== undefined ? { peerOrigin: item.peerOrigin } : {}),
       role: item.role,
       ...(item.kind !== undefined ? { kind: item.kind } : {}),
       turn: item.turn,
@@ -242,6 +244,9 @@ export function persistedItemsToChatMessages(items: readonly PersistedChatItem[]
           : {}),
         ...(prevBubble.handoffSummary ?? base.handoffSummary
           ? { handoffSummary: prevBubble.handoffSummary ?? base.handoffSummary }
+          : {}),
+        ...(base.peerHandoff ?? prevBubble.peerHandoff
+          ? { peerHandoff: base.peerHandoff ?? prevBubble.peerHandoff }
           : {}),
         ...(mergedThinking !== undefined ? { thinking: mergedThinking } : {}),
         text: base.text,

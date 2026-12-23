@@ -12,7 +12,10 @@ import {
   type WorkspaceWritePolicy
 } from '@fugue/protocol';
 import type { CloudConnector } from '../cloud-connector.js';
-import { OrchestratorValidationError } from '../orchestrator.js';
+import {
+  OrchestratorValidationError,
+  type LocalWorkspaceOrchestrator
+} from '../orchestrator.js';
 import type { AdaptiveResourceGovernor } from '../resource-governor.js';
 import {
   readRpcOptionalFiniteNumber,
@@ -24,10 +27,12 @@ import type { RuntimeSettingsStore } from '../runtime-config.js';
 import type { SkillsManager } from '../skills-manager.js';
 import { registerCloudRpcMethods } from './cloud-rpc.js';
 import { registerSkillsAndMemoryRpcMethods } from './skills-memory-rpc.js';
+import { registerStorageCacheRpcMethods } from './storage-cache-rpc.js';
 import type { GatewaySessionController, RpcMethodHandler } from './types.js';
 
 export interface SystemCloudRpcRegistrationContext {
   registerMethod: (method: string, handler: RpcMethodHandler) => void;
+  orchestrator?: LocalWorkspaceOrchestrator;
   resourceGovernor?: AdaptiveResourceGovernor;
   runtimeSettings?: RuntimeSettingsStore;
   skillsManager?: SkillsManager;
@@ -237,5 +242,10 @@ export function registerSystemAndCloudRpcMethods(ctx: SystemCloudRpcRegistration
     registerMethod,
     cloudConnector: ctx.cloudConnector,
     syncLanListener: ctx.syncLanListener
+  });
+
+  registerStorageCacheRpcMethods({
+    registerMethod,
+    orchestrator: ctx.orchestrator
   });
 }

@@ -84,6 +84,14 @@ export class OrchestratorStore extends OrchestratorStoreBase {
     this.conn.checkpointWal();
   }
 
+  runIncrementalVacuum(pages = 500): void {
+    this.conn.runIncrementalVacuum(pages);
+  }
+
+  getDatabaseStorageStats() {
+    return this.conn.getDatabaseStorageStats();
+  }
+
   close(): void {
     this.conn.close();
   }
@@ -252,6 +260,7 @@ export class OrchestratorStore extends OrchestratorStoreBase {
     agentId: string,
     options?: {
       limit?: number;
+      beforeMessageId?: string;
       livePendingApprovals?: readonly PersistedPendingApproval[];
       livePendingChoices?: readonly UserChoiceRequest[];
       liveAcpHandle?: LiveAcpHandleOverlay;

@@ -113,6 +113,7 @@ export function buildCommandPaletteItems(
     projects,
     agents,
     activeAgent,
+    acpAgents = [],
     enabledModels,
     workspaceTree,
     themePreference,
@@ -156,7 +157,8 @@ export function buildCommandPaletteItems(
       title: agent.displayName,
       subtitle: projectName || undefined,
       archived: agent.archivedAt !== undefined,
-      agentId: agent.agentId
+      agentId: agent.agentId,
+      engineType: agent.engineType
     });
   }
 
@@ -207,23 +209,56 @@ export function buildCommandPaletteItems(
     });
   }
 
-  // 5. Switch Model (only when queried)
-  if (q.length > 0 && enabledModels.length > 0) {
+  // 5. Switch Engine / Model (Local Agents + Direct Models with custom brand SVGs)
+  const readyAcp = acpAgents.filter((a) => a.enabled && a.available);
+  if (readyAcp.length > 0) {
+    const matchedAcp = readyAcp
+      .map((agent) => ({
+        agent,
+        score: scoreFuzzyFields(
+          q,
+          agent.displayName,
+          agent.engineType,
+          agent.defaultModel,
+          'engine',
+          'agent',
+          '引擎',
+          '智能体'
+        )
+      }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => (q ? b.score - a.score : 0))
+      .slice(0, q ? 5 : 4);
+    for (const { agent } of matchedAcp) {
+      items.push({
+        id: `engine:${agent.id}`,
+        group: 'models',
+        title: agent.displayName,
+        subtitle: agent.defaultModel || (isZh ? '本机智能体' : 'Local Agent'),
+        modelId: agent.defaultModel || agent.engineType,
+        engineType: agent.engineType,
+        brandKey: agent.engineType
+      });
+    }
+  }
+  if (enabledModels.length > 0 && (q.length > 0 || readyAcp.length < 4)) {
     const matchingModels = enabledModels
       .map((model) => ({
         model,
         score: scoreFuzzyFields(q, model.displayName, model.modelId, model.providerId, 'model', '模型')
       }))
       .filter((entry) => entry.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 5);
+      .sort((a, b) => (q ? b.score - a.score : 0))
+      .slice(0, q ? 5 : 3);
     for (const { model } of matchingModels) {
       items.push({
         id: `model:${model.modelId}`,
         group: 'models',
         title: model.displayName,
         subtitle: model.modelId,
-        modelId: model.modelId
+        modelId: model.modelId,
+        engineType: 'native',
+        brandKey: model.provider
       });
     }
   }

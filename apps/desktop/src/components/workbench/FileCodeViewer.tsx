@@ -1,10 +1,92 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { memo, useEffect, useMemo, useRef, type RefObject } from 'react';
 import {
   SYNTAX_TOKEN_CLASS,
   detectSyntaxLanguage,
   tokenizeCodeLines,
   type SyntaxLanguage
 } from '../../utils/syntax-highlight';
+import {
+  LAZY_HIGHLIGHT_CHUNK_SIZE,
+  shouldUseChunkedHighlighting,
+  sliceIntoLineChunks,
+  useLazyHighlightVisible
+} from '../../utils/chunked-highlight';
+
+interface FileCodeChunkProps {
+  lines: readonly string[];
+  startIndex: number;
+  fileLang: SyntaxLanguage;
+  softWrap: boolean;
+  eager: boolean;
+  highlightedLineNumber?: number;
+  highlightedLineRef: RefObject<HTMLDivElement | null>;
+}
+
+const FileCodeChunk = memo(function FileCodeChunk({
+  lines,
+  startIndex,
+  fileLang,
+  softWrap,
+  eager,
+  highlightedLineNumber,
+  highlightedLineRef
+}: FileCodeChunkProps) {
+  const { ref, visible } = useLazyHighlightVisible(eager);
+  const tokenized = useMemo(() => {
+    if (!visible || fileLang === 'plain') {
+      return null;
+    }
+    return tokenizeCodeLines(lines.join('\n'), fileLang);
+  }, [fileLang, lines, visible]);
+
+  return (
+    <div ref={ref} data-file-chunk-highlighted={visible ? 'true' : 'false'}>
+      {lines.map((rawLine, offset) => {
+        const lineNo = startIndex + offset + 1;
+        const isHighlighted = highlightedLineNumber === lineNo;
+        const tokens = tokenized ? tokenized[offset] : undefined;
+        return (
+          <div
+            key={lineNo}
+            ref={isHighlighted ? highlightedLineRef : undefined}
+            data-line-number={lineNo}
+            data-line-highlighted={isHighlighted ? 'true' : undefined}
+            className={`flex items-start px-3 ${
+              isHighlighted
+                ? 'bg-[var(--accent-soft)] shadow-[inset_2px_0_0_var(--accent-ink)]'
+                : ''
+            }`}
+          >
+            <span
+              className={`min-w-[40px] shrink-0 select-none pr-4 text-right text-[11.5px] tabular-nums ${
+                isHighlighted
+                  ? 'font-semibold text-[var(--accent-ink)]'
+                  : 'text-[var(--ink-muted)] opacity-60'
+              }`}
+            >
+              {lineNo}
+            </span>
+            <span
+              className={
+                softWrap ? 'min-w-0 flex-1 whitespace-pre-wrap break-words' : 'whitespace-pre pr-4'
+              }
+            >
+              {tokens
+                ? tokens.length === 0
+                  ? ' '
+                  : tokens.map((tok, tIdx) => (
+                      <span key={tIdx} className={SYNTAX_TOKEN_CLASS[tok.type]}>
+                        {tok.text}
+                      </span>
+                    ))
+                : rawLine || ' '}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
 
 export interface FileCodeViewerProps {
   activeTabId?: string;
@@ -29,9 +111,15 @@ export function FileCodeViewer({
   const restoredScrollKeyRef = useRef<string | null>(null);
 
   const fileLang = useMemo<SyntaxLanguage>(() => detectSyntaxLanguage(filePath), [filePath]);
+  const rawLines = useMemo(() => content.split('\n'), [content]);
+  const useChunked = shouldUseChunkedHighlighting(rawLines.length);
+  const chunks = useMemo(
+    () => (useChunked ? sliceIntoLineChunks(rawLines, LAZY_HIGHLIGHT_CHUNK_SIZE) : []),
+    [rawLines, useChunked]
+  );
   const highlightedLines = useMemo(
-    () => tokenizeCodeLines(content, fileLang),
-    [content, fileLang]
+    () => (useChunked ? null : tokenizeCodeLines(content, fileLang)),
+    [content, fileLang, useChunked]
   );
 
   useEffect(() => {
@@ -75,7 +163,26 @@ export function FileCodeViewer({
       className="fg-scroll-contain min-h-0 flex-1 overflow-auto bg-[var(--surface-code)] py-3 font-mono text-[12.5px] leading-[1.65]"
     >
       <div className={softWrap ? 'w-full' : 'min-w-max'}>
-        {highlightedLines.map((tokens, idx) => {
+        {useChunked
+          ? chunks.map((chunk, idx) => {
+              const containsHighlight =
+                highlightedLineNumber !== undefined &&
+                highlightedLineNumber > chunk.startIndex &&
+                highlightedLineNumber <= chunk.startIndex + chunk.items.length;
+              return (
+                <FileCodeChunk
+                  key={`fchunk-${chunk.chunkIndex}`}
+                  lines={chunk.items}
+                  startIndex={chunk.startIndex}
+                  fileLang={fileLang}
+                  softWrap={softWrap}
+                  eager={idx === 0 || containsHighlight}
+                  highlightedLineNumber={highlightedLineNumber}
+                  highlightedLineRef={highlightedLineRef}
+                />
+              );
+            })
+          : (highlightedLines ?? []).map((tokens, idx) => {
           const lineNo = idx + 1;
           const isHighlighted = highlightedLineNumber === lineNo;
           return (

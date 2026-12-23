@@ -164,6 +164,34 @@ export function ConversationSection({
             onCheckedChange={(checked) => void handleToggleDesktopNotifications(checked)}
           />
         </div>
+
+        {/* Allow Peer Agent Collaboration */}
+        <div className="flex items-center justify-between gap-4 py-3.5">
+          <div className="min-w-0 flex flex-col gap-0.5">
+            <span className="text-[13.5px] font-medium text-[var(--ink-primary)]">
+              {locale === 'zh-CN'
+                ? '允许 Agent 之间互相协作'
+                : 'Allow peer agent collaboration'}
+            </span>
+            <span className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+              {locale === 'zh-CN'
+                ? '允许支持工具的引擎互相读取摘要与委派任务；关闭后仅作孤立会话运行。'
+                : 'Allow MCP-capable engines to read summaries and delegate tasks across threads; disable to isolate threads.'}
+            </span>
+          </div>
+          <Switch
+            checked={preferences.allowPeerAgentCollaboration !== false}
+            disabled={busyPreferences || !canUpdate}
+            ariaLabel={
+              locale === 'zh-CN'
+                ? '允许 Agent 之间互相协作'
+                : 'Allow peer agent collaboration'
+            }
+            onCheckedChange={(checked) =>
+              void onPatchPreferences({ allowPeerAgentCollaboration: checked })
+            }
+          />
+        </div>
       </div>
     </div>
   );

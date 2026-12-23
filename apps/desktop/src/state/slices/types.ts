@@ -39,11 +39,14 @@ import type {
   StorageLike
 } from '../snapshot/types';
 import type {
+  AgentHistoryPaginationState,
   ChatTurnMessage,
   PendingUserChoice,
+  QueuedFollowupItem,
   ResolvedUserChoice,
   RightPanelTabId,
   SideChatTurn,
+  TurnVersionGroup,
   WorkbenchDataset,
   WorkbenchPaneTab,
   WorkbenchTabId
@@ -154,6 +157,7 @@ export interface SendPromptOptions {
   executionMode?: ExecutionMode;
   attachments?: readonly ChatImageAttachment[];
   fileAttachments?: readonly ChatFileAttachment[];
+  referencedPeerAgentIds?: readonly string[];
   agentId?: string;
   projectId?: string;
 }
@@ -219,8 +223,11 @@ export interface WorkbenchState extends WorkbenchDataset {
     agentId: string;
     text: string;
     nonce: number;
-    mode?: 'append' | 'replace';
+    mode?: 'append' | 'replace' | 'chip';
     images?: ChatImageAttachment[];
+    peerAgentId?: string;
+    workspaceFilePath?: string;
+    quoteText?: string;
   } | null;
   draftsByKey: Record<string, string>;
   /** Unsent image & file attachments per composer key (`agent:<id>` / `draft:*`), persisted across restarts. */
@@ -270,6 +277,16 @@ export interface WorkbenchState extends WorkbenchDataset {
   messagesByAgent: Record<string, ChatTurnMessage[]>;
   /** Strictly synchronized (`===`) alias of `messagesByAgent` for fine-grained Phase 3A selectors. */
   messagesByAgentId: Record<string, ChatTurnMessage[]>;
+  /** Cursor-based backward history pagination status per agent (`limit: 40`). */
+  historyPaginationByAgent: Record<string, AgentHistoryPaginationState>;
+  /** Mid-run queued follow-up messages waiting to send or steer per agent. */
+  queuedFollowupsByAgent: Record<string, QueuedFollowupItem[]>;
+  /** Per-turn alternative engine versions (`Retry with another engine`) keyed by `${agentId}:${turnKey}`. */
+  turnVersionsByKey: Record<string, TurnVersionGroup>;
+  /** Recent peer jump-back breadcrumb when navigating via a collaboration card. */
+  lastPeerJumpBack: { fromAgentId: string; fromDisplayName: string; toAgentId: string } | null;
+  /** Cross-device relay device IDs dismissed for the current active run. */
+  dismissedRelayDeviceIds: string[];
 }
 
 export interface AgentContextProjectionStatus {

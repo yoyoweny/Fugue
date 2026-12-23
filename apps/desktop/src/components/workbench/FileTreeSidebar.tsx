@@ -1,8 +1,12 @@
-import { useMemo, useState } from 'react';
-import { CaretDown, CaretRight, CircleNotch, FolderSimple, MagnifyingGlass, X } from '@phosphor-icons/react';
+import { useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent } from 'react';
+import { CaretDown, CaretRight, CircleNotch, FolderSimple, MagnifyingGlass, PaperPlaneTilt, X } from '@phosphor-icons/react';
 import type { WorkspaceGitDiffRpcResult, WorkspaceTreeEntry } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../i18n';
 import { ownRecordGet, withOwnRecordValue } from '../../state/helpers/preferences-storage';
+import {
+  FUGUE_WORKSPACE_FILE_DRAG_MIME,
+  setActiveDragPreview
+} from '../chat/composer/composer-chips-types';
 import { renderFileGlyph } from './FileGlyph';
 import { filterTreeEntries, pathBasename, statusLetterMeta } from './workbench-utils';
 
@@ -13,6 +17,7 @@ export interface FileTreeSidebarProps {
   treeLoading: boolean;
   activeFilePath: string | null;
   onOpenFile: (relPath: string) => void;
+  onSendPathToChat?: (relPath: string, isDir?: boolean) => void;
 }
 
 export function FileTreeSidebar({
@@ -21,13 +26,74 @@ export function FileTreeSidebar({
   gitDiff,
   treeLoading,
   activeFilePath,
-  onOpenFile
+  onOpenFile,
+  onSendPathToChat
 }: FileTreeSidebarProps) {
   const m = getMessages(locale);
+  const zh = locale === 'zh-CN';
   const [fileFilter, setFileFilter] = useState('');
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [changedSectionOpen, setChangedSectionOpen] = useState(true);
   const [allFilesSectionOpen, setAllFilesSectionOpen] = useState(true);
+  const [contextMenu, setContextMenu] = useState<{
+    path: string;
+    isDir: boolean;
+    x: number;
+    y: number;
+  } | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onDown = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setContextMenu(null);
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setContextMenu(null);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
+
+  const handleDragStartPath = (
+    event: DragEvent<HTMLButtonElement>,
+    relPath: string,
+    isDir: boolean
+  ) => {
+    setActiveDragPreview({ kind: 'file', file: { path: relPath, isDir } });
+    try {
+      event.dataTransfer.setData(
+        FUGUE_WORKSPACE_FILE_DRAG_MIME,
+        JSON.stringify({ path: relPath, isDir })
+      );
+      event.dataTransfer.setData('text/plain', `@${relPath}`);
+      event.dataTransfer.effectAllowed = 'copy';
+    } catch {
+      // Ignore dataTransfer restriction in test environments.
+    }
+  };
+
+  const handleOpenPathContextMenu = (
+    event: ReactMouseEvent<HTMLButtonElement>,
+    relPath: string,
+    isDir: boolean
+  ) => {
+    if (!onSendPathToChat) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setContextMenu({
+      path: relPath,
+      isDir,
+      x: Math.min(window.innerWidth - 190, event.clientX),
+      y: Math.min(window.innerHeight - 64, event.clientY)
+    });
+  };
 
   const filteredTree = useMemo(
     () => filterTreeEntries(fileTree ?? [], fileFilter.trim().toLowerCase()),
@@ -46,6 +112,10 @@ export function FileTreeSidebar({
               <li key={entry.path} className="flex flex-col">
                 <button
                   type="button"
+                  draggable
+                  onDragStart={(e) => handleDragStartPath(e, entry.path, true)}
+                  onDragEnd={() => setActiveDragPreview(null)}
+                  onContextMenu={(e) => handleOpenPathContextMenu(e, entry.path, true)}
                   aria-expanded={isOpen}
                   onClick={() =>
                     setExpandedDirs((prev) =>
@@ -75,6 +145,10 @@ export function FileTreeSidebar({
             <li key={entry.path}>
               <button
                 type="button"
+                draggable
+                onDragStart={(e) => handleDragStartPath(e, entry.path, false)}
+                onDragEnd={() => setActiveDragPreview(null)}
+                onContextMenu={(e) => handleOpenPathContextMenu(e, entry.path, false)}
                 onClick={() => onOpenFile(entry.path)}
                 style={{ paddingLeft: `${padLeft + 12}px` }}
                 className={`flex h-7 w-full items-center gap-1.5 rounded-md pr-2 text-left text-[12px] transition-colors cursor-pointer ${
@@ -148,6 +222,10 @@ export function FileTreeSidebar({
                     <li key={file.path}>
                       <button
                         type="button"
+                        draggable
+                        onDragStart={(e) => handleDragStartPath(e, file.path, false)}
+                        onDragEnd={() => setActiveDragPreview(null)}
+                        onContextMenu={(e) => handleOpenPathContextMenu(e, file.path, false)}
                         title={file.path}
                         onClick={() => onOpenFile(file.path)}
                         className={`flex h-7 w-full items-center justify-between gap-1.5 rounded-md px-2 text-left text-[12px] transition-colors cursor-pointer ${
@@ -205,6 +283,30 @@ export function FileTreeSidebar({
           )}
         </div>
       </div>
+
+      {contextMenu && onSendPathToChat && (
+        <div
+          ref={menuRef}
+          role="menu"
+          data-testid="file-tree-context-menu"
+          style={{ position: 'fixed', top: `${contextMenu.y}px`, left: `${contextMenu.x}px` }}
+          className="fg-quiet-enter z-50 min-w-[176px] rounded-[12px] border-t border-t-[var(--specular-top)] bg-[var(--surface-elevated)] p-1 ring-1 ring-inset ring-[var(--edge-whisper)] shadow-[var(--shadow-popover)]"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="file-tree-send-to-chat-btn"
+            onClick={() => {
+              onSendPathToChat(contextMenu.path, contextMenu.isDir);
+              setContextMenu(null);
+            }}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+          >
+            <PaperPlaneTilt size={13} className="shrink-0 text-[var(--accent-ink)]" aria-hidden="true" />
+            <span>{zh ? '发送到当前对话' : 'Send to Current Chat'}</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

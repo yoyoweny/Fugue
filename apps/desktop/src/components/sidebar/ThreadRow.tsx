@@ -1,7 +1,12 @@
-import type { KeyboardEvent, MouseEvent as ReactMouseEvent, RefObject } from 'react';
+import type { DragEvent, KeyboardEvent, MouseEvent as ReactMouseEvent, RefObject } from 'react';
 import { Check, DotsThree, PushPinSimple, X } from '@phosphor-icons/react';
 import type { AgentInstanceSummary } from '@fugue/protocol';
 import { formatLifecycleState, type EffectiveLocale, type Messages } from '../../i18n';
+import {
+  FUGUE_PEER_DRAG_MIME,
+  setActiveDragPreview,
+  type PeerDragPayload
+} from '../chat/composer/composer-chips-types';
 import { CONTEXT_MENU_WIDTH } from './types';
 
 export interface ThreadRowProps {
@@ -85,10 +90,45 @@ export function ThreadRow({
     }
   };
 
+  const canDragAsPeer = !isActive && !isRenaming && !isConfirmingDelete;
+
+  const handleDragStart = (event: DragEvent<HTMLLIElement>) => {
+    if (!canDragAsPeer) {
+      event.preventDefault();
+      return;
+    }
+    const payload: PeerDragPayload = {
+      agentId: agent.agentId,
+      displayName: agent.displayName,
+      engineType: agent.engineType,
+      projectId: agent.projectId,
+      lifecycleState: visualState,
+      ...(agent.peerCollabCapability !== undefined
+        ? { peerCollabCapability: agent.peerCollabCapability }
+        : {})
+    };
+    setActiveDragPreview({ kind: 'peer', peer: payload });
+    try {
+      event.dataTransfer.setData(FUGUE_PEER_DRAG_MIME, JSON.stringify(payload));
+      event.dataTransfer.setData('text/plain', `@${agent.displayName}`);
+      event.dataTransfer.effectAllowed = 'copyLink';
+    } catch {
+      // Some webview test environments restrict custom drag dataTransfer writes.
+    }
+  };
+
+  const handleDragEnd = () => {
+    setActiveDragPreview(null);
+  };
+
   return (
     <li
       data-sidebar-agent-id={agent.agentId}
       data-pinned={isPinned ? 'true' : 'false'}
+      data-draggable-peer={canDragAsPeer ? 'true' : 'false'}
+      draggable={canDragAsPeer}
+      onDragStart={handleDragStart}
+      onDragEnd={handleDragEnd}
       onContextMenu={handleRowContextMenu}
       className={`group flex items-center gap-1 rounded-[9px] pr-1 transition-colors duration-150 ${
         isActive || isMenuOpen

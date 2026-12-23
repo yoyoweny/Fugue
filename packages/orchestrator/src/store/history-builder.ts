@@ -30,7 +30,8 @@ import {
   appendTrailingFailedOrAbortedRun,
   reconstructInspectorTurns,
   resolvePendingApprovalsFromEvents,
-  resolvePendingChoicesFromEvents
+  resolvePendingChoicesFromEvents,
+  slicePaginatedChatItems
 } from './history-events.js';
 import { reconstructToolSteps } from './history-tools.js';
 import {
@@ -330,6 +331,7 @@ export function buildAgentHistory(
   agentId: string,
   options?: {
     limit?: number;
+    beforeMessageId?: string;
     livePendingApprovals?: readonly PersistedPendingApproval[];
     livePendingChoices?: readonly UserChoiceRequest[];
     liveAcpHandle?: LiveAcpHandleOverlay;
@@ -403,10 +405,7 @@ export function buildAgentHistory(
     appendTrailingFailedOrAbortedRun(projectId, agentId, postRewindEvents, chatItems, false);
   }
 
-  const boundedMessages =
-    options?.limit !== undefined && options.limit > 0 && chatItems.length > options.limit
-      ? chatItems.slice(chatItems.length - Math.floor(options.limit))
-      : chatItems;
+  const paged = slicePaginatedChatItems(chatItems, options?.limit, options?.beforeMessageId);
 
   let acpHandleState: AcpSessionHandleState | undefined;
   if (deps.agents && deps.engineHandles) {
@@ -424,7 +423,10 @@ export function buildAgentHistory(
     projectId,
     agentId,
     latestSeq,
-    messages: boundedMessages,
+    messages: paged.messages,
+    hasMore: paged.hasMore,
+    totalMessageCount: paged.totalMessageCount,
+    ...(paged.oldestMessageId !== undefined ? { oldestMessageId: paged.oldestMessageId } : {}),
     inspectorTurns,
     pendingApprovals,
     ...(pendingChoices.length > 0 ? { pendingChoices } : {}),

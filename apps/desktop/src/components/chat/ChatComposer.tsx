@@ -2,6 +2,11 @@ import { useId, useRef, useState, type FormEvent } from 'react';
 import { ArrowRight } from '@phosphor-icons/react';
 import { getMessages } from '../../i18n';
 import { AttachmentStrip } from './composer/AttachmentStrip';
+import {
+  EMPTY_COMPOSER_CHIPS,
+  hasAnyComposerChips
+} from './composer/composer-chips-types';
+import { ComposerChipStrip } from './composer/ComposerChipStrip';
 import { ComposerPopovers } from './composer/ComposerPopovers';
 import { ComposerToolbar } from './composer/ComposerToolbar';
 import {
@@ -100,8 +105,14 @@ export function ChatComposer(props: ChatComposerProps) {
     onAttachmentsChange,
     onFileAttachmentsChange,
     onExtractFileAttachment,
+    onAddPeerChip: props.onAddPeerChip,
+    onAddFilePathChip: props.onAddFilePathChip,
+    onAddPastedSnippet: props.onAddPastedSnippet,
     onSubmitErrorChange
   });
+
+  const activeChips = props.chips ?? EMPTY_COMPOSER_CHIPS;
+  const hasAnyChips = hasAnyComposerChips(activeChips);
 
   const popovers = useComposerPopovers({
     locale,
@@ -113,6 +124,8 @@ export function ChatComposer(props: ChatComposerProps) {
     onCompactSession,
     onNewStandaloneChat,
     onSubmit,
+    onBackspaceEmpty: hasAnyChips ? props.onRemoveLastChip : undefined,
+    isWorking,
     sendShortcut,
     isSendBlocked,
     isDraftMode,
@@ -138,8 +151,11 @@ export function ChatComposer(props: ChatComposerProps) {
         ? 'var(--tone-amber)'
         : 'var(--accent-ink)';
   const canSendPayload =
-    draft.trim().length > 0 || attachments.length > 0 || fileAttachments.length > 0;
-  const hasAnyAttachment = attachments.length > 0 || fileAttachments.length > 0;
+    draft.trim().length > 0 ||
+    attachments.length > 0 ||
+    fileAttachments.length > 0 ||
+    hasAnyChips;
+  const hasAnyAttachment = attachments.length > 0 || fileAttachments.length > 0 || hasAnyChips;
   const isAttachmentLimitReached =
     attachments.length >= MAX_IMAGE_ATTACHMENTS && fileAttachments.length >= MAX_FILE_ATTACHMENTS;
   const showVisionWarning = attachments.length > 0 && activeModelVisionSupported === false;
@@ -223,12 +239,33 @@ export function ChatComposer(props: ChatComposerProps) {
               onDragOver={ingest.handleDragOver}
               onDragLeave={ingest.handleDragLeave}
               onDrop={ingest.handleDrop}
-              className={`relative rounded-[24px] bg-[var(--surface-elevated)] pb-2.5 ring-1 ring-inset shadow-[var(--shadow-composer)] transition-[box-shadow,ring-color] duration-200 ${
+              className={`relative rounded-[24px] bg-[var(--surface-elevated)] pb-2.5 ring-1 ring-inset shadow-[var(--shadow-composer)] transition-[box-shadow,ring-color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                 ingest.isDraggingImage
-                  ? 'ring-[var(--accent-focus-ring)]'
+                  ? 'ring-[var(--accent-ink)] shadow-[0_0_0_3px_var(--accent-focus-ring)]'
                   : 'ring-[var(--edge-whisper)] focus-within:ring-[var(--accent-focus-ring)]'
               }`}
             >
+              {ingest.isDraggingImage && ingest.dragHint && (
+                <div
+                  data-testid="composer-drop-hint"
+                  className="pointer-events-none flex items-center gap-1.5 px-4 pt-2.5 text-[12px] font-medium text-[var(--accent-ink)]"
+                >
+                  <span className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--accent-ink)]" aria-hidden="true" />
+                  <span className="truncate">{ingest.dragHint}</span>
+                </div>
+              )}
+
+              <ComposerChipStrip
+                locale={locale}
+                chips={activeChips}
+                activeEngineType={props.effectiveEngineType}
+                highlightedPeerId={props.highlightedPeerId}
+                onRemovePeer={(id) => props.onRemovePeerChip?.(id)}
+                onRemoveFilePath={(path) => props.onRemoveFilePathChip?.(path)}
+                onRemoveQuote={(id) => props.onRemoveQuoteChip?.(id)}
+                onRemovePastedSnippet={(id) => props.onRemovePastedSnippet?.(id)}
+                onExpandPastedSnippet={(snippet) => props.onExpandPastedSnippet?.(snippet)}
+              />
               {latestGauge && (
                 <div
                   aria-hidden="true"

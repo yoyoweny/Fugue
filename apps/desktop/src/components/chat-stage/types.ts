@@ -25,12 +25,15 @@ import type {
 import type { EffectiveLocale } from '../../i18n';
 import type { SweetSpotGaugeMetrics } from '../../state/inspector-metrics';
 import type {
+  AgentHistoryPaginationState,
   ArtifactPreviewLanguage,
   ChatTurnMessage,
   MultiAgentDiffCard,
   PendingToolApproval,
   PendingUserChoice,
-  ResolvedUserChoice
+  QueuedFollowupItem,
+  ResolvedUserChoice,
+  TurnVersionGroup
 } from '../../state/workbench-types';
 import type {
   AcpPresetHealthView,
@@ -106,8 +109,11 @@ export interface ChatStageProps {
     agentId: string;
     text: string;
     nonce: number;
-    mode?: 'append' | 'replace';
+    mode?: 'append' | 'replace' | 'chip';
     images?: ChatImageAttachment[];
+    peerAgentId?: string;
+    workspaceFilePath?: string;
+    quoteText?: string;
   } | null;
   onConsumeComposerInsert?: () => void;
   previousDraft?: string;
@@ -142,8 +148,30 @@ export interface ChatStageProps {
   onSendPrompt: (
     prompt: string,
     attachments?: readonly ChatImageAttachment[],
-    fileAttachments?: readonly ChatFileAttachment[]
+    fileAttachments?: readonly ChatFileAttachment[],
+    referencedPeerAgentIds?: readonly string[]
   ) => void | Promise<void>;
+  historyPagination?: AgentHistoryPaginationState;
+  onLoadOlderMessages?: () => Promise<number> | void;
+  queuedFollowups?: readonly QueuedFollowupItem[];
+  onEnqueueMidRunFollowup?: (input: {
+    text: string;
+    attachments?: readonly ChatImageAttachment[];
+    fileAttachments?: readonly ChatFileAttachment[];
+    referencedPeerAgentIds?: readonly string[];
+  }) => void;
+  onSteerQueuedFollowup?: (itemId: string) => void;
+  onEditQueuedFollowup?: (itemId: string) => void;
+  turnVersionsByKey?: Readonly<Record<string, TurnVersionGroup>>;
+  onRetryWithEngine?: (
+    assistantMessageId: string,
+    targetEngineType: AgentEngineType,
+    targetModelId: string
+  ) => void;
+  onSelectTurnVersion?: (versionKey: string, nextIndex: number) => void;
+  lastPeerJumpBack?: { fromAgentId: string; fromDisplayName: string; toAgentId: string } | null;
+  onJumpToPeerAgent?: (peerAgentId: string) => void;
+  onDismissPeerJumpBack?: () => void;
   onRetryFailedMessage?: (errorMsgId: string, prompt: string) => void | Promise<void>;
   onAbortRun?: (agentId: string) => void;
   onForkFromMessage?: (

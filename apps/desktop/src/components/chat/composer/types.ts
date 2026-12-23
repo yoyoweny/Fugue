@@ -32,6 +32,12 @@ import type {
   UpdateAgentConfigPatch
 } from '../../../state/workbench-store';
 import type { SelectMenuOption } from '../../ui/SelectMenu';
+import type {
+  ComposerChipState,
+  PastedSnippetChipItem,
+  PeerDragPayload,
+  WorkspaceFileDragPayload
+} from './composer-chips-types';
 
 export interface ChatComposerProps {
   locale: EffectiveLocale;
@@ -108,7 +114,18 @@ export interface ChatComposerProps {
   labsSwarmEnabled?: boolean;
   developerDiagnosticsEnabled?: boolean;
   onToggleSwarmMode?: () => void;
-  onSubmit: () => void;
+  chips?: ComposerChipState;
+  highlightedPeerId?: string | null;
+  onAddPeerChip?: (peer: PeerDragPayload) => void;
+  onAddFilePathChip?: (file: WorkspaceFileDragPayload) => void;
+  onAddPastedSnippet?: (text: string, lineCount: number, charCount: number) => void;
+  onRemovePeerChip?: (agentId: string) => void;
+  onRemoveFilePathChip?: (path: string) => void;
+  onRemoveQuoteChip?: (id: string) => void;
+  onRemovePastedSnippet?: (id: string) => void;
+  onExpandPastedSnippet?: (snippet: PastedSnippetChipItem) => void;
+  onRemoveLastChip?: () => void;
+  onSubmit: (options?: { forceSteer?: boolean }) => void;
   onAbortRun?: (agentId: string) => void;
   onOpenSettings: () => void;
   onOpenPermissionSettings?: () => void;

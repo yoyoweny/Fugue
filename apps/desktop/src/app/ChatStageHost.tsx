@@ -52,7 +52,8 @@ export interface ChatStageHostProps {
   onSendPrompt: (
     prompt: string,
     attachments?: readonly ChatImageAttachment[],
-    fileAttachments?: readonly ChatFileAttachment[]
+    fileAttachments?: readonly ChatFileAttachment[],
+    referencedPeerAgentIds?: readonly string[]
   ) => Promise<void>;
   onOpenProviderSettings: () => void;
   onOpenPermissionSettings: () => void;
@@ -133,7 +134,15 @@ export function ChatStageHost({
       inspectorTurns: s.inspectorTurns,
       acpHandleState: activeAgent ? ownRecordGet(s.acpHandleStateByAgent, activeAgent.agentId) : undefined,
       acpScanning: s.acpScanning,
-      acpScanSummary: s.acpScanSummary
+      acpScanSummary: s.acpScanSummary,
+      historyPagination: activeAgent
+        ? ownRecordGet(s.historyPaginationByAgent, activeAgent.agentId)
+        : undefined,
+      queuedFollowups: activeAgent
+        ? ownRecordGet(s.queuedFollowupsByAgent, activeAgent.agentId)
+        : undefined,
+      turnVersionsByKey: s.turnVersionsByKey,
+      lastPeerJumpBack: s.lastPeerJumpBack
     }),
     shallowEqualObject
   );
@@ -286,9 +295,53 @@ export function ChatStageHost({
       labsSwarmEnabled={labsSwarmEnabled}
       developerDiagnosticsEnabled={developerDiagnosticsEnabled}
       onToggleSwarmMode={() => store.toggleSwarmMode(activeAgent?.agentId)}
-      onSendPrompt={(prompt, attachments, fileAttachments) =>
-        onSendPrompt(prompt, attachments, fileAttachments)
+      onSendPrompt={(prompt, attachments, fileAttachments, referencedPeerAgentIds) =>
+        onSendPrompt(prompt, attachments, fileAttachments, referencedPeerAgentIds)
       }
+      historyPagination={stageSlice.historyPagination}
+      onLoadOlderMessages={
+        activeAgent ? () => store.loadOlderAgentHistory(activeAgent.agentId) : undefined
+      }
+      queuedFollowups={stageSlice.queuedFollowups}
+      onEnqueueMidRunFollowup={
+        activeAgent
+          ? (input) => {
+              store.enqueueMidRunFollowup(activeAgent.agentId, input);
+            }
+          : undefined
+      }
+      onSteerQueuedFollowup={
+        activeAgent
+          ? (itemId) => {
+              void store.steerQueuedFollowup(activeAgent.agentId, itemId);
+            }
+          : undefined
+      }
+      onEditQueuedFollowup={
+        activeAgent ? (itemId) => store.editQueuedFollowup(activeAgent.agentId, itemId) : undefined
+      }
+      turnVersionsByKey={stageSlice.turnVersionsByKey}
+      onRetryWithEngine={
+        activeAgent
+          ? (assistantMsgId, engineType, modelId) => {
+              void store.retryTurnWithEngine(
+                activeAgent.agentId,
+                assistantMsgId,
+                engineType,
+                modelId
+              );
+            }
+          : undefined
+      }
+      onSelectTurnVersion={(versionKey, nextIndex) =>
+        store.selectTurnVersion(versionKey, nextIndex)
+      }
+      lastPeerJumpBack={stageSlice.lastPeerJumpBack}
+      onJumpToPeerAgent={(peerAgentId) => {
+        store.jumpToPeerAgent(peerAgentId);
+        store.setActiveMainView('chat');
+      }}
+      onDismissPeerJumpBack={() => store.dismissPeerJumpBack()}
       onForkFromMessage={async (messageId, meta) => {
         if (activeAgent) {
           await store.forkAgent(activeAgent.agentId, {

@@ -15,7 +15,8 @@ import {
 import {
   omitRecordKey,
   ownRecordGet,
-  setOwnRecordValue
+  setOwnRecordValue,
+  withOwnRecordValue
 } from '../helpers/preferences-storage';
 import type { StreamDeltaBatchFlush } from '../stream-buffer';
 import type {
@@ -28,6 +29,7 @@ import {
   hasInFlightAgentConfigMutation
 } from './acp-scan-ops';
 import type { WorkbenchStoreContext } from './context';
+import { HISTORY_PAGE_SIZE } from './quiet-power-ops';
 import { handleInteractionAndAuxEnvelope } from './stream-interaction-handlers';
 import { handleRunAndTurnEnvelope } from './stream-run-handlers';
 import { handleToolAndCollabEnvelope } from './stream-tool-handlers';
@@ -45,7 +47,11 @@ export async function hydrateAgentHistory(
   const startConfigEpoch = getAgentConfigMutationEpoch(agentId);
   const startedDuringConfigMutation = hasInFlightAgentConfigMutation(agentId);
   try {
-    const history = await client.getSessionHistory({ projectId, agentId });
+    const history = await client.getSessionHistory({
+      projectId,
+      agentId,
+      limit: HISTORY_PAGE_SIZE
+    });
     if (ctx.isDisposed() || ctx.getClient() !== client) {
       return;
     }
@@ -150,7 +156,17 @@ export async function hydrateAgentHistory(
             }
           : {}),
         acpHandleStateByAgent: nextAcpHandleStateByAgent,
-        selectedInspectorTurnId: nextSelectedTurnId
+        selectedInspectorTurnId: nextSelectedTurnId,
+        historyPaginationByAgent: withOwnRecordValue(prev.historyPaginationByAgent, agentId, {
+          hasMore: Boolean(history.hasMore),
+          loadingMore: false,
+          ...(history.totalMessageCount !== undefined
+            ? { totalMessageCount: history.totalMessageCount }
+            : {}),
+          ...(history.oldestMessageId ?? hydratedMessages[0]?.id
+            ? { oldestMessageId: history.oldestMessageId ?? hydratedMessages[0]?.id }
+            : {})
+        })
       };
     });
     ctx.hydratedAgents.add(agentId);

@@ -1,10 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy } from '@phosphor-icons/react';
-import {
-  detectSyntaxLanguage,
-  SYNTAX_TOKEN_CLASS,
-  tokenizeCodeLines
-} from '../../utils/syntax-highlight';
+import { detectSyntaxLanguage } from '../../utils/syntax-highlight';
+import { ChunkedCodeLines } from '../../utils/chunked-highlight';
 import {
   resolvePreviewableArtifactLang,
   type PreviewableArtifactLanguage
@@ -32,10 +29,6 @@ export const CodeBlock = memo(function CodeBlock({
 
   const previewLang = useMemo(() => resolvePreviewableArtifactLang(lang), [lang]);
   const syntaxLang = useMemo(() => detectSyntaxLanguage(lang), [lang]);
-  const tokenizedLines = useMemo(
-    () => (syntaxLang === 'plain' ? null : tokenizeCodeLines(code, syntaxLang)),
-    [code, syntaxLang]
-  );
 
   useEffect(() => {
     return () => {
@@ -97,22 +90,7 @@ export const CodeBlock = memo(function CodeBlock({
       </div>
       <pre className="md-code-pre font-mono" data-syntax-lang={syntaxLang}>
         <code>
-          {tokenizedLines
-            ? tokenizedLines.map((tokens, lineIdx) => (
-                <span key={`ln-${lineIdx}`}>
-                  {tokens.map((token, tokIdx) =>
-                    token.type === 'plain' ? (
-                      token.text
-                    ) : (
-                      <span key={`t-${tokIdx}`} className={SYNTAX_TOKEN_CLASS[token.type]}>
-                        {token.text}
-                      </span>
-                    )
-                  )}
-                  {lineIdx < tokenizedLines.length - 1 ? '\n' : ''}
-                </span>
-              ))
-            : code}
+          <ChunkedCodeLines code={code} lang={syntaxLang} />
         </code>
       </pre>
     </div>

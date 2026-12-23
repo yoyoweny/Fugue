@@ -12,6 +12,16 @@ import type {
 } from '@fugue/protocol';
 import type { EffectiveLocale, Messages } from '../../../i18n';
 import {
+  FUGUE_PEER_DRAG_MIME,
+  FUGUE_WORKSPACE_FILE_DRAG_MIME,
+  formatEngineShortLabel,
+  getActiveDragPreview,
+  setActiveDragPreview,
+  shouldCollapseLargePaste,
+  type PeerDragPayload,
+  type WorkspaceFileDragPayload
+} from './composer-chips-types';
+import {
   MAX_FILE_ATTACHMENTS,
   MAX_IMAGE_ATTACHMENTS,
   MAX_TEXT_FILE_EXTRACT_CHARS,
@@ -20,6 +30,7 @@ import {
   formatAttachmentBytes,
   readFileAsDataUrl
 } from './constants';
+import { compressImageAttachment } from './image-compress';
 
 export interface UseAttachmentIngestParams {
   locale: EffectiveLocale;
@@ -35,6 +46,9 @@ export interface UseAttachmentIngestParams {
   onExtractFileAttachment?: (
     params: SessionExtractFileAttachmentRpcParams
   ) => Promise<SessionExtractFileAttachmentRpcResult | null>;
+  onAddPeerChip?: (peer: PeerDragPayload) => void;
+  onAddFilePathChip?: (file: WorkspaceFileDragPayload) => void;
+  onAddPastedSnippet?: (text: string, lineCount: number, charCount: number) => void;
   onSubmitErrorChange: (next: string | null) => void;
 }
 
@@ -46,9 +60,13 @@ export function useAttachmentIngest({
   onAttachmentsChange,
   onFileAttachmentsChange,
   onExtractFileAttachment,
+  onAddPeerChip,
+  onAddFilePathChip,
+  onAddPastedSnippet,
   onSubmitErrorChange
 }: UseAttachmentIngestParams) {
   const [isDraggingImage, setIsDraggingImage] = useState(false);
+  const [dragHint, setDragHint] = useState<string | null>(null);
 
   const addPickedOrDroppedFiles = useCallback(
     async (files: readonly File[]) => {
@@ -80,12 +98,12 @@ export function useAttachmentIngest({
             continue;
           }
           try {
-            const dataBase64 = decodeBase64FromDataUrl(await readFileAsDataUrl(file));
-            if (dataBase64) {
+            const compressed = await compressImageAttachment(file, classified.mimeType);
+            if (compressed?.dataBase64) {
               acceptedImages.push({
                 id: `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
-                mimeType: classified.mimeType,
-                dataBase64,
+                mimeType: compressed.mimeType,
+                dataBase64: compressed.dataBase64,
                 ...(file.name ? { fileName: file.name } : {})
               });
               remainingImageSlots -= 1;
@@ -201,6 +219,14 @@ export function useAttachmentIngest({
       pastedFiles.push(...Array.from(clipboardData.files));
     }
     if (pastedFiles.length === 0) {
+      const plain = clipboardData.getData('text/plain');
+      if (plain && onAddPastedSnippet) {
+        const analysis = shouldCollapseLargePaste(plain);
+        if (analysis.collapse) {
+          event.preventDefault();
+          onAddPastedSnippet(plain, analysis.lineCount, analysis.charCount);
+        }
+      }
       return;
     }
     if (!clipboardData.getData('text/plain')) {
@@ -210,11 +236,46 @@ export function useAttachmentIngest({
   };
 
   const handleDragOver = (event: DragEvent<HTMLFormElement>) => {
-    if (Array.from(event.dataTransfer?.types ?? []).includes('Files')) {
-      event.preventDefault();
-      if (!isDraggingImage) {
-        setIsDraggingImage(true);
-      }
+    const types = Array.from(event.dataTransfer?.types ?? []);
+    const isPeer = types.includes(FUGUE_PEER_DRAG_MIME);
+    const isWorkspaceFile = types.includes(FUGUE_WORKSPACE_FILE_DRAG_MIME);
+    const isOsFiles = types.includes('Files');
+    if (!isPeer && !isWorkspaceFile && !isOsFiles) {
+      return;
+    }
+    event.preventDefault();
+    const zh = locale === 'zh-CN';
+    const preview = getActiveDragPreview();
+    let nextHint: string;
+    if (isPeer) {
+      const peer = preview?.kind === 'peer' ? preview.peer : undefined;
+      nextHint = peer
+        ? zh
+          ? `拖放以连接 @${peer.displayName} · ${formatEngineShortLabel(peer.engineType)}`
+          : `Drop to connect @${peer.displayName} · ${formatEngineShortLabel(peer.engineType)}`
+        : zh
+          ? '拖放以连接协作者'
+          : 'Drop to connect peer agent';
+    } else if (isWorkspaceFile) {
+      const file = preview?.kind === 'file' ? preview.file : undefined;
+      nextHint = file
+        ? zh
+          ? `拖放以引用 @${file.path}`
+          : `Drop to reference @${file.path}`
+        : zh
+          ? '拖放以引用工作区文件'
+          : 'Drop to reference workspace file';
+    } else {
+      const count = event.dataTransfer?.items?.length || event.dataTransfer?.files?.length || 1;
+      nextHint = zh
+        ? `拖放以引用 ${count} 个项目`
+        : `Drop to attach ${count} ${count === 1 ? 'item' : 'items'}`;
+    }
+    if (!isDraggingImage) {
+      setIsDraggingImage(true);
+    }
+    if (dragHint !== nextHint) {
+      setDragHint(nextHint);
     }
   };
 
@@ -223,10 +284,51 @@ export function useAttachmentIngest({
       return;
     }
     setIsDraggingImage(false);
+    setDragHint(null);
   };
 
   const handleDrop = (event: DragEvent<HTMLFormElement>) => {
     setIsDraggingImage(false);
+    setDragHint(null);
+    const preview = getActiveDragPreview();
+    setActiveDragPreview(null);
+
+    const peerRaw = event.dataTransfer?.getData(FUGUE_PEER_DRAG_MIME);
+    if (peerRaw || preview?.kind === 'peer') {
+      event.preventDefault();
+      try {
+        const parsed = peerRaw
+          ? (JSON.parse(peerRaw) as PeerDragPayload)
+          : preview?.peer;
+        if (parsed?.agentId && parsed.displayName) {
+          onAddPeerChip?.(parsed);
+        }
+      } catch {
+        if (preview?.peer) {
+          onAddPeerChip?.(preview.peer);
+        }
+      }
+      return;
+    }
+
+    const fileRaw = event.dataTransfer?.getData(FUGUE_WORKSPACE_FILE_DRAG_MIME);
+    if (fileRaw || preview?.kind === 'file') {
+      event.preventDefault();
+      try {
+        const parsed = fileRaw
+          ? (JSON.parse(fileRaw) as WorkspaceFileDragPayload)
+          : preview?.file;
+        if (parsed?.path) {
+          onAddFilePathChip?.(parsed);
+        }
+      } catch {
+        if (preview?.file) {
+          onAddFilePathChip?.(preview.file);
+        }
+      }
+      return;
+    }
+
     const files = Array.from(event.dataTransfer?.files ?? []);
     if (files.length === 0) {
       return;
@@ -237,6 +339,7 @@ export function useAttachmentIngest({
 
   return {
     isDraggingImage,
+    dragHint,
     addPickedOrDroppedFiles,
     handlePaste,
     handleDragOver,

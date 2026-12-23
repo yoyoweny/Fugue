@@ -36,7 +36,9 @@ import type {
   SkillsToggleRpcParams,
   SkillsToggleRpcResult,
   SkillsUpsertRpcParams,
-  SkillsUpsertRpcResult
+  SkillsUpsertRpcResult,
+  SystemClearCachesRpcResult,
+  SystemStorageStatsRpcResult
 } from '@fugue/protocol';
 import type { DaemonRpcCaller } from './types';
 
@@ -208,6 +210,14 @@ export function createKbSettingsApi(call: DaemonRpcCaller) {
       signal?: AbortSignal
     ): Promise<MemoryUpdateRpcResult> {
       return call('memory.update', params, signal);
+    },
+
+    getStorageStats(signal?: AbortSignal): Promise<SystemStorageStatsRpcResult> {
+      return call('system.storageStats', {}, signal);
+    },
+
+    clearCaches(signal?: AbortSignal): Promise<SystemClearCachesRpcResult> {
+      return call('system.clearCaches', {}, signal, 60_000);
     }
   };
 }

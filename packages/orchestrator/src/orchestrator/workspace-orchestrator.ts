@@ -314,6 +314,7 @@ export class LocalWorkspaceOrchestrator implements WorkspaceOrchestrator {
     agentId: string,
     options?: {
       limit?: number;
+      beforeMessageId?: string;
       livePendingApprovals?: readonly PersistedPendingApproval[];
       livePendingChoices?: readonly UserChoiceRequest[];
       liveAcpHandle?: LiveAcpHandleOverlay;

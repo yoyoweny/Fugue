@@ -2,6 +2,7 @@ import type {
   AgentInspectDeleteSafetyRpcResult,
   AgentInstanceSummary,
   CloudConnectionStatus,
+  CloudDeviceSummary,
   CollabGroup,
   CollabGroupMember,
   ProjectWorkspace,
@@ -59,6 +60,9 @@ export interface SidebarProps {
   onInstallUpdate?: () => void;
   onOpenUpdateSettings?: () => void;
   cloudStatus?: CloudConnectionStatus | null;
+  dismissedRelayDeviceIds?: readonly string[];
+  onTakeOverRemoteDevice?: (device: CloudDeviceSummary) => void;
+  onDismissRelayDevice?: (deviceId: string) => void;
   onOpenAccountSync?: () => void;
 }
 

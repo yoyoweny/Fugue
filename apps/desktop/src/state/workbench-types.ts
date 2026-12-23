@@ -15,6 +15,8 @@ import type {
   KnowledgeDocumentMeta,
   MessageOriginEngineType,
   ModelProfile,
+  PeerHandoffMetadata,
+  PeerOriginMetadata,
   PersistedHandoffSummary,
   PersistedToolStep,
   ProjectWorkspace,
@@ -134,6 +136,10 @@ export interface ChatTurnMessage {
   originEngineType?: MessageOriginEngineType;
   /** Persisted cross-engine/model handoff metadata for inline dividers & summary strips. */
   handoffSummary?: PersistedHandoffSummary;
+  /** Optional structured peer-agent collaboration handoff metadata (outgoing or incoming). */
+  peerHandoff?: PeerHandoffMetadata;
+  /** Optional structured peer origin header metadata when this user message arrived from another agent. */
+  peerOrigin?: PeerOriginMetadata;
   role: 'user' | 'assistant' | 'system';
   kind?: 'chat' | 'bridge_fallback' | 'error' | 'aborted';
   turn: number;
@@ -222,6 +228,37 @@ export interface KnowledgeDocumentExcerpt {
   sectionId: string;
   sectionPath: string;
   lines: Array<{ lineNumber: number; content: string }>;
+}
+
+export interface AgentHistoryPaginationState {
+  hasMore: boolean;
+  loadingMore?: boolean;
+  totalMessageCount?: number;
+  oldestMessageId?: string;
+}
+
+export interface QueuedFollowupItem {
+  id: string;
+  text: string;
+  attachments?: ChatImageAttachment[];
+  fileAttachments?: ChatFileAttachment[];
+  referencedPeerAgentIds?: string[];
+  createdAt: number;
+}
+
+export interface TurnVersionSnapshot {
+  id: string;
+  text: string;
+  thinking?: string;
+  toolSteps?: PersistedToolStep[];
+  modelId?: string;
+  originEngineType?: MessageOriginEngineType;
+  createdAt: number;
+}
+
+export interface TurnVersionGroup {
+  versions: TurnVersionSnapshot[];
+  activeIndex: number;
 }
 
 export interface WorkbenchDataset {

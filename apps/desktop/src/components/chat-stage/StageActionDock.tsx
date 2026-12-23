@@ -7,8 +7,13 @@ import type {
   UserChoiceAnswer
 } from '@fugue/protocol';
 import type { EffectiveLocale } from '../../i18n';
-import type { PendingToolApproval, PendingUserChoice } from '../../state/workbench-types';
+import type {
+  PendingToolApproval,
+  PendingUserChoice,
+  QueuedFollowupItem
+} from '../../state/workbench-types';
 import { ApprovalCardsList, PendingChoicesList } from '../chat/ApprovalChoiceCards';
+import { MidRunQueueBar } from './MidRunQueueBar';
 import { PlanActionBar } from './PlanActionBar';
 
 export interface StageActionDockProps {
@@ -22,6 +27,9 @@ export interface StageActionDockProps {
   executionMode: ExecutionMode;
   pendingChoices: readonly PendingUserChoice[];
   pendingApprovals: readonly PendingToolApproval[];
+  queuedFollowups?: readonly QueuedFollowupItem[];
+  onSteerQueuedFollowup?: (itemId: string) => void;
+  onEditQueuedFollowup?: (itemId: string) => void;
   resolvedPolicy: ExecutionPermissionPolicy;
   defaultDirectoryScope?: string;
   onApprovePlan?: () => void | Promise<void>;
@@ -54,6 +62,9 @@ export function StageActionDock({
   executionMode,
   pendingChoices,
   pendingApprovals,
+  queuedFollowups = [],
+  onSteerQueuedFollowup,
+  onEditQueuedFollowup,
   resolvedPolicy,
   defaultDirectoryScope,
   onApprovePlan,
@@ -67,8 +78,14 @@ export function StageActionDock({
   const showPlan = Boolean(!isDraftMode && activePlan && activePlan.steps.length > 0);
   const showChoices = Boolean(!isDraftMode && pendingChoices.length > 0 && onSubmitChoice);
   const showApprovals = pendingApprovals.length > 0;
+  const showQueue = Boolean(
+    !isDraftMode &&
+      queuedFollowups.length > 0 &&
+      onSteerQueuedFollowup &&
+      onEditQueuedFollowup
+  );
 
-  if (!showPlan && !showChoices && !showApprovals) {
+  if (!showPlan && !showChoices && !showApprovals && !showQueue) {
     return null;
   }
 
@@ -105,6 +122,14 @@ export function StageActionDock({
             defaultDirectoryScope={defaultDirectoryScope}
             onSelectAgent={onSelectAgent}
             onResolveApproval={onResolveApproval}
+          />
+        )}
+        {showQueue && onSteerQueuedFollowup && onEditQueuedFollowup && (
+          <MidRunQueueBar
+            locale={locale}
+            items={queuedFollowups}
+            onSteerNow={onSteerQueuedFollowup}
+            onEditQueued={onEditQueuedFollowup}
           />
         )}
       </div>

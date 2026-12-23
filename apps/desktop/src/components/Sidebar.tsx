@@ -15,6 +15,7 @@ import {
   AgentContextMenuPortal,
   copyTextToClipboard
 } from './sidebar/AgentContextMenu';
+import { CrossDeviceRelayBar } from './sidebar/CrossDeviceRelayBar';
 import { DirtyWorktreeDeleteModal } from './sidebar/DirtyWorktreeDeleteModal';
 import { ProjectTreeSection } from './sidebar/ProjectTreeSection';
 import { SidebarFooter } from './sidebar/SidebarFooter';
@@ -57,6 +58,9 @@ export function Sidebar(props: SidebarProps) {
     onInstallUpdate,
     onOpenUpdateSettings,
     cloudStatus,
+    dismissedRelayDeviceIds,
+    onTakeOverRemoteDevice,
+    onDismissRelayDevice,
     onOpenAccountSync
   } = props;
 
@@ -157,6 +161,17 @@ export function Sidebar(props: SidebarProps) {
             <MagnifyingGlass size={15} weight="regular" aria-hidden="true" />
           </button>
         </div>
+
+        {/* Quiet Cross-Device Live Relay Bar (rendered ONLY when another paired device is running) */}
+        {cloudStatus && onTakeOverRemoteDevice && onDismissRelayDevice && (
+          <CrossDeviceRelayBar
+            locale={locale}
+            cloudStatus={cloudStatus}
+            dismissedDeviceIds={dismissedRelayDeviceIds}
+            onTakeOverDevice={onTakeOverRemoteDevice}
+            onDismissDevice={onDismissRelayDevice}
+          />
+        )}
 
         {/* Body: Pinned -> Projects (<= 2 levels) -> Standalone -> Archived */}
         <div className="fg-scroll-contain flex-1 min-h-0 overflow-y-auto px-3 pb-4 flex flex-col gap-5">

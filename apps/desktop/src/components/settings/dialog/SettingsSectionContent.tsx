@@ -162,6 +162,8 @@ export function SettingsSectionContent({
       updateState={dialogProps.updateState}
       updateChannel={dialogProps.updateChannel}
       onRevealDataDir={dialogProps.onRevealDataDir}
+      onGetStorageStats={dialogProps.onGetStorageStats}
+      onClearSafeCaches={dialogProps.onClearSafeCaches}
       onRestartDaemon={dialogProps.onRestartDaemon}
       onCheckForUpdate={dialogProps.onCheckForUpdate}
       onDownloadUpdate={dialogProps.onDownloadUpdate}

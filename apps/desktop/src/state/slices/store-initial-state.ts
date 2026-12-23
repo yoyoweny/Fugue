@@ -209,7 +209,12 @@ export function buildInitialWorkbenchState(
     workbenchTabsByAgent: initialSnapshot?.workbenchTabsByAgent ?? {},
     activeWorkbenchTabIdByAgent: initialSnapshot?.activeWorkbenchTabIdByAgent ?? {},
     messagesByAgent: initialMessagesByAgent,
-    messagesByAgentId: initialMessagesByAgent
+    messagesByAgentId: initialMessagesByAgent,
+    historyPaginationByAgent: {},
+    queuedFollowupsByAgent: {},
+    turnVersionsByKey: {},
+    lastPeerJumpBack: null,
+    dismissedRelayDeviceIds: []
   };
 }
 

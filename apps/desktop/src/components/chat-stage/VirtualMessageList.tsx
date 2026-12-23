@@ -16,8 +16,11 @@ import type { EffectiveLocale } from '../../i18n';
 import type {
   ArtifactPreviewLanguage,
   ChatTurnMessage,
-  ResolvedUserChoice
+  ResolvedUserChoice,
+  TurnVersionGroup
 } from '../../state/workbench-types';
+import { ownRecordGet } from '../../state/helpers/preferences-storage';
+import { buildTurnVersionKey } from '../../state/slices/quiet-power-ops';
 import { EngineBrandIcon } from '../ui/EngineBrandIcon';
 import { computeThreadHandoffDisplay } from './handoff-display';
 import { MessageBubbleRow } from './MessageBubbleRow';
@@ -61,11 +64,19 @@ export interface VirtualMessageListProps {
   isComposerLocked: boolean;
   latestErrorMsgId?: string;
   lastUserPrompt?: string;
+  turnVersionsByKey?: Readonly<Record<string, TurnVersionGroup>>;
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
   onPreviewArtifact?: (lang: ArtifactPreviewLanguage, code: string) => void;
   onOpenLightbox: (src: string, alt: string) => void;
   onOpenSettings: () => void;
   onRetryError: (errorMsgId: string, prompt: string) => void;
+  onJumpToPeerAgent?: (peerAgentId: string) => void;
+  onRetryWithEngine?: (
+    assistantMessageId: string,
+    targetEngineType: AgentEngineType,
+    targetModelId: string
+  ) => void;
+  onSelectTurnVersion?: (versionKey: string, nextIndex: number) => void;
   onForkFromMessage: (
     messageId: string,
     meta?: { lastMessageId?: string; runId?: string }
@@ -93,11 +104,15 @@ export function VirtualMessageList({
   isComposerLocked,
   latestErrorMsgId,
   lastUserPrompt,
+  turnVersionsByKey,
   onOpenCitation,
   onPreviewArtifact,
   onOpenLightbox,
   onOpenSettings,
   onRetryError,
+  onJumpToPeerAgent,
+  onRetryWithEngine,
+  onSelectTurnVersion,
   onForkFromMessage,
   onRewindToMessage
 }: VirtualMessageListProps) {
@@ -277,6 +292,23 @@ export function VirtualMessageList({
               : '';
           const showAttributionHeader =
             handoffDisplay.showAttributionByMsgId.get(msg.id) ?? true;
+          let precedingUserTurn: number | undefined;
+          if (msg.role === 'assistant') {
+            for (let k = absIndex - 1; k >= 0; k -= 1) {
+              if (messages[k]?.role === 'user') {
+                precedingUserTurn = messages[k]?.turn;
+                break;
+              }
+            }
+          }
+          const versionKey =
+            precedingUserTurn !== undefined
+              ? buildTurnVersionKey(msg.agentId, precedingUserTurn)
+              : undefined;
+          const versionGroup =
+            versionKey && turnVersionsByKey
+              ? ownRecordGet(turnVersionsByKey, versionKey)
+              : undefined;
 
           return (
             <div
@@ -325,11 +357,18 @@ export function VirtualMessageList({
                 canRetryError={canRetryError}
                 retryPrompt={retryPrompt}
                 resolvedChoices={resolvedChoicesByMsgId.get(msg.id)}
+                acpAgents={acpAgents}
+                enabledModels={enabledModels}
+                versionGroup={versionGroup}
+                versionKey={versionKey}
                 onOpenCitation={onOpenCitation}
                 onPreviewArtifact={onPreviewArtifact}
                 onOpenLightbox={onOpenLightbox}
                 onOpenSettings={onOpenSettings}
                 onRetryError={onRetryError}
+                onJumpToPeerAgent={onJumpToPeerAgent}
+                onRetryWithEngine={onRetryWithEngine}
+                onSelectTurnVersion={onSelectTurnVersion}
                 onForkFromMessage={onForkFromMessage}
                 onRewindToMessage={onRewindToMessage}
               />

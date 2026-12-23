@@ -27,14 +27,17 @@ export function CommandPalette({
   projects,
   agents,
   activeAgent,
+  acpAgents,
   enabledModels,
   workspaceTree,
   themePreference,
   onClose,
   onSearchMessages,
   onSelectAgent,
+  onInsertPeerChip,
   onSelectProject,
   onOpenFile,
+  onAttachFileChip,
   onSwitchModel,
   onNewChat,
   onToggleTheme,
@@ -46,15 +49,29 @@ export function CommandPalette({
   const isZh = locale === 'zh-CN';
   const inputRef = useRef<HTMLInputElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const priorFocusRef = useRef<HTMLElement | null>(null);
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const [messageHits, setMessageHits] = useState<SessionSearchHit[]>([]);
   const [searching, setSearching] = useState(false);
 
+  const closeAndRestoreFocus = () => {
+    const prev = priorFocusRef.current;
+    priorFocusRef.current = null;
+    onClose();
+    if (prev && typeof prev.focus === 'function') {
+      window.requestAnimationFrame(() => prev.focus());
+    }
+  };
+
   useEffect(() => {
     if (!open) {
       return;
     }
+    priorFocusRef.current =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
     setQuery('');
     setActiveIndex(0);
     setMessageHits([]);
@@ -109,6 +126,7 @@ export function CommandPalette({
         projects,
         agents,
         activeAgent,
+        acpAgents,
         enabledModels,
         workspaceTree,
         themePreference,
@@ -120,6 +138,7 @@ export function CommandPalette({
       projects,
       agents,
       activeAgent,
+      acpAgents,
       enabledModels,
       workspaceTree,
       themePreference,
@@ -142,6 +161,7 @@ export function CommandPalette({
   }, [open, activeIndex]);
 
   const executeItem = (item: CommandPaletteItem) => {
+    priorFocusRef.current = null;
     onClose();
     switch (item.group) {
       case 'agents':
@@ -157,7 +177,7 @@ export function CommandPalette({
         onSelectAgent(item.hit.agentId);
         return;
       case 'models':
-        onSwitchModel(item.modelId);
+        onSwitchModel(item.modelId, item.engineType);
         return;
       case 'actions':
         switch (item.actionId) {
@@ -183,10 +203,26 @@ export function CommandPalette({
     }
   };
 
+  const executeSecondaryItem = (item: CommandPaletteItem) => {
+    if (item.group === 'agents' && onInsertPeerChip && item.agentId !== activeAgent?.agentId) {
+      priorFocusRef.current = null;
+      onClose();
+      onInsertPeerChip(item.agentId);
+      return;
+    }
+    if (item.group === 'files' && onAttachFileChip) {
+      priorFocusRef.current = null;
+      onClose();
+      onAttachFileChip(item.filePath);
+      return;
+    }
+    executeItem(item);
+  };
+
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      onClose();
+      closeAndRestoreFocus();
       return;
     }
     if (event.key === 'ArrowDown') {
@@ -207,7 +243,11 @@ export function CommandPalette({
       event.preventDefault();
       const selected = items[Math.min(activeIndex, items.length - 1)];
       if (selected) {
-        executeItem(selected);
+        if (event.shiftKey) {
+          executeSecondaryItem(selected);
+        } else {
+          executeItem(selected);
+        }
       }
     }
   };
@@ -220,7 +260,7 @@ export function CommandPalette({
     <>
       <div
         aria-hidden="true"
-        onClick={onClose}
+        onClick={closeAndRestoreFocus}
         className="fixed inset-0 z-[59] bg-[var(--scrim-base)] backdrop-blur-[3px]"
       />
       <div
@@ -229,7 +269,7 @@ export function CommandPalette({
         aria-modal="true"
         data-testid="command-palette"
         aria-label={isZh ? '全局命令面板' : 'Global Command Palette'}
-        className="fg-overlay-motion fixed top-[14vh] left-1/2 z-[60] flex max-h-[min(480px,70vh)] w-[580px] max-w-[calc(100vw-32px)] -translate-x-1/2 flex-col overflow-hidden rounded-2xl bg-[var(--surface-modal-nested)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-dialog-nested)]"
+        className="fg-quiet-enter fixed top-[14vh] left-1/2 z-[60] flex max-h-[min(480px,calc(100vh-96px))] w-[min(580px,calc(100vw-48px))] -translate-x-1/2 flex-col overflow-hidden rounded-[20px] border-t border-t-[var(--specular-top)] bg-[var(--surface-modal-nested)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[var(--shadow-dialog-nested)]"
       >
         <div className="flex h-[48px] shrink-0 items-center gap-2.5 border-b border-[var(--edge-whisper)] px-4">
           <MagnifyingGlass
@@ -270,14 +310,20 @@ export function CommandPalette({
           query={query}
           locale={locale}
           activeIndex={activeIndex}
+          activeAgentId={activeAgent?.agentId}
           themePreference={themePreference}
           onHoverIndex={setActiveIndex}
           onExecute={executeItem}
+          onSecondaryExecute={
+            onInsertPeerChip || onAttachFileChip ? executeSecondaryItem : undefined
+          }
         />
 
         <div className="flex shrink-0 items-center justify-between border-t border-[var(--edge-whisper)] px-3.5 py-1.5 text-[11px] text-[var(--ink-muted)] select-none">
           <span>
-            {isZh ? '↑↓ 选择 · Enter 跳转 · Esc 关闭' : '↑↓ Select · Enter Open · Esc Close'}
+            {isZh
+              ? '↑↓ 选择 · ⏎ 跳转 · ⇧⏎ 插入引用 · Esc 关闭'
+              : '↑↓ Select · ⏎ Open · ⇧⏎ Attach @ref · Esc Close'}
           </span>
           {query.trim().length === 1 && (
             <span>{isZh ? '再输入 1 字以全文检索历史消息' : 'Type 1 more char to search history'}</span>

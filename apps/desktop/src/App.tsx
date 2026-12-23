@@ -169,6 +169,12 @@ export function App() {
         onInstallUpdate={() => void store.installAndRestartUpdate()}
         onOpenUpdateSettings={() => shell.openSettings('general')}
         cloudStatus={chrome.cloudStatus}
+        dismissedRelayDeviceIds={chrome.dismissedRelayDeviceIds}
+        onTakeOverRemoteDevice={() => {
+          void store.syncCloudNow().catch(() => undefined);
+          shell.openAccountSync();
+        }}
+        onDismissRelayDevice={(deviceId) => store.dismissRelayDevice(deviceId)}
         onOpenAccountSync={shell.openAccountSync}
       />
 

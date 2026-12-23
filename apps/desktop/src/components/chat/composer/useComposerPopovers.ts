@@ -34,7 +34,9 @@ export interface UseComposerPopoversParams {
   onChangeExecutionMode?: (mode: ExecutionMode) => void;
   onCompactSession?: () => void | Promise<void>;
   onNewStandaloneChat: () => void;
-  onSubmit: () => void;
+  onSubmit: (options?: { forceSteer?: boolean }) => void;
+  onBackspaceEmpty?: () => void;
+  isWorking?: boolean;
   sendShortcut: SendShortcutPreference;
   isSendBlocked: boolean;
   isDraftMode: boolean;
@@ -57,6 +59,8 @@ export function useComposerPopovers({
   onCompactSession,
   onNewStandaloneChat,
   onSubmit,
+  onBackspaceEmpty,
+  isWorking = false,
   sendShortcut,
   isSendBlocked,
   isDraftMode,
@@ -262,7 +266,27 @@ export function useComposerPopovers({
         return;
       }
     }
+    if (
+      event.key === 'Backspace' &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      onBackspaceEmpty
+    ) {
+      const el = event.currentTarget;
+      if (el.selectionStart === 0 && el.selectionEnd === 0) {
+        onBackspaceEmpty();
+        return;
+      }
+    }
     if (event.key !== 'Enter') {
+      return;
+    }
+    if (event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey && isWorking) {
+      event.preventDefault();
+      if (!isSendBlocked) {
+        onSubmit({ forceSteer: true });
+      }
       return;
     }
     const shouldSend =

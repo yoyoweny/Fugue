@@ -35,6 +35,7 @@ export interface FileExplorerPaneProps {
   onReloadFile: (relPath: string) => void;
   onRefreshTree: () => void;
   onOpenFileFromTree: (relPath: string) => void;
+  onSendPathToChat?: (relPath: string, isDir?: boolean) => void;
   onSaveScrollLine: (tabId: string, scrollLine: number) => void;
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
 }
@@ -55,6 +56,7 @@ export function FileExplorerPane({
   onReloadFile,
   onRefreshTree,
   onOpenFileFromTree,
+  onSendPathToChat,
   onSaveScrollLine,
   onOpenCitation
 }: FileExplorerPaneProps) {
@@ -267,6 +269,7 @@ export function FileExplorerPane({
             treeLoading={treeLoading}
             activeFilePath={activeFilePath}
             onOpenFile={onOpenFileFromTree}
+            onSendPathToChat={onSendPathToChat}
           />
         )}
       </div>

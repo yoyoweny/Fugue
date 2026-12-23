@@ -31,9 +31,17 @@ export interface UseComposerDraftStateParams {
     agentId: string;
     text: string;
     nonce: number;
-    mode?: 'append' | 'replace';
+    mode?: 'append' | 'replace' | 'chip';
     images?: ChatImageAttachment[];
+    peerAgentId?: string;
+    workspaceFilePath?: string;
+    quoteText?: string;
   } | null;
+  onInsertChip?: (chip: {
+    peerAgentId?: string;
+    workspaceFilePath?: string;
+    quoteText?: string;
+  }) => void;
   onConsumeComposerInsert?: () => void;
   composerFocusNonce: number;
   onExtractFileAttachment?: (
@@ -53,6 +61,7 @@ export function useComposerDraftState({
   onPersistDraft,
   onPersistAttachments,
   pendingComposerInsert,
+  onInsertChip,
   onConsumeComposerInsert,
   composerFocusNonce,
   onExtractFileAttachment,
@@ -295,16 +304,38 @@ export function useComposerDraftState({
 
   const consumedInsertNonceRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!pendingComposerInsert || !activeAgent) {
+    if (!pendingComposerInsert) {
       return;
     }
-    if (pendingComposerInsert.agentId !== activeAgent.agentId) {
+    const matchesTarget =
+      pendingComposerInsert.agentId === '__draft__'
+        ? isDraftMode || !activeAgent
+        : Boolean(activeAgent && pendingComposerInsert.agentId === activeAgent.agentId);
+    if (!matchesTarget) {
       return;
     }
     if (consumedInsertNonceRef.current === pendingComposerInsert.nonce) {
       return;
     }
     consumedInsertNonceRef.current = pendingComposerInsert.nonce;
+    if (pendingComposerInsert.mode === 'chip') {
+      onInsertChip?.({
+        ...(pendingComposerInsert.peerAgentId
+          ? { peerAgentId: pendingComposerInsert.peerAgentId }
+          : {}),
+        ...(pendingComposerInsert.workspaceFilePath
+          ? { workspaceFilePath: pendingComposerInsert.workspaceFilePath }
+          : {}),
+        ...(pendingComposerInsert.quoteText ? { quoteText: pendingComposerInsert.quoteText } : {})
+      });
+      setSubmitError(null);
+      window.requestAnimationFrame(() => composerRef.current?.focus());
+      onConsumeComposerInsert?.();
+      return;
+    }
+    if (!activeAgent) {
+      return;
+    }
     const isReplace = pendingComposerInsert.mode === 'replace';
     const snippet = isReplace ? pendingComposerInsert.text : pendingComposerInsert.text.trim();
     const insertedImages = pendingComposerInsert.images ?? [];
@@ -335,7 +366,7 @@ export function useComposerDraftState({
       });
     }
     onConsumeComposerInsert?.();
-  }, [pendingComposerInsert, activeAgent, composerRef, onConsumeComposerInsert, setAttachmentsForKey, setDraftForKey, setSubmitError]);
+  }, [pendingComposerInsert, activeAgent, isDraftMode, composerRef, onInsertChip, onConsumeComposerInsert, setAttachmentsForKey, setDraftForKey, setSubmitError]);
 
   const lastHandledFocusNonceRef = useRef(composerFocusNonce);
   useEffect(() => {

@@ -126,6 +126,7 @@ export interface RightWorkbenchDrawerProps {
   fileTree?: WorkspaceTreeEntry[];
   onLoadFileTree: (subPath?: string) => void | Promise<void>;
   onReadFile: (path: string) => Promise<WorkspaceReadFileRpcResult>;
+  onSendFilePathToChat?: (relPath: string, isDir?: boolean) => void;
 
   // Terminal fallback runner (for web preview outside desktop shell)
   onRunCommand: (command: string) => Promise<WorkspaceRunCommandRpcResult>;

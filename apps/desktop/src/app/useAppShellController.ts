@@ -231,7 +231,8 @@ export function useAppShellController(store: WorkbenchStore) {
     async (
       prompt: string,
       attachments?: readonly ChatImageAttachment[],
-      fileAttachments?: readonly ChatFileAttachment[]
+      fileAttachments?: readonly ChatFileAttachment[],
+      referencedPeerAgentIds?: readonly string[]
     ) => {
       if (!hasAnyActiveModel) {
         openSettings('providers', m.stage.needModelBanner);
@@ -239,7 +240,10 @@ export function useAppShellController(store: WorkbenchStore) {
       }
       const opts = {
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
-        ...(fileAttachments && fileAttachments.length > 0 ? { fileAttachments } : {})
+        ...(fileAttachments && fileAttachments.length > 0 ? { fileAttachments } : {}),
+        ...(referencedPeerAgentIds && referencedPeerAgentIds.length > 0
+          ? { referencedPeerAgentIds }
+          : {})
       };
       if (!activeAgent && chrome.newChatDraft) {
         await store.submitDraftPrompt(prompt, opts);

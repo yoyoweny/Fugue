@@ -205,6 +205,7 @@ export class LocalDaemonGateway {
 
     registerSystemAndCloudRpcMethods({
       registerMethod,
+      orchestrator: this.orchestrator,
       resourceGovernor: options.resourceGovernor,
       runtimeSettings: options.runtimeSettings,
       skillsManager: options.skillsManager,

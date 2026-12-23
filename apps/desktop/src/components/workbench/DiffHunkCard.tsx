@@ -3,6 +3,10 @@ import { ArrowUUpLeft, CaretDown, CaretRight, Check, Plus, X } from '@phosphor-i
 import type { ParsedDiffHunk, ParsedDiffLine } from '@fugue/client-core';
 import type { DiffHunkDecision } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../i18n';
+import {
+  shouldUseChunkedHighlighting,
+  useLazyHighlightVisible
+} from '../../utils/chunked-highlight';
 import type { SyntaxLanguage } from '../../utils/syntax-highlight';
 import { renderSyntaxTokens } from './FileGlyph';
 import type { DiffCommentTarget, DiffInlineReviewComment } from './types';
@@ -53,6 +57,8 @@ export function DiffHunkCard({
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
   const isCollapsed =
     userExpanded !== null ? !userExpanded : decision === 'kept' || decision === 'reverted';
+  const isLargeHunk = shouldUseChunkedHighlighting(hunk.lines.length);
+  const { ref: hunkBodyRef, visible: hunkHighlightReady } = useLazyHighlightVisible(!isLargeHunk);
 
   return (
     <div
@@ -128,7 +134,11 @@ export function DiffHunkCard({
 
       {/* Syntax-Highlighted Unified Diff Lines */}
       {!isCollapsed && (
-        <div className="fg-code-scroll overflow-x-auto bg-[var(--surface-code)] py-1 font-mono text-[12px] leading-[1.6]">
+        <div
+          ref={hunkBodyRef}
+          data-diff-lazy-chunked={isLargeHunk ? 'true' : 'false'}
+          className="fg-code-scroll overflow-x-auto bg-[var(--surface-code)] py-1 font-mono text-[12px] leading-[1.6]"
+        >
           <div className="w-full">
             {hunk.lines.map((line, idx) => {
               if (line.kind === 'no_newline') {
@@ -211,7 +221,9 @@ export function DiffHunkCard({
                       {gutterSign}
                     </span>
                     <span className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] pr-3">
-                      {renderSyntaxTokens(line.text, fileLang)}
+                      {!isLargeHunk || hunkHighlightReady || idx < 120
+                        ? renderSyntaxTokens(line.text, fileLang)
+                        : line.text}
                     </span>
                   </div>
 

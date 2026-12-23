@@ -12,6 +12,8 @@ import type {
   ReasoningEffortLevel,
   SessionCompactRpcResult,
   SessionRewindToMessageRpcResult,
+  SystemClearCachesRpcResult,
+  SystemStorageStatsRpcResult,
   UserChoiceAnswer,
   WorkspaceGitCommitRpcResult,
   WorkspaceGitDiffRpcResult,
@@ -27,10 +29,12 @@ import type {
 import type {
   ArtifactPreviewLanguage,
   OpenWorkbenchTabSpec,
+  QueuedFollowupItem,
   RightPanelTabId,
   WorkbenchPaneTab
 } from '../workbench-types';
 import * as projectsSlice from './projects-slice';
+import * as quietPowerOps from './quiet-power-ops';
 import * as sessionsSlice from './sessions-slice';
 import { WorkbenchStoreBase } from './store-base';
 import type {
@@ -149,6 +153,7 @@ export class WorkbenchStoreWorkspaceLayer extends WorkbenchStoreBase {
       executionMode?: ExecutionMode;
       attachments?: readonly ChatImageAttachment[];
       fileAttachments?: readonly ChatFileAttachment[];
+      referencedPeerAgentIds?: readonly string[];
     }
   ): Promise<void> {
     return sessionsSlice.sendChatMessage(this.ctx, promptText, options);
@@ -284,6 +289,7 @@ export class WorkbenchStoreWorkspaceLayer extends WorkbenchStoreBase {
     options?: {
       attachments?: readonly ChatImageAttachment[];
       fileAttachments?: readonly ChatFileAttachment[];
+      referencedPeerAgentIds?: readonly string[];
     }
   ): Promise<void> {
     return sessionsSlice.submitDraftPrompt(this.ctx, text, options);
@@ -336,5 +342,64 @@ export class WorkbenchStoreWorkspaceLayer extends WorkbenchStoreBase {
   }
   setPreviewUrl(agentId: string, url: string | null): void {
     tabsSlice.setPreviewUrl(this.ctx, agentId, url);
+  }
+
+  loadOlderAgentHistory(agentId: string): Promise<number> {
+    return quietPowerOps.loadOlderAgentHistory(this.ctx, agentId);
+  }
+  enqueueMidRunFollowup(
+    agentId: string,
+    input: {
+      text: string;
+      attachments?: readonly ChatImageAttachment[];
+      fileAttachments?: readonly ChatFileAttachment[];
+      referencedPeerAgentIds?: readonly string[];
+    }
+  ): QueuedFollowupItem | null {
+    return quietPowerOps.enqueueMidRunFollowup(this.ctx, agentId, input);
+  }
+  steerQueuedFollowup(agentId: string, itemId: string): Promise<void> {
+    return quietPowerOps.steerQueuedFollowup(this.ctx, agentId, itemId);
+  }
+  editQueuedFollowup(agentId: string, itemId: string): void {
+    quietPowerOps.editQueuedFollowup(this.ctx, agentId, itemId);
+  }
+  retryTurnWithEngine(
+    agentId: string,
+    assistantMessageId: string,
+    targetEngineType: AgentEngineType,
+    targetModelId: string
+  ): Promise<void> {
+    return quietPowerOps.retryTurnWithEngine(
+      this.ctx,
+      agentId,
+      assistantMessageId,
+      targetEngineType,
+      targetModelId
+    );
+  }
+  selectTurnVersion(versionKey: string, activeIndex: number): void {
+    quietPowerOps.selectTurnVersion(this.ctx, versionKey, activeIndex);
+  }
+  insertComposerChip(
+    agentId: string,
+    chip: { peerAgentId?: string; workspaceFilePath?: string; quoteText?: string }
+  ): void {
+    quietPowerOps.insertComposerChip(this.ctx, agentId, chip);
+  }
+  jumpToPeerAgent(peerAgentId: string): void {
+    quietPowerOps.jumpToPeerAgent(this.ctx, peerAgentId);
+  }
+  dismissPeerJumpBack(): void {
+    quietPowerOps.dismissPeerJumpBack(this.ctx);
+  }
+  dismissRelayDevice(deviceId: string): void {
+    quietPowerOps.dismissRelayDevice(this.ctx, deviceId);
+  }
+  getSystemStorageStats(): Promise<SystemStorageStatsRpcResult> {
+    return quietPowerOps.getSystemStorageStats(this.ctx);
+  }
+  clearSystemSafeCaches(): Promise<SystemClearCachesRpcResult> {
+    return quietPowerOps.clearSystemSafeCaches(this.ctx);
   }
 }

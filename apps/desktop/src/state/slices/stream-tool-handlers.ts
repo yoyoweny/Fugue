@@ -98,6 +98,7 @@ export function handleToolAndCollabEnvelope(
         callId: payload.callId,
         toolName: payload.toolName,
         args: { ...payload.args },
+        ...(payload.peerHandoff !== undefined ? { peerHandoff: payload.peerHandoff } : {}),
         status: 'running',
         startedAt: envelope.timestamp
       };
@@ -133,6 +134,7 @@ export function handleToolAndCollabEnvelope(
             : [...existingSteps, newStep];
           nextMessages[lastAgentMsgIdx] = {
             ...tail,
+            ...(payload.peerHandoff !== undefined ? { peerHandoff: payload.peerHandoff } : {}),
             toolSteps: nextSteps,
             streaming: true
           };
@@ -160,6 +162,7 @@ export function handleToolAndCollabEnvelope(
             runId: envelope.runId,
             ...(activeAgent?.modelId ? { modelId: activeAgent.modelId } : {}),
             ...(activeAgent?.engineType ? { originEngineType: activeAgent.engineType } : {}),
+            ...(payload.peerHandoff !== undefined ? { peerHandoff: payload.peerHandoff } : {}),
             role: 'assistant',
             kind: 'chat',
             turn: nextTurn,
@@ -218,6 +221,7 @@ export function handleToolAndCollabEnvelope(
           }
           return {
             ...m,
+            ...(payload.peerHandoff !== undefined ? { peerHandoff: payload.peerHandoff } : {}),
             toolSteps: m.toolSteps.map((s) =>
               s.callId === payload.callId
                 ? {
@@ -229,6 +233,9 @@ export function handleToolAndCollabEnvelope(
                       ? { diffPreview: payload.diffPreview }
                       : {}),
                     ...(payload.filePath !== undefined ? { filePath: payload.filePath } : {}),
+                    ...(payload.peerHandoff !== undefined
+                      ? { peerHandoff: payload.peerHandoff }
+                      : {}),
                     durationMs: payload.durationMs,
                     finishedAt: envelope.timestamp
                   }

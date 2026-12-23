@@ -72,6 +72,7 @@ export function registerSessionRpcMethods(ctx: SessionRpcRegistrationContext): v
     const projectId = readRpcRequiredString(params, 'projectId');
     const agentId = readRpcRequiredString(params, 'agentId');
     const limit = readRpcOptionalFiniteNumber(params, 'limit');
+    const beforeMessageId = readRpcOptionalString(params, 'beforeMessageId');
     const isRunning = Boolean(sessionHost?.isAgentRunning?.(agentId));
     const rawPending = sessionHost?.listPendingApprovals?.({
       projectId,
@@ -103,6 +104,7 @@ export function registerSessionRpcMethods(ctx: SessionRpcRegistrationContext): v
     const liveAcpHandle = sessionHost?.getLiveAcpHandleOverlay?.(agentId);
     return orchestrator.getAgentHistory(projectId, agentId, {
       ...(limit !== undefined ? { limit: Math.floor(limit) } : {}),
+      ...(beforeMessageId !== undefined ? { beforeMessageId } : {}),
       ...(effectiveApprovals !== undefined ? { livePendingApprovals: effectiveApprovals } : {}),
       ...(effectiveChoices !== undefined ? { livePendingChoices: effectiveChoices } : {}),
       ...(liveAcpHandle !== undefined ? { liveAcpHandle } : {})

@@ -1,16 +1,23 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy, GitFork } from '@phosphor-icons/react';
-import type { AgentEngineType } from '@fugue/protocol';
+import type {
+  AcpAgentDescriptor,
+  AgentEngineType,
+  ProviderModelConfigItem
+} from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../i18n';
 import type {
   ArtifactPreviewLanguage,
   ChatTurnMessage,
-  ResolvedUserChoice
+  ResolvedUserChoice,
+  TurnVersionGroup
 } from '../../state/workbench-types';
 import { ResolvedChoicesStrip } from '../chat/ApprovalChoiceCards';
 import { ThinkingBlock, ToolTimelineBlock } from '../chat/ToolStepTimeline';
 import { MarkdownContent } from '../MarkdownContent';
 import { EngineBrandIcon } from '../ui/EngineBrandIcon';
+import { PeerCollabCard } from './PeerCollabCard';
+import { RetryWithEnginePopover } from './RetryWithEnginePopover';
 import {
   SystemMessageRow,
   copyTextToClipboard,
@@ -34,11 +41,22 @@ export interface MessageBubbleRowProps {
   canRetryError: boolean;
   retryPrompt?: string;
   resolvedChoices?: readonly ResolvedUserChoice[];
+  acpAgents?: readonly AcpAgentDescriptor[];
+  enabledModels?: readonly ProviderModelConfigItem[];
+  versionGroup?: TurnVersionGroup;
+  versionKey?: string;
   onOpenCitation: (docId: string, startLine: number, endLine: number) => void;
   onPreviewArtifact?: (lang: ArtifactPreviewLanguage, code: string) => void;
   onOpenLightbox?: (src: string, alt: string) => void;
   onOpenSettings: () => void;
   onRetryError: (errorMsgId: string, prompt: string) => void;
+  onJumpToPeerAgent?: (peerAgentId: string) => void;
+  onRetryWithEngine?: (
+    assistantMessageId: string,
+    targetEngineType: AgentEngineType,
+    targetModelId: string
+  ) => void;
+  onSelectTurnVersion?: (versionKey: string, nextIndex: number) => void;
   onForkFromMessage: (
     messageId: string,
     meta?: { lastMessageId?: string; runId?: string }
@@ -63,11 +81,18 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
     canRetryError,
     retryPrompt,
     resolvedChoices,
+    acpAgents,
+    enabledModels,
+    versionGroup,
+    versionKey,
     onOpenCitation,
     onPreviewArtifact,
     onOpenLightbox,
     onOpenSettings,
     onRetryError,
+    onJumpToPeerAgent,
+    onRetryWithEngine,
+    onSelectTurnVersion,
     onForkFromMessage,
     onRewindToMessage
   } = props;
@@ -126,6 +151,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
     return (
       <UserMessageRow
         msg={msg}
+        locale={locale}
         m={m}
         userTurnIndex={userTurnIndex}
         settledClass={settledClass}
@@ -134,12 +160,27 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
         canRewind={canRewind}
         isActionBusy={isActionBusy}
         onCopy={() => void handleCopyMessage()}
+        onJumpToPeerAgent={onJumpToPeerAgent}
         onOpenCitation={onOpenCitation}
         onOpenLightbox={onOpenLightbox}
         onRewindToMessage={onRewindToMessage}
       />
     );
   }
+
+  const activeSnapshot =
+    versionGroup && versionGroup.activeIndex < versionGroup.versions.length
+      ? versionGroup.versions[versionGroup.activeIndex]
+      : undefined;
+  const displayedText = activeSnapshot ? activeSnapshot.text : msg.text;
+  const displayedThinking = activeSnapshot ? activeSnapshot.thinking : msg.thinking;
+  const displayedToolSteps = activeSnapshot ? activeSnapshot.toolSteps : msg.toolSteps;
+  const peerSteps = (displayedToolSteps ?? []).filter((step) => Boolean(step.peerHandoff));
+  const regularToolSteps = (displayedToolSteps ?? []).filter((step) => !step.peerHandoff);
+  const standaloneHandoff =
+    peerSteps.length === 0 && msg.peerHandoff && msg.peerHandoff.direction === 'outgoing'
+      ? msg.peerHandoff
+      : undefined;
 
   const assistantCopyLabel = copied ? m.chat.copiedMessage : m.chat.copyMessage;
 
@@ -174,21 +215,47 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
         </div>
       )}
 
-      {msg.thinking && (
+      {displayedThinking && (
         <ThinkingBlock
-          thinking={msg.thinking}
-          hasText={msg.text.trim().length > 0}
+          thinking={displayedThinking}
+          hasText={displayedText.trim().length > 0}
           streaming={Boolean(msg.streaming)}
-          hasToolSteps={Boolean(msg.toolSteps && msg.toolSteps.length > 0)}
+          hasToolSteps={Boolean(displayedToolSteps && displayedToolSteps.length > 0)}
           isActivelyThinking={isActivelyThinking}
           defaultExpanded={defaultExpandThinking}
           locale={locale}
         />
       )}
 
-      {msg.toolSteps && msg.toolSteps.length > 0 && (
+      {peerSteps.map((step) =>
+        step.peerHandoff ? (
+          <PeerCollabCard
+            key={step.callId}
+            locale={locale}
+            handoff={step.peerHandoff}
+            toolStep={step}
+            onJumpToPeerAgent={onJumpToPeerAgent}
+            onOpenCitation={onOpenCitation}
+            copyLabel={m.common.copy}
+            copiedLabel={m.common.copied}
+          />
+        ) : null
+      )}
+
+      {standaloneHandoff && (
+        <PeerCollabCard
+          locale={locale}
+          handoff={standaloneHandoff}
+          onJumpToPeerAgent={onJumpToPeerAgent}
+          onOpenCitation={onOpenCitation}
+          copyLabel={m.common.copy}
+          copiedLabel={m.common.copied}
+        />
+      )}
+
+      {regularToolSteps.length > 0 && (
         <ToolTimelineBlock
-          steps={msg.toolSteps}
+          steps={regularToolSteps}
           locale={locale}
           streaming={Boolean(msg.streaming)}
         />
@@ -198,33 +265,40 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
         <ResolvedChoicesStrip locale={locale} choices={resolvedChoices} />
       )}
 
-      {msg.text.length > 0 && (
-        <MarkdownContent
-          text={msg.text}
-          onOpenCitation={onOpenCitation}
-          onPreviewArtifact={onPreviewArtifact}
-          previewArtifactLabel={locale === 'zh-CN' ? '在画布中预览 ↗' : 'Preview in Canvas ↗'}
-          copyLabel={m.common.copy}
-          copiedLabel={m.common.copied}
-        />
+      {displayedText.length > 0 && (
+        <div
+          data-assistant-selectable-body="true"
+          data-assistant-msg-id={msg.id}
+          data-assistant-last-msg-id={msg.lastMessageId ?? ''}
+          data-assistant-run-id={msg.runId ?? ''}
+        >
+          <MarkdownContent
+            text={displayedText}
+            onOpenCitation={onOpenCitation}
+            onPreviewArtifact={onPreviewArtifact}
+            previewArtifactLabel={locale === 'zh-CN' ? '在画布中预览 ↗' : 'Preview in Canvas ↗'}
+            copyLabel={m.common.copy}
+            copiedLabel={m.common.copied}
+          />
+        </div>
       )}
 
       {!msg.streaming && (
         <div
           data-testid="assistant-msg-actions"
-          className={`mt-1.5 flex h-6 items-center gap-1 transition-opacity duration-150 ${
-            isLatestAssistant
-              ? 'opacity-75 hover:opacity-100 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100'
+          className={`mt-1.5 flex h-7 items-center gap-1 transition-opacity duration-150 ${
+            isLatestAssistant || (versionGroup && versionGroup.versions.length > 0)
+              ? 'opacity-80 hover:opacity-100 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100'
               : 'opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100'
           }`}
         >
-          {msg.text.length > 0 && (
+          {displayedText.length > 0 && (
             <button
               type="button"
               aria-label={assistantCopyLabel}
               title={assistantCopyLabel}
               onClick={() => void handleCopyMessage()}
-              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
             >
               {copied ? (
                 <Check size={14} weight="bold" className="text-[var(--tone-emerald)]" aria-hidden="true" />
@@ -232,6 +306,22 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
                 <Copy size={14} weight="regular" aria-hidden="true" />
               )}
             </button>
+          )}
+          {onRetryWithEngine && (
+            <RetryWithEnginePopover
+              locale={locale}
+              disabled={isActionBusy}
+              acpAgents={acpAgents}
+              enabledModels={enabledModels}
+              currentEngineType={assistantEngineType ?? (msg.originEngineType as AgentEngineType | undefined)}
+              currentModelId={msg.modelId}
+              versionGroup={versionGroup}
+              versionKey={versionKey}
+              onRetryWithEngine={(engineType, modelId) =>
+                onRetryWithEngine(msg.id, engineType, modelId)
+              }
+              onSelectTurnVersion={onSelectTurnVersion}
+            />
           )}
           {canFork && (
             <button
@@ -245,7 +335,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow(props: MessageBub
                   runId: msg.runId
                 })
               }
-              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
             >
               <GitFork size={14} weight="regular" aria-hidden="true" />
             </button>

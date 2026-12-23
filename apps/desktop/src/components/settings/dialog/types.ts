@@ -39,6 +39,8 @@ import {
   type SkillsListRpcResult,
   type SkillsToggleRpcParams,
   type SkillsUpsertRpcParams,
+  type SystemClearCachesRpcResult,
+  type SystemStorageStatsRpcResult,
   type UpdateChannel
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale, type LocalePreference } from '../../../i18n';
@@ -189,6 +191,8 @@ export interface SettingsDialogProps {
   onRemoveMcpServer?: (id: string) => Promise<void>;
   onTestMcpServer?: (id: string) => Promise<void | McpServerRuntimeStatus | undefined>;
   onRevealDataDir?: () => Promise<void>;
+  onGetStorageStats?: () => Promise<SystemStorageStatsRpcResult>;
+  onClearSafeCaches?: () => Promise<SystemClearCachesRpcResult>;
   onCheckForUpdate?: () => Promise<void>;
   onDownloadUpdate?: () => Promise<void>;
   onInstallUpdate?: () => Promise<void>;

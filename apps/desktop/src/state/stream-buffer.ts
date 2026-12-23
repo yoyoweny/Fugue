@@ -261,10 +261,23 @@ export class StreamDeltaBatcher {
       }
 
       const delayMs = isForeground
-        ? (this.flushIntervalMs ?? 24)
+        ? (this.flushIntervalMs ?? 32)
         : (this.backgroundFlushIntervalMs ?? this.flushIntervalMs ?? 96);
       this.scheduledAsBackground = !isForeground;
       const timer = setTimeout(() => {
+        this.scheduledTimer = undefined;
+        if (
+          isForeground &&
+          typeof globalThis.requestAnimationFrame === 'function' &&
+          typeof globalThis.cancelAnimationFrame === 'function'
+        ) {
+          if (this.scheduledHandle === undefined) {
+            this.scheduledHandle = this.scheduler.schedule(() => {
+              this.executeFlush();
+            });
+          }
+          return;
+        }
         this.executeFlush();
       }, delayMs);
       (timer as { unref?: () => void }).unref?.();

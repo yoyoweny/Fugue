@@ -69,6 +69,7 @@ export function getOrchestratorAgentHistory(
   agentId: string,
   options?: {
     limit?: number;
+    beforeMessageId?: string;
     livePendingApprovals?: readonly PersistedPendingApproval[];
     livePendingChoices?: readonly UserChoiceRequest[];
     liveAcpHandle?: LiveAcpHandleOverlay;

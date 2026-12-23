@@ -180,6 +180,9 @@ export function RightWorkbenchHost({
           await store.loadWorkspaceTree(agentId, subPath);
         }}
         onReadFile={(relPath) => store.readWorkspaceFile(agentId, relPath)}
+        onSendFilePathToChat={(relPath) =>
+          store.insertComposerChip(agentId, { workspaceFilePath: relPath })
+        }
         onRunCommand={(command) => store.runWorkspaceCommand(agentId, command)}
         sideChatMessages={drawerSlice.sideChatMessages ?? []}
         sideChatBusy={drawerSlice.sideChatBusy}

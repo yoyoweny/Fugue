@@ -375,3 +375,23 @@ export interface SwarmGetWorkerMessagesRpcResult {
   workerAgentId: string;
   messages: PersistedChatItem[];
 }
+
+export interface SystemStorageStatsRpcResult {
+  dbBytes: number;
+  walBytes: number;
+  freelistBytes: number;
+  artifactsBytes: number;
+  logsBytes: number;
+  totalReclaimableBytes: number;
+  totalBytes: number;
+  autoVacuumMode: 'NONE' | 'FULL' | 'INCREMENTAL';
+  dataDirPath?: string;
+}
+
+export interface SystemClearCachesRpcResult {
+  ok: boolean;
+  freedBytes: number;
+  reclaimedArtifactsCount: number;
+  reclaimedLogFilesCount: number;
+  stats: SystemStorageStatsRpcResult;
+}

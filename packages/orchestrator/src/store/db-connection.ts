@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { SqlRow } from './types.js';
@@ -56,6 +56,7 @@ export class DbConnection {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec('PRAGMA wal_autocheckpoint = 200;');
@@ -153,6 +154,53 @@ export class DbConnection {
     } catch {
       // Best-effort WAL truncation on shutdown.
     }
+  }
+
+  runIncrementalVacuum(pages = 500): void {
+    if (this.closed) {
+      return;
+    }
+    const safePages = Math.max(1, Math.min(10_000, Math.floor(pages)));
+    try {
+      this.db.exec(`PRAGMA incremental_vacuum(${safePages});`);
+    } catch {
+      // Best-effort incremental page reclamation.
+    }
+  }
+
+  getDatabaseStorageStats(): {
+    dbBytes: number;
+    walBytes: number;
+    freelistBytes: number;
+    autoVacuumMode: 'NONE' | 'FULL' | 'INCREMENTAL';
+  } {
+    const safeStatSize = (targetPath: string): number => {
+      try {
+        return statSync(targetPath).size;
+      } catch {
+        return 0;
+      }
+    };
+    const isFileDb = this.dbPath !== ':memory:' && !this.dbPath.startsWith('file:');
+    const dbBytes = isFileDb ? safeStatSize(this.dbPath) : 0;
+    const walBytes = isFileDb ? safeStatSize(`${this.dbPath}-wal`) + safeStatSize(`${this.dbPath}-shm`) : 0;
+    let freelistBytes = 0;
+    let autoVacuumMode: 'NONE' | 'FULL' | 'INCREMENTAL' = 'NONE';
+    if (!this.closed) {
+      try {
+        const pageSizeRow = this.prepare('PRAGMA page_size;').get() as SqlRow | undefined;
+        const freelistRow = this.prepare('PRAGMA freelist_count;').get() as SqlRow | undefined;
+        const autoVacRow = this.prepare('PRAGMA auto_vacuum;').get() as SqlRow | undefined;
+        const pageSize = pageSizeRow ? asNumber(pageSizeRow.page_size, 'page_size') : 4096;
+        const freelistCount = freelistRow ? asNumber(freelistRow.freelist_count, 'freelist_count') : 0;
+        const autoVacNum = autoVacRow ? asNumber(autoVacRow.auto_vacuum, 'auto_vacuum') : 0;
+        freelistBytes = Math.max(0, pageSize * freelistCount);
+        autoVacuumMode = autoVacNum === 2 ? 'INCREMENTAL' : autoVacNum === 1 ? 'FULL' : 'NONE';
+      } catch {
+        // Fallback zeros
+      }
+    }
+    return { dbBytes, walBytes, freelistBytes, autoVacuumMode };
   }
 
   close(): void {

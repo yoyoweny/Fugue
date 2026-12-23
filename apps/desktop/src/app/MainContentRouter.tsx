@@ -62,7 +62,8 @@ export interface MainContentRouterProps {
   onSendPrompt: (
     prompt: string,
     attachments?: readonly ChatImageAttachment[],
-    fileAttachments?: readonly ChatFileAttachment[]
+    fileAttachments?: readonly ChatFileAttachment[],
+    referencedPeerAgentIds?: readonly string[]
   ) => Promise<void>;
   onOpenProviders: () => void;
   onOpenProviderSettings: () => void;

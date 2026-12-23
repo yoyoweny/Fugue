@@ -1,7 +1,8 @@
-import type { RefObject } from 'react';
-import { ArrowUp } from '@phosphor-icons/react';
+import { useCallback, type RefObject } from 'react';
+import { ArrowLeft, ArrowUp, CircleNotch } from '@phosphor-icons/react';
 import type {
   AcpAgentDescriptor,
+  AgentEngineType,
   AgentInstanceSummary,
   ModelProfile,
   ProjectInspectGitRpcResult,
@@ -15,15 +16,18 @@ import type {
   NewChatDraftState
 } from '../../state/workbench-store';
 import type {
+  AgentHistoryPaginationState,
   ArtifactPreviewLanguage,
   ChatTurnMessage,
   MultiAgentDiffCard,
-  ResolvedUserChoice
+  ResolvedUserChoice,
+  TurnVersionGroup
 } from '../../state/workbench-types';
 import { ResolvedChoicesStrip } from '../chat/ApprovalChoiceCards';
 import { TurnMinimap, type TurnMinimapEntry } from '../TurnMinimap';
 import { CodeChangesFold } from './CodeChangesFold';
 import { EmptyAndDraftStage } from './EmptyAndDraftStage';
+import { SelectionMicroBubble } from './SelectionMicroBubble';
 import type { StageViewState } from './types';
 import { VirtualMessageList } from './VirtualMessageList';
 
@@ -80,6 +84,19 @@ export interface StageViewportProps {
   onPreviewArtifact?: (lang: ArtifactPreviewLanguage, code: string) => void;
   onOpenLightbox: (src: string, alt: string) => void;
   onRetryError: (errorMsgId: string, prompt: string) => void;
+  historyPagination?: AgentHistoryPaginationState;
+  onLoadOlderMessages?: () => Promise<number> | void;
+  lastPeerJumpBack?: { fromAgentId: string; fromDisplayName: string; toAgentId: string } | null;
+  onJumpToPeerAgent?: (peerAgentId: string) => void;
+  onDismissPeerJumpBack?: () => void;
+  onQuoteSelection?: (text: string, messageId: string) => void;
+  turnVersionsByKey?: Readonly<Record<string, TurnVersionGroup>>;
+  onRetryWithEngine?: (
+    assistantMessageId: string,
+    targetEngineType: AgentEngineType,
+    targetModelId: string
+  ) => void;
+  onSelectTurnVersion?: (versionKey: string, nextIndex: number) => void;
   onForkFromMessage: (
     messageId: string,
     meta?: { lastMessageId?: string; runId?: string }
@@ -107,12 +124,52 @@ export function StageViewport(props: StageViewportProps) {
     scrollEndRef
   } = props;
 
+  const zh = locale === 'zh-CN';
   const showTurnMinimap = Boolean(
     stageState === 'active-thread' &&
       !isDraftMode &&
       activeAgent &&
       messages.length >= MIN_MESSAGES_FOR_MINIMAP &&
       userTurns.length >= 2
+  );
+
+  const triggerLoadOlderPreservingScroll = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!props.onLoadOlderMessages || !props.historyPagination?.hasMore || props.historyPagination.loadingMore) {
+      return;
+    }
+    const prevHeight = container?.scrollHeight ?? 0;
+    const prevTop = container?.scrollTop ?? 0;
+    void Promise.resolve(props.onLoadOlderMessages()).then(() => {
+      window.requestAnimationFrame(() => {
+        const el = scrollContainerRef.current;
+        if (!el || prevHeight <= 0) return;
+        const delta = el.scrollHeight - prevHeight;
+        if (delta > 0) {
+          el.scrollTop = prevTop + delta;
+        }
+      });
+    });
+  }, [props, scrollContainerRef]);
+
+  const handleViewportScroll = useCallback(() => {
+    props.onScroll();
+    const container = scrollContainerRef.current;
+    if (
+      container &&
+      container.scrollTop < 120 &&
+      props.historyPagination?.hasMore &&
+      !props.historyPagination.loadingMore
+    ) {
+      triggerLoadOlderPreservingScroll();
+    }
+  }, [props, scrollContainerRef, triggerLoadOlderPreservingScroll]);
+
+  const showJumpBack = Boolean(
+    props.lastPeerJumpBack &&
+      activeAgent &&
+      props.lastPeerJumpBack.toAgentId === activeAgent.agentId &&
+      props.onJumpToPeerAgent
   );
 
   return (
@@ -138,7 +195,7 @@ export function StageViewport(props: StageViewportProps) {
 
       <div
         ref={scrollContainerRef}
-        onScroll={props.onScroll}
+        onScroll={handleViewportScroll}
         className="fg-no-scrollbar fg-scroll-contain flex-1 min-h-0 overflow-y-auto px-6 pt-4 pb-8"
       >
         {stageState !== 'active-thread' ? (
@@ -163,6 +220,62 @@ export function StageViewport(props: StageViewportProps) {
           </>
         ) : (
           <div className="mx-auto max-w-[680px]">
+            {showJumpBack && props.lastPeerJumpBack && (
+              <div
+                data-testid="peer-jump-back-bar"
+                className="mb-4 flex items-center justify-between gap-2 rounded-[10px] bg-[var(--surface-field)] px-3 py-1.5 text-[12px] ring-1 ring-inset ring-[var(--edge-whisper)]"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = props.lastPeerJumpBack!.fromAgentId;
+                    props.onDismissPeerJumpBack?.();
+                    props.onJumpToPeerAgent?.(target);
+                  }}
+                  className="inline-flex items-center gap-1.5 font-medium text-[var(--accent-ink)] hover:underline cursor-pointer"
+                >
+                  <ArrowLeft size={12.5} weight="bold" aria-hidden="true" />
+                  <span>
+                    {zh
+                      ? `返回 ${props.lastPeerJumpBack.fromDisplayName}`
+                      : `Back to ${props.lastPeerJumpBack.fromDisplayName}`}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={props.onDismissPeerJumpBack}
+                  className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                >
+                  {zh ? '关闭' : 'Dismiss'}
+                </button>
+              </div>
+            )}
+
+            {props.historyPagination?.hasMore && props.onLoadOlderMessages && (
+              <div className="mb-5 flex justify-center">
+                <button
+                  type="button"
+                  data-testid="load-older-messages-btn"
+                  disabled={props.historyPagination.loadingMore}
+                  onClick={triggerLoadOlderPreservingScroll}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-field)] px-3.5 py-1.5 text-[12px] text-[var(--ink-secondary)] ring-1 ring-inset ring-[var(--edge-whisper)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] disabled:opacity-55 transition-colors cursor-pointer"
+                >
+                  {props.historyPagination.loadingMore && (
+                    <CircleNotch size={12} weight="bold" className="animate-spin" aria-hidden="true" />
+                  )}
+                  <span>
+                    {props.historyPagination.loadingMore
+                      ? zh
+                        ? '正在加载更早消息…'
+                        : 'Loading earlier messages…'
+                      : zh
+                        ? '加载更早消息'
+                        : 'Load earlier messages'}
+                  </span>
+                </button>
+              </div>
+            )}
+
             <VirtualMessageList
               conversationKey={activeAgent?.agentId ?? composerKey}
               messages={messages}
@@ -183,11 +296,15 @@ export function StageViewport(props: StageViewportProps) {
               isComposerLocked={props.isComposerLocked}
               latestErrorMsgId={props.latestErrorMsgId}
               lastUserPrompt={props.lastUserPrompt}
+              turnVersionsByKey={props.turnVersionsByKey}
               onOpenCitation={props.onOpenCitation}
               onPreviewArtifact={props.onPreviewArtifact}
               onOpenLightbox={props.onOpenLightbox}
               onOpenSettings={props.onOpenSettings}
               onRetryError={props.onRetryError}
+              onJumpToPeerAgent={props.onJumpToPeerAgent}
+              onRetryWithEngine={props.onRetryWithEngine}
+              onSelectTurnVersion={props.onSelectTurnVersion}
               onForkFromMessage={props.onForkFromMessage}
               onRewindToMessage={props.onRewindToMessage}
             />
@@ -228,6 +345,16 @@ export function StageViewport(props: StageViewportProps) {
           </div>
         )}
       </div>
+
+      {stageState === 'active-thread' && props.onQuoteSelection && (
+        <SelectionMicroBubble
+          locale={locale}
+          containerRef={scrollContainerRef}
+          canFork={props.canForkAny}
+          onQuoteSelection={props.onQuoteSelection}
+          onForkFromMessage={props.onForkFromMessage}
+        />
+      )}
 
       {stageState === 'active-thread' && showBackToBottom && (
         <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">

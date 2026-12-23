@@ -317,7 +317,9 @@ export function useStageController({
     promptText: string,
     clearDraft: boolean,
     promptAttachments?: readonly ChatImageAttachment[],
-    promptFileAttachments?: readonly ChatFileAttachment[]
+    promptFileAttachments?: readonly ChatFileAttachment[],
+    referencedPeerAgentIds?: readonly string[],
+    options?: { forceSteer?: boolean }
   ) => {
     const trimmed = promptText.trim();
     const attached = promptAttachments ?? [];
@@ -341,13 +343,29 @@ export function useStageController({
       onOpenSettings();
       return;
     }
+    if (isWorking && !options?.forceSteer && props.onEnqueueMidRunFollowup) {
+      props.onEnqueueMidRunFollowup({
+        text: trimmed,
+        ...(attached.length > 0 ? { attachments: attached } : {}),
+        ...(fileAttached.length > 0 ? { fileAttachments: fileAttached } : {}),
+        ...(referencedPeerAgentIds && referencedPeerAgentIds.length > 0
+          ? { referencedPeerAgentIds }
+          : {})
+      });
+      if (clearDraft) clearDraftForKey(sendingKey);
+      setSubmitError(null);
+      return;
+    }
     setSubmitError(null);
     setSubmittingByKey((prev) => ({ ...prev, [sendingKey]: true }));
     try {
       await onSendPrompt(
         trimmed,
         attached.length > 0 ? attached : undefined,
-        fileAttached.length > 0 ? fileAttached : undefined
+        fileAttached.length > 0 ? fileAttached : undefined,
+        referencedPeerAgentIds && referencedPeerAgentIds.length > 0
+          ? referencedPeerAgentIds
+          : undefined
       );
       if (clearDraft) clearDraftForKey(sendingKey);
     } catch (err) {

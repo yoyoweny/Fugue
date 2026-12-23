@@ -33,6 +33,10 @@ export async function sendPrompt(
   const prompt = text.trim();
   const clonedAttachments = cloneAttachments(options?.attachments);
   const clonedFileAttachments = cloneFileAttachments(options?.fileAttachments);
+  const referencedPeerAgentIds =
+    options?.referencedPeerAgentIds && options.referencedPeerAgentIds.length > 0
+      ? Array.from(new Set(options.referencedPeerAgentIds.map((id) => id.trim()).filter(Boolean)))
+      : undefined;
   if (
     !prompt &&
     (!clonedAttachments || clonedAttachments.length === 0) &&
@@ -221,6 +225,9 @@ export async function sendPrompt(
           : {}),
         ...(clonedFileAttachments && clonedFileAttachments.length > 0
           ? { fileAttachments: clonedFileAttachments }
+          : {}),
+        ...(referencedPeerAgentIds && referencedPeerAgentIds.length > 0
+          ? { referencedPeerAgentIds }
           : {})
       });
       if (ctx.isDisposed() || ctx.getClient() !== client) {
@@ -305,6 +312,7 @@ export async function sendChatMessage(
     executionMode?: ExecutionMode;
     attachments?: readonly ChatImageAttachment[];
     fileAttachments?: readonly ChatFileAttachment[];
+    referencedPeerAgentIds?: readonly string[];
   }
 ): Promise<void> {
   return sendPrompt(ctx, promptText, options);

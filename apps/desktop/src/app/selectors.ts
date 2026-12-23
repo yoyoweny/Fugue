@@ -70,6 +70,7 @@ export function useShellChromeSlice(store: WorkbenchStore) {
       acpAgents: s.acpAgents,
       acpHealthById: s.acpHealthById,
       cloudStatus: s.cloudStatus,
+      dismissedRelayDeviceIds: s.dismissedRelayDeviceIds,
       pinnedAgentIds: s.pinnedAgentIds,
       pinnedProjectIds: s.pinnedProjectIds,
       unreadAgentIds: s.unreadAgentIds,

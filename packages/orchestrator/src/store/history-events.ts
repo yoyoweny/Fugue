@@ -270,3 +270,35 @@ export function appendTrailingFailedOrAbortedRun(
     });
   }
 }
+
+export function slicePaginatedChatItems(
+  chatItems: readonly PersistedChatItem[],
+  limit?: number,
+  beforeMessageId?: string
+): {
+  messages: PersistedChatItem[];
+  hasMore: boolean;
+  totalMessageCount: number;
+  oldestMessageId?: string;
+} {
+  const totalMessageCount = chatItems.length;
+  let endIndex = totalMessageCount;
+  const cursor = beforeMessageId?.trim();
+  if (cursor) {
+    const cursorIdx = chatItems.findIndex((item) => item.id === cursor);
+    endIndex = cursorIdx >= 0 ? cursorIdx : 0;
+  }
+  const safeLimit =
+    limit !== undefined && Number.isFinite(limit) && limit > 0
+      ? Math.floor(limit)
+      : undefined;
+  const startIndex = safeLimit !== undefined ? Math.max(0, endIndex - safeLimit) : 0;
+  const messages = chatItems.slice(startIndex, endIndex);
+  const oldestMessageId = messages[0]?.id;
+  return {
+    messages,
+    hasMore: startIndex > 0,
+    totalMessageCount,
+    ...(oldestMessageId !== undefined ? { oldestMessageId } : {})
+  };
+}

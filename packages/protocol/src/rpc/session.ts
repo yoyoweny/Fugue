@@ -138,6 +138,8 @@ export interface SessionGetHistoryRpcParams {
   projectId: string;
   agentId: string;
   limit?: number;
+  /** Optional message ID cursor: returns up to `limit` messages strictly preceding this message. */
+  beforeMessageId?: string;
 }
 
 export interface SessionGetHistoryRpcResult {
@@ -145,6 +147,12 @@ export interface SessionGetHistoryRpcResult {
   agentId: string;
   latestSeq: number;
   messages: PersistedChatItem[];
+  /** True when earlier messages exist before the returned window (`limit` / `beforeMessageId`). */
+  hasMore?: boolean;
+  /** Total persisted chat items available for this agent before pagination slicing. */
+  totalMessageCount?: number;
+  /** Oldest message ID in the returned window for cursor-based backward pagination. */
+  oldestMessageId?: string;
   inspectorTurns: PersistedInspectorTurn[];
   pendingApprovals: PersistedPendingApproval[];
   pendingChoices?: UserChoiceRequest[];

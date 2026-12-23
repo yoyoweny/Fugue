@@ -183,6 +183,7 @@ export class CloudHttpClient {
           method: 'POST',
           headers: {
             Accept: 'application/json',
+            'Accept-Encoding': 'gzip',
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
@@ -259,6 +260,7 @@ export class CloudHttpClient {
         method: params.method,
         headers: {
           Accept: 'application/json',
+          'Accept-Encoding': 'gzip',
           ...(params.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
           ...(token ? { Authorization: `Bearer ${token}` } : {})
         },

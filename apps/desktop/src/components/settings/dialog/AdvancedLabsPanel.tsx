@@ -9,6 +9,8 @@ import {
   type McpUpsertServerRpcParams,
   type PreferencesUpdateRpcParams,
   type ProviderVaultState,
+  type SystemClearCachesRpcResult,
+  type SystemStorageStatsRpcResult,
   type UpdateChannel
 } from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../../i18n';
@@ -17,6 +19,7 @@ import { SegmentedControl } from '../../ui/SegmentedControl';
 import { Switch } from '../../ui/Switch';
 import { McpSettingsPanel } from '../McpSettingsPanel';
 import { FLAT_SECTION_HEADING_CLASS } from '../shared';
+import { StorageCacheSection } from './StorageCacheSection';
 import { UpdatesAndDataSection } from './UpdatesAndDataSection';
 
 export interface AdvancedLabsPanelProps {
@@ -38,6 +41,8 @@ export interface AdvancedLabsPanelProps {
   updateState?: AppUpdateState;
   updateChannel?: UpdateChannel;
   onRevealDataDir?: () => Promise<void>;
+  onGetStorageStats?: () => Promise<SystemStorageStatsRpcResult>;
+  onClearSafeCaches?: () => Promise<SystemClearCachesRpcResult>;
   onRestartDaemon?: () => Promise<void> | void;
   onCheckForUpdate?: () => Promise<void>;
   onDownloadUpdate?: () => Promise<void>;
@@ -66,6 +71,8 @@ export function AdvancedLabsPanel({
   updateState,
   updateChannel,
   onRevealDataDir,
+  onGetStorageStats,
+  onClearSafeCaches,
   onRestartDaemon,
   onCheckForUpdate,
   onDownloadUpdate,
@@ -191,7 +198,16 @@ export function AdvancedLabsPanel({
         />
       </div>
 
-      {/* Section 3: Updates & Data Directory */}
+      {/* Section 3: Storage & Cache */}
+      <StorageCacheSection
+        locale={locale}
+        resetNonce={resetNonce}
+        onGetStorageStats={onGetStorageStats}
+        onClearSafeCaches={onClearSafeCaches}
+        onError={onError}
+      />
+
+      {/* Section 4: Updates & Data Directory */}
       <UpdatesAndDataSection
         locale={locale}
         resetNonce={resetNonce}

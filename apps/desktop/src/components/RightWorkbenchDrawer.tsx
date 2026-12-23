@@ -186,6 +186,7 @@ export function RightWorkbenchDrawer(props: RightWorkbenchDrawerProps) {
             onReloadFile={(relPath) => void ctrl.loadFileIntoCache(relPath, true)}
             onRefreshTree={() => void ctrl.handleRefreshTree()}
             onOpenFileFromTree={ctrl.handleOpenFileFromTree}
+            onSendPathToChat={props.onSendFilePathToChat}
             onSaveScrollLine={(tabId, nextLine) => onUpdateTab(tabId, { scrollLine: nextLine })}
             onOpenCitation={onOpenCitation}
           />

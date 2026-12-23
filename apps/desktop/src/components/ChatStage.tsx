@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getMessages } from '../i18n';
 import { GENERAL_PROJECT_ID } from '../state/workbench-store';
 import { ChatComposer } from './chat/ChatComposer';
+import { assemblePromptWithChips } from './chat/composer/composer-chips-types';
+import { useComposerChips } from './chat/composer/useComposerChips';
 import { computeThreadHandoffDisplay } from './chat-stage/handoff-display';
 import { StageActionDock } from './chat-stage/StageActionDock';
 import { StageOverlays } from './chat-stage/StageOverlays';
@@ -74,6 +76,18 @@ export function ChatStage(props: ChatStageProps) {
     setSubmitError(null);
   }, [composerKey]);
 
+  const draftSetRef = useRef<(next: string | ((prev: string) => string)) => void>(() => undefined);
+  const chipState = useComposerChips({
+    composerKey,
+    activeAgentId: activeAgent?.agentId,
+    allAgents: props.allAgents ?? props.projectAgents,
+    onExpandSnippetIntoDraft: (snippetText) => {
+      draftSetRef.current((prev) =>
+        prev.trim().length > 0 ? `${prev.trimEnd()}\n\n${snippetText}` : snippetText
+      );
+    }
+  });
+
   const draftState = useComposerDraftState({
     composerKey,
     composerRef,
@@ -85,11 +99,17 @@ export function ChatStage(props: ChatStageProps) {
     onPersistDraft: props.onPersistDraft,
     onPersistAttachments: props.onPersistAttachments,
     pendingComposerInsert: props.pendingComposerInsert ?? null,
+    onInsertChip: (chip) => {
+      if (chip.peerAgentId) chipState.addPeerChipById(chip.peerAgentId);
+      if (chip.workspaceFilePath) chipState.addFilePathChip({ path: chip.workspaceFilePath });
+      if (chip.quoteText) chipState.addQuoteChip(chip.quoteText);
+    },
     onConsumeComposerInsert: props.onConsumeComposerInsert,
     composerFocusNonce: props.composerFocusNonce ?? 0,
     onExtractFileAttachment: props.onExtractFileAttachment,
     setSubmitError
   });
+  draftSetRef.current = draftState.setDraft;
 
   const modelState = useModelSelectionState(props, composerKey, isDraftMode);
 
@@ -98,8 +118,9 @@ export function ChatStage(props: ChatStageProps) {
       draftState.setDraftForKey(targetKey, '');
       draftState.setAttachmentsForKey(targetKey, []);
       draftState.setFileAttachmentsForKey(targetKey, []);
+      chipState.clearChipsForKey(targetKey);
     },
-    [draftState]
+    [chipState, draftState]
   );
 
   const ctrl = useStageController({
@@ -224,6 +245,18 @@ export function ChatStage(props: ChatStageProps) {
         onPreviewArtifact={props.onPreviewArtifact ? ctrl.stableOnPreviewArtifact : undefined}
         onOpenLightbox={ctrl.stableOnOpenLightbox}
         onRetryError={ctrl.stableOnRetryError}
+        historyPagination={props.historyPagination}
+        onLoadOlderMessages={props.onLoadOlderMessages}
+        lastPeerJumpBack={props.lastPeerJumpBack}
+        onJumpToPeerAgent={props.onJumpToPeerAgent ?? props.onSelectAgent}
+        onDismissPeerJumpBack={props.onDismissPeerJumpBack}
+        onQuoteSelection={(text, messageId) => {
+          chipState.addQuoteChip(text, messageId);
+          window.requestAnimationFrame(() => composerRef.current?.focus());
+        }}
+        turnVersionsByKey={props.turnVersionsByKey}
+        onRetryWithEngine={props.onRetryWithEngine}
+        onSelectTurnVersion={props.onSelectTurnVersion}
         onForkFromMessage={ctrl.stableOnForkFromMessage}
         onRewindToMessage={ctrl.stableOnRewindToMessage}
       />
@@ -239,6 +272,9 @@ export function ChatStage(props: ChatStageProps) {
         executionMode={executionMode}
         pendingChoices={pendingChoices}
         pendingApprovals={ctrl.pendingApprovals}
+        queuedFollowups={props.queuedFollowups}
+        onSteerQueuedFollowup={props.onSteerQueuedFollowup}
+        onEditQueuedFollowup={props.onEditQueuedFollowup}
         resolvedPolicy={modelState.resolvedPolicy}
         defaultDirectoryScope={resolvedDefaultDirScope}
         onApprovePlan={props.onApprovePlan}
@@ -332,14 +368,30 @@ export function ChatStage(props: ChatStageProps) {
           labsSwarmEnabled={props.labsSwarmEnabled ?? false}
           developerDiagnosticsEnabled={props.developerDiagnosticsEnabled ?? false}
           onToggleSwarmMode={props.onToggleSwarmMode}
-          onSubmit={() =>
+          chips={chipState.chips}
+          highlightedPeerId={chipState.highlightedPeerId}
+          onAddPeerChip={(peer) => chipState.addPeerChip(peer)}
+          onAddFilePathChip={(file) => chipState.addFilePathChip(file)}
+          onAddPastedSnippet={(text, lines, chars) =>
+            chipState.addPastedSnippet(text, lines, chars)
+          }
+          onRemovePeerChip={chipState.removePeerChip}
+          onRemoveFilePathChip={chipState.removeFilePathChip}
+          onRemoveQuoteChip={chipState.removeQuoteChip}
+          onRemovePastedSnippet={chipState.removePastedSnippet}
+          onExpandPastedSnippet={chipState.expandPastedSnippet}
+          onRemoveLastChip={chipState.removeLastChip}
+          onSubmit={(opts) => {
+            const assembled = assemblePromptWithChips(draftState.draft, chipState.chips);
             void ctrl.triggerPromptSend(
-              draftState.draft,
+              assembled.promptText,
               true,
               draftState.attachments,
-              draftState.fileAttachments
-            )
-          }
+              draftState.fileAttachments,
+              assembled.referencedPeerAgentIds,
+              opts
+            );
+          }}
           onAbortRun={props.onAbortRun}
           onOpenSettings={props.onOpenSettings}
           onOpenPermissionSettings={props.onOpenPermissionSettings}

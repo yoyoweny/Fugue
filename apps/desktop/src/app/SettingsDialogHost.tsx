@@ -202,6 +202,8 @@ export function SettingsDialogHost({
           await store.testMcpServer(id);
         }}
         onRevealDataDir={() => revealDataDir()}
+        onGetStorageStats={() => store.getSystemStorageStats()}
+        onClearSafeCaches={() => store.clearSystemSafeCaches()}
         onCheckForUpdate={() => store.checkForUpdate({ silent: false, source: 'settings' })}
         onDownloadUpdate={() => store.downloadUpdate({ silent: false })}
         onInstallUpdate={() => store.installAndRestartUpdate()}
