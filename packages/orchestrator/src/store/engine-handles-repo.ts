@@ -233,6 +233,13 @@ export class EngineHandlesRepo {
     return Number(res.changes ?? 0);
   }
 
+  deleteByEngine(engineType: AgentEngineType): number {
+    const res = this.conn
+      .prepare('DELETE FROM session_engine_handles WHERE engine_type = ?')
+      .run(engineType);
+    return Number(res.changes ?? 0);
+  }
+
   /**
    * Invalidates any engine handle whose synced turn watermark exceeds `maxValidTurn`,
    * has an active `acp_session_id` at watermark 0, or on full rewind to turn 0,

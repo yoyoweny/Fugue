@@ -139,6 +139,7 @@ export interface CloudServerConfig {
   wsHeartbeatIntervalMs: number;
   wsHeartbeatTimeoutMs?: number;
   maxDevicesPerUser: number;
+  agentsManifestPath?: string;
   tls?: CloudTlsConfig;
   oauth: {
     github: GitHubOAuthConfig;

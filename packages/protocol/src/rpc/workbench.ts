@@ -1,3 +1,4 @@
+import type { AcpRegistryMirrorId } from '../acp-lifecycle.js';
 import type { SwarmSessionSnapshot } from '../swarm.js';
 import type {
   ExecutionPermissionMode,
@@ -54,6 +55,8 @@ export interface GeneralUserPreferences {
   shareCrossEngineMemory?: boolean;
   /** When true, allows peer agents (Native and MCP-capable ACP) to message each other (default: true). */
   allowPeerAgentCollaboration?: boolean;
+  /** Preferred npm registry mirror for Fugue-managed ACP CLI installs & updates (`'official'` or `'npmmirror'`). */
+  acpRegistryMirror?: AcpRegistryMirrorId;
 }
 
 export const DEFAULT_GENERAL_USER_PREFERENCES: Readonly<GeneralUserPreferences> = {

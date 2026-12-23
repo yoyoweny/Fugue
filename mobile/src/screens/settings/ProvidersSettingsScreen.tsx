@@ -25,6 +25,7 @@ const VENDOR_ENGINE_ICON: Record<DirectVendorSlotId, string> = {
 export interface ProvidersSettingsScreenProps
   extends SettingsSubScreenCommonProps {
   onSelectProvider: (slotId: DirectVendorSlotId) => void;
+  onSelectHostAgent?: (agent: { engineType: string; displayName: string }) => void;
   onOpenSkillsMemory?: () => void;
 }
 
@@ -35,6 +36,7 @@ export function ProvidersSettingsScreen({
   t,
   locale,
   onSelectProvider,
+  onSelectHostAgent,
   onOpenSkillsMemory
 }: ProvidersSettingsScreenProps) {
   const isRealtimeSynced = Boolean(
@@ -72,6 +74,7 @@ export function ProvidersSettingsScreen({
         palette={palette}
         t={t}
         locale={locale}
+        onSelectAgent={onSelectHostAgent}
       />
 
       <View>

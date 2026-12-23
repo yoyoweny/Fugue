@@ -6,6 +6,7 @@ import type { CloudStateStore } from './state-store.js';
 import {
   BLOCKED_RELAY_RPC_METHODS,
   BLOCKED_RELAY_RPC_PREFIXES,
+  E2EE_REQUIRED_RELAY_METHODS,
   isRecord,
   type UnlockedE2eeState
 } from './types.js';
@@ -333,7 +334,11 @@ export async function handleIncomingRelayFrame(
     }
     const cleanMethod = method.trim();
 
-    if (!frame.encryptedPayload && unlocked && !PLAINTEXT_DISCOVERY_RELAY_METHODS.has(cleanMethod)) {
+    if (
+      !frame.encryptedPayload &&
+      (E2EE_REQUIRED_RELAY_METHODS.has(cleanMethod) ||
+        (unlocked && !PLAINTEXT_DISCOVERY_RELAY_METHODS.has(cleanMethod)))
+    ) {
       sendResponse({
         ok: false,
         error: {

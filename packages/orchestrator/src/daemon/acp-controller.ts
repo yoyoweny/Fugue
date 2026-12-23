@@ -3,20 +3,26 @@ import {
   resolveEnginePeerCollabCapability,
   type AcpAgentDescriptor,
   type AcpAgentHealthStatus,
+  type AcpAgentInstallProgress,
   type AcpConfigureAgentRpcParams,
   type AcpListAgentsRpcParams,
   type AcpProbeAgentsRpcParams,
   type AcpProbeAgentsRpcResult,
   type AcpRemoveCustomAgentRpcResult
 } from '@fugue/protocol';
+import type { ManagedAcpLifecycleService } from '../acp-manager/index.js';
 import type { GatewayAcpController } from '../gateway.js';
 import { OrchestratorValidationError } from '../orchestrator.js';
 import { buildUpsertedAcpAgent, resolveCanonicalAcpAgentId, type RuntimeSettingsStore, type StoredAcpAgentConfig } from '../runtime-config.js';
 import type { AgentSessionHost } from '../session-host.js';
+import {
+  buildAcpDiagnoseInput,
+  createAcpLifecycleMethods,
+  enrichAcpDescriptor
+} from './acp-lifecycle-wiring.js';
 import { toAcpBridgeMetadata } from './bridge-configurator.js';
 import {
   discoverAcpMetadataOnHealthyProbe,
-  mergeProcessEnv,
   resolveDescriptorMetadata,
   withProbeAndDiscoveredState
 } from './acp-metadata-discovery.js';
@@ -26,6 +32,9 @@ export function createDaemonAcpController(deps: {
   runtimeSettings: RuntimeSettingsStore;
   sessionHost: AgentSessionHost;
   acpBridgeFactory: DaemonAcpBridgeFactory;
+  lifecycleService?: ManagedAcpLifecycleService;
+  deleteEngineHandles?: (engineType: StoredAcpAgentConfig['engineType']) => void;
+  onLifecycleProgress?: (progress: AcpAgentInstallProgress) => void;
   diagnoseHealth?: typeof diagnoseAcpAgentHealth;
   preferDiagnoseHealth?: boolean;
   now?: () => number;
@@ -105,7 +114,7 @@ export function createDaemonAcpController(deps: {
       : { ...ACP_BRIDGE_CAPABILITIES };
     const peerCollabCapability =
       baseCapabilities.peerCollabCapability ?? resolveEnginePeerCollabCapability(cfg.engineType);
-    return {
+    return enrichAcpDescriptor({
       engineType: cfg.engineType,
       presetId: cfg.presetId,
       id: cfg.id,
@@ -135,7 +144,7 @@ export function createDaemonAcpController(deps: {
         ...baseCapabilities,
         peerCollabCapability
       }
-    };
+    }, deps.runtimeSettings, deps.lifecycleService);
   };
 
   const withProbeState = withProbeAndDiscoveredState;
@@ -151,10 +160,8 @@ export function createDaemonAcpController(deps: {
     isRemovingAgent(id) || getProbeGen(id) !== gen || !deps.runtimeSettings.getStoredAcpAgent(id);
 
   const diagnoseAndPersist = async (cfg: StoredAcpAgentConfig, gen = getProbeGen(cfg.id)): Promise<AcpAgentDescriptor | undefined> => {
-    const diag = await diagnoseHealth(
-      { presetId: cfg.presetId, displayName: cfg.displayName, command: cfg.command },
-      { probe: true, ...(cfg.env ? { env: mergeProcessEnv(cfg.env) } : {}) }
-    );
+    const diagInput = buildAcpDiagnoseInput(cfg, deps.lifecycleService);
+    const diag = await diagnoseHealth(diagInput.target, diagInput.options);
     if (isProbeStale(cfg.id, gen)) return resolveStaleDescriptor(cfg.id);
     cachedDiagnostics.set(cfg.engineType, diag);
     const persistedStatus = diag.status === 'available' ? 'ready' : diag.status;
@@ -190,124 +197,23 @@ export function createDaemonAcpController(deps: {
     return descriptor;
   };
 
-  return {
-    listAgents: async (params?: AcpListAgentsRpcParams): Promise<AcpAgentDescriptor[]> => {
-      const stored = deps.runtimeSettings.listStoredAcpAgents();
-      // Option A zero-unsolicited-probe: only actively probe enabled CLIs when explicitly requested
-      // or when user previously authorized `autoProbeLocalAcpOnBoot: true`.
-      const autoProbe = deps.runtimeSettings.getGeneralPreferences().autoProbeLocalAcpOnBoot === true;
-      const shouldProbe =
-        params?.probeNow === true || (params?.probeNow !== false && autoProbe);
-      const results = await Promise.all(
-        stored.map((cfg) => (cfg.enabled && shouldProbe ? probeAndPersist(cfg) : toAcpAgentDescriptor(cfg, false)))
-      );
-      return results.filter(
-        (d): d is AcpAgentDescriptor =>
-          d !== undefined && !isRemovingAgent(d.id) && deps.runtimeSettings.getStoredAcpAgent(d.id) !== undefined
-      );
-    },
-    probeAgents: async (params?: AcpProbeAgentsRpcParams): Promise<AcpProbeAgentsRpcResult> => {
-      const filterSet =
-        Array.isArray(params?.presetIds) && params.presetIds.length > 0
-          ? new Set<string>(params.presetIds)
-          : undefined;
-      const enableReady = params?.enableReady !== false;
-      const persistAutoProbe = params?.persistAutoProbe !== false;
+  const listAgents = async (params?: AcpListAgentsRpcParams): Promise<AcpAgentDescriptor[]> => {
+    const stored = deps.runtimeSettings.listStoredAcpAgents();
+    // Option A zero-unsolicited-probe: only actively probe enabled CLIs when explicitly requested
+    // or when user previously authorized `autoProbeLocalAcpOnBoot: true`.
+    const autoProbe = deps.runtimeSettings.getGeneralPreferences().autoProbeLocalAcpOnBoot === true;
+    const shouldProbe =
+      params?.probeNow === true || (params?.probeNow !== false && autoProbe);
+    const results = await Promise.all(
+      stored.map((cfg) => (cfg.enabled && shouldProbe ? probeAndPersist(cfg) : toAcpAgentDescriptor(cfg, false)))
+    );
+    return results.filter(
+      (d): d is AcpAgentDescriptor =>
+        d !== undefined && !isRemovingAgent(d.id) && deps.runtimeSettings.getStoredAcpAgent(d.id) !== undefined
+    );
+  };
 
-      const stored = deps.runtimeSettings.listStoredAcpAgents();
-      const descriptors: AcpAgentDescriptor[] = [];
-
-      const pushStaleIfPresent = async (id: string): Promise<void> => {
-        const latest = await resolveStaleDescriptor(id);
-        if (latest) descriptors.push(latest);
-      };
-
-      for (const snapshot of stored) {
-        const cfg = isRemovingAgent(snapshot.id) ? undefined : deps.runtimeSettings.getStoredAcpAgent(snapshot.id);
-        if (!cfg) continue;
-        if (filterSet && !filterSet.has(cfg.presetId) && !filterSet.has(cfg.id)) {
-          const skippedDesc = await toAcpAgentDescriptor(cfg, false);
-          if (!isRemovingAgent(cfg.id) && deps.runtimeSettings.getStoredAcpAgent(cfg.id)) {
-            descriptors.push(skippedDesc);
-          }
-          continue;
-        }
-
-        const probeGen = getProbeGen(cfg.id);
-        const diag = await diagnoseHealth(
-          { presetId: cfg.presetId, displayName: cfg.displayName, command: cfg.command },
-          { probe: true, ...(cfg.env ? { env: mergeProcessEnv(cfg.env) } : {}) }
-        );
-        if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
-        cachedDiagnostics.set(cfg.engineType, diag);
-        const persistedStatus = diag.status === 'available' ? 'ready' : diag.status;
-
-        if (diag.status === 'available' && (enableReady || cfg.enabled)) {
-          let activeCfg = cfg;
-          if (!cfg.enabled && enableReady) {
-            activeCfg = await deps.runtimeSettings.upsertStoredAcpAgent({
-              id: cfg.id, presetId: cfg.presetId, displayName: cfg.displayName,
-              enabled: true, command: cfg.command, args: [...cfg.args],
-              ...(cfg.env !== undefined ? { env: { ...cfg.env } } : {}),
-              ...(cfg.defaultModel !== undefined ? { defaultModel: cfg.defaultModel } : {}),
-              ...(cfg.fallbackModelId !== undefined ? { fallbackModelId: cfg.fallbackModelId } : {})
-            });
-            if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
-          }
-          const existingStatus = await deps.sessionHost.probeBridgeStatus(activeCfg.engineType, false);
-          if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
-          if (!existingStatus.enabled) {
-            const bridgeInstance = deps.acpBridgeFactory(activeCfg);
-            deps.sessionHost.registerBridge(bridgeInstance, toAcpBridgeMetadata(activeCfg));
-            deps.sessionHost.setBridgeFallbackModelId(activeCfg.engineType, activeCfg.fallbackModelId ?? null);
-          }
-          const discoveredMeta = await discoverAcpMetadataOnHealthyProbe(activeCfg, deps.sessionHost);
-          if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
-          await deps.runtimeSettings.recordStoredAcpAgentProbe(activeCfg.id, 'ready', diag.detail, discoveredMeta);
-          if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
-          deps.sessionHost.setBridgeKnownAvailability(activeCfg.engineType, true);
-          const cleanDiagDetail = diag.detail?.trim() || undefined;
-          const desc = await toAcpAgentDescriptor(withProbeState(activeCfg, 'ready', cleanDiagDetail, discoveredMeta), false);
-          if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
-          descriptors.push({
-            ...desc, available: true, healthStatus: 'ready',
-            ...(cleanDiagDetail ? { detail: cleanDiagDetail } : {})
-          });
-          continue;
-        }
-
-        await deps.runtimeSettings.recordStoredAcpAgentProbe(cfg.id, persistedStatus, diag.detail);
-        if (isProbeStale(cfg.id, probeGen)) {
-          if (!deps.runtimeSettings.getStoredAcpAgent(cfg.id)) cachedDiagnostics.delete(cfg.engineType);
-          await pushStaleIfPresent(cfg.id);
-          continue;
-        }
-        deps.sessionHost.setBridgeKnownAvailability(cfg.engineType, false);
-        const desc = await toAcpAgentDescriptor(withProbeState(cfg, persistedStatus, diag.detail), false);
-        if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
-        const effectiveHealthStatus: AcpAgentHealthStatus = !desc.enabled
-          ? persistedStatus === 'auth_required' || persistedStatus === 'missing_binary'
-            ? persistedStatus
-            : 'disabled'
-          : persistedStatus === 'ready'
-            ? 'error'
-            : persistedStatus;
-        descriptors.push({
-          ...desc, available: false, healthStatus: effectiveHealthStatus,
-          ...(diag.detail ? { detail: diag.detail } : {})
-        });
-      }
-
-      if (persistAutoProbe) {
-        await deps.runtimeSettings.updateGeneralPreferences({ autoProbeLocalAcpOnBoot: true });
-      }
-      deps.onCapabilitiesChanged();
-      const liveDescriptors = descriptors.filter(
-        (d) => !isRemovingAgent(d.id) && deps.runtimeSettings.getStoredAcpAgent(d.id) !== undefined
-      );
-      return { agents: liveDescriptors, probedAt: (deps.now ?? Date.now)() };
-    },
-    configureAgent: async (params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor> => {
+  const configureAgent = async (params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor> => {
       const validated = buildUpsertedAcpAgent(params, (id) => deps.runtimeSettings.getStoredAcpAgent(id));
       let configGen = bumpProbeGen(validated.id);
       cachedDiagnostics.delete(validated.engineType);
@@ -368,7 +274,109 @@ export function createDaemonAcpController(deps: {
       if (staleAfterDesc) return staleAfterDesc;
       deps.onCapabilitiesChanged();
       return descriptor;
+    };
+
+  const probeAgents = async (params?: AcpProbeAgentsRpcParams): Promise<AcpProbeAgentsRpcResult> => {
+    const filterSet =
+      Array.isArray(params?.presetIds) && params.presetIds.length > 0
+        ? new Set<string>(params.presetIds)
+        : undefined;
+    // Founder rule: passive/default probe NEVER auto-enables external binaries unless explicitly opted in.
+    const enableReady = params?.enableReady === true;
+    const persistAutoProbe = params?.persistAutoProbe !== false;
+    const stored = deps.runtimeSettings.listStoredAcpAgents();
+    const descriptors: AcpAgentDescriptor[] = [];
+    const pushStaleIfPresent = async (id: string): Promise<void> => {
+      const latest = await resolveStaleDescriptor(id);
+      if (latest) descriptors.push(latest);
+    };
+    for (const snapshot of stored) {
+      const cfg = isRemovingAgent(snapshot.id) ? undefined : deps.runtimeSettings.getStoredAcpAgent(snapshot.id);
+      if (!cfg) continue;
+      if (filterSet && !filterSet.has(cfg.presetId) && !filterSet.has(cfg.id)) {
+        const skippedDesc = await toAcpAgentDescriptor(cfg, false);
+        if (!isRemovingAgent(cfg.id) && deps.runtimeSettings.getStoredAcpAgent(cfg.id)) descriptors.push(skippedDesc);
+        continue;
+      }
+      const probeGen = getProbeGen(cfg.id);
+      const diagInput = buildAcpDiagnoseInput(cfg, deps.lifecycleService);
+      const diag = await diagnoseHealth(diagInput.target, diagInput.options);
+      if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
+      cachedDiagnostics.set(cfg.engineType, diag);
+      const persistedStatus = diag.status === 'available' ? 'ready' : diag.status;
+      if (diag.status === 'available' && (enableReady || cfg.enabled)) {
+        let activeCfg = cfg;
+        if (!cfg.enabled && enableReady) {
+          activeCfg = await deps.runtimeSettings.upsertStoredAcpAgent({
+            id: cfg.id, presetId: cfg.presetId, displayName: cfg.displayName,
+            enabled: true, command: cfg.command, args: [...cfg.args],
+            ...(cfg.env !== undefined ? { env: { ...cfg.env } } : {}),
+            ...(cfg.defaultModel !== undefined ? { defaultModel: cfg.defaultModel } : {}),
+            ...(cfg.fallbackModelId !== undefined ? { fallbackModelId: cfg.fallbackModelId } : {})
+          });
+          if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
+        }
+        const existingStatus = await deps.sessionHost.probeBridgeStatus(activeCfg.engineType, false);
+        if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
+        if (!existingStatus.enabled) {
+          const bridgeInstance = deps.acpBridgeFactory(activeCfg);
+          deps.sessionHost.registerBridge(bridgeInstance, toAcpBridgeMetadata(activeCfg));
+          deps.sessionHost.setBridgeFallbackModelId(activeCfg.engineType, activeCfg.fallbackModelId ?? null);
+        }
+        const discoveredMeta = await discoverAcpMetadataOnHealthyProbe(activeCfg, deps.sessionHost);
+        if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
+        await deps.runtimeSettings.recordStoredAcpAgentProbe(activeCfg.id, 'ready', diag.detail, discoveredMeta);
+        if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
+        deps.sessionHost.setBridgeKnownAvailability(activeCfg.engineType, true);
+        const cleanDiagDetail = diag.detail?.trim() || undefined;
+        const desc = await toAcpAgentDescriptor(withProbeState(activeCfg, 'ready', cleanDiagDetail, discoveredMeta), false);
+        if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
+        descriptors.push({ ...desc, available: true, healthStatus: 'ready', ...(cleanDiagDetail ? { detail: cleanDiagDetail } : {}) });
+        continue;
+      }
+      await deps.runtimeSettings.recordStoredAcpAgentProbe(cfg.id, persistedStatus, diag.detail);
+      if (isProbeStale(cfg.id, probeGen)) {
+        if (!deps.runtimeSettings.getStoredAcpAgent(cfg.id)) cachedDiagnostics.delete(cfg.engineType);
+        await pushStaleIfPresent(cfg.id);
+        continue;
+      }
+      deps.sessionHost.setBridgeKnownAvailability(cfg.engineType, false);
+      const desc = await toAcpAgentDescriptor(withProbeState(cfg, persistedStatus, diag.detail), false);
+      if (isProbeStale(cfg.id, probeGen)) { await pushStaleIfPresent(cfg.id); continue; }
+      const effectiveHealthStatus: AcpAgentHealthStatus = !desc.enabled
+        ? persistedStatus === 'auth_required' || persistedStatus === 'missing_binary' ? persistedStatus : 'disabled'
+        : persistedStatus === 'ready' ? 'error' : persistedStatus;
+      descriptors.push({ ...desc, available: false, healthStatus: effectiveHealthStatus, ...(diag.detail ? { detail: diag.detail } : {}) });
+    }
+    if (persistAutoProbe) await deps.runtimeSettings.updateGeneralPreferences({ autoProbeLocalAcpOnBoot: true });
+    deps.onCapabilitiesChanged();
+    const liveDescriptors = descriptors.filter(
+      (d) => !isRemovingAgent(d.id) && deps.runtimeSettings.getStoredAcpAgent(d.id) !== undefined
+    );
+    return { agents: liveDescriptors, probedAt: (deps.now ?? Date.now)() };
+  };
+
+  const lifecycleMethods = createAcpLifecycleMethods({
+    ...(deps.lifecycleService ? { lifecycleService: deps.lifecycleService } : {}),
+    runtimeSettings: deps.runtimeSettings,
+    sessionHost: deps.sessionHost,
+    clearDiagnosticCache: (engineType) => { cachedDiagnostics.delete(engineType); },
+    getDescriptor: async (id) => {
+      const latest = deps.runtimeSettings.getStoredAcpAgent(id);
+      if (!latest) throw new OrchestratorValidationError(`Unknown ACP agent "${id}".`);
+      return toAcpAgentDescriptor(latest, false);
     },
+    listDescriptors: () => listAgents({ probeNow: false }),
+    configureAgent,
+    ...(deps.deleteEngineHandles ? { deleteEngineHandles: deps.deleteEngineHandles } : {}),
+    ...(deps.onLifecycleProgress ? { onLifecycleProgress: deps.onLifecycleProgress } : {}),
+    onCapabilitiesChanged: deps.onCapabilitiesChanged
+  });
+
+  return {
+    listAgents,
+    probeAgents,
+    configureAgent,
     removeCustomAgent: async (id: string): Promise<AcpRemoveCustomAgentRpcResult> => {
       const preBumpId = resolveCanonicalAcpAgentId(id);
       const existingBefore = preBumpId ? deps.runtimeSettings.getStoredAcpAgent(preBumpId) : deps.runtimeSettings.getStoredAcpAgent(id);
@@ -399,6 +407,7 @@ export function createDaemonAcpController(deps: {
       } finally {
         if (preBumpId && removalToken) clearRemovalToken(preBumpId, removalToken);
       }
-    }
+    },
+    ...lifecycleMethods
   };
 }

@@ -167,5 +167,52 @@ export const ZH_CN_SETTINGS: MobileSettingsStrings = {
   storageCacheClearedToast: (count, sizeLabel) =>
     count > 0 ? `已清理 ${count} 个离线缓存（释放 ${sizeLabel}）` : '本地缓存已是最新精简状态',
   storageCacheFootnote:
-    '本机默认保留最近 50 个活跃对话的离线文档缓存；清理缓存仅释放历史转录副本，完整聊天记录、密钥与全局记忆不受影响。'
+    '本机默认保留最近 50 个活跃对话的离线文档缓存；清理缓存仅释放历史转录副本，完整聊天记录、密钥与全局记忆不受影响。',
+
+  localAgentsHostHeader: (hostName) => `电脑本机智能体 · ${hostName}`,
+  localAgentNotInstalledSub: '未安装 · 点击一键安装',
+  localAgentNotInstalledExternalSub: '未安装 · 需在电脑外部安装',
+  localAgentExternalSub: (version, enabled) =>
+    `${version ? `v${version} · ` : ''}本机已有 · ${enabled ? '已启用' : '未启用'}`,
+  localAgentManagedSub: (version, enabled) =>
+    `${version ? `v${version} · ` : ''}Fugue 托管 · ${enabled ? '已就绪' : '未启用'}`,
+  localAgentUpdateTag: (latestVersion) => `可更新 v${latestVersion}`,
+  localAgentAuthNeededTag: '需登录',
+  localAgentInstallPill: '安装',
+  localAgentExternalTag: '外部',
+  localAgentOfflineBanner: '电脑当前离线，联网后即可安装或管理',
+  localAgentMirrorOfficial: '官方源',
+  localAgentMirrorCn: '国内镜像',
+  localAgentInstallOnHostCta: (hostName) => `在 ${hostName} 上一键安装`,
+  localAgentExternalInstallNote: '该智能体不支持自动安装，请先在电脑上完成安装，Fugue 将自动识别。',
+  localAgentEnableInFugue: '在 Fugue 中启用',
+  localAgentExternalHonestNote: '本机已有安装，Fugue 仅按需调用，不会修改或卸载你的原有程序',
+  localAgentUpdateToCta: (latestVersion) => `更新到 v${latestVersion}`,
+  localAgentCheckUpdatesCta: '检查更新',
+  localAgentCheckingUpdates: '检查中…',
+  localAgentUninstallAction: (name) => `卸载 ${name}`,
+  localAgentViewLogsToggle: (expanded) => (expanded ? '收起详情' : '查看详情'),
+  localAgentCancelTask: '取消',
+  localAgentPhaseLabel: (operation, phase, percent) => {
+    const pct = typeof percent === 'number' ? ` ${Math.round(percent)}%` : '';
+    if (phase === 'bootstrapping_runtime') return '准备运行环境…';
+    if (phase === 'downloading') return `下载中${pct}…`;
+    if (phase === 'installing') return `安装中${pct}…`;
+    if (phase === 'verifying') return '校验中…';
+    if (phase === 'stopping') return '正在停止…';
+    if (phase === 'cleaning') return '正在清理…';
+    if (operation === 'update') return `更新中${pct}…`;
+    if (operation === 'uninstall') return '卸载中…';
+    return `安装中${pct}…`;
+  },
+  localAgentUninstallTitle: (name) => `卸载 ${name}`,
+  localAgentUninstallBullets: (sizeLabel) => [
+    '仅移除由 Fugue 托管安装的智能体运行环境',
+    sizeLabel ? `预计可释放约 ${sizeLabel} 磁盘空间` : '释放电脑本地磁盘占用空间',
+    '所有对话记录、记忆与随身直连配置均完整保留'
+  ],
+  localAgentPurgeConfigLabel: '同时清除官方登录态与本地配置目录',
+  localAgentConfirmUninstallCta: '确认卸载',
+  localAgentManagedTag: 'Fugue 托管',
+  localAgentExistingTag: '本机已有'
 };

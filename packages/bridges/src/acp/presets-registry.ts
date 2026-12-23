@@ -21,7 +21,11 @@ export const ACP_BRIDGE_CAPABILITIES: Readonly<BridgeRuntimeCapabilities> = {
 
 export interface AcpLauncherCommand {
   command: string;
+  /** Optional prefix arguments prepended before both runtime `args` and `--version` probes (e.g. `[jsEntry]`). */
+  commandPrefixArgs?: readonly string[];
   args: readonly string[];
+  /** Opt-in flag preserving `ELECTRON_RUN_AS_NODE=1` when `command` is the Electron/Node host binary. */
+  preserveElectronRunAsNode?: boolean;
 }
 
 export interface AcpPresetSpec {

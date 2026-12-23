@@ -4,7 +4,11 @@ import {
   type AcpAgentDescriptor,
   type AcpConfigureAgentRpcParams,
   type AcpConfigureAgentRpcResult,
+  type AcpInstallAgentRpcParams,
   type AcpPresetId,
+  type AcpRegistryMirrorId,
+  type AcpUninstallAgentRpcParams,
+  type AcpUpdateAgentRpcParams,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
   type ReasoningEffortLevel
@@ -30,6 +34,11 @@ export interface UseAcpEnginesControllerOptions {
     params: AcpConfigureAgentRpcParams
   ) => Promise<AcpAgentDescriptor | AcpConfigureAgentRpcResult | void>;
   onRemoveCustomAcpAgent?: (id: string) => Promise<boolean | void>;
+  onInstallAcpAgent?: (params: AcpInstallAgentRpcParams) => Promise<unknown>;
+  onUpdateAcpAgent?: (params: AcpUpdateAgentRpcParams) => Promise<unknown>;
+  onUninstallAcpAgent?: (params: AcpUninstallAgentRpcParams) => Promise<unknown>;
+  onCancelAcpAgentTask?: (id: string) => Promise<unknown>;
+  onSetAcpRegistryMirror?: (mirror: AcpRegistryMirrorId) => Promise<unknown>;
   onConfigureBridge: (params: BridgeConfigureRpcParams) => Promise<BridgeStatusSummary>;
   onSelectProviderTab: (nextId: ProviderSelectionId) => void;
   onError: (message: string | null) => void;
@@ -45,6 +54,11 @@ export function useAcpEnginesController({
   activeBridge,
   onConfigureAcpAgent,
   onRemoveCustomAcpAgent,
+  onInstallAcpAgent,
+  onUpdateAcpAgent,
+  onUninstallAcpAgent,
+  onCancelAcpAgentTask,
+  onSetAcpRegistryMirror,
   onConfigureBridge,
   onSelectProviderTab,
   onError
@@ -194,6 +208,62 @@ export function useAcpEnginesController({
     }
   };
 
+  const activeManagedId = activeAcpDescriptor?.id ?? activeAcpPreset?.id ?? '';
+
+  const handleInstallAcp = async (overrideMirror?: AcpRegistryMirrorId) => {
+    if (!onInstallAcpAgent || !activeManagedId) return;
+    onError(null);
+    try {
+      await onInstallAcpAgent({
+        id: activeManagedId,
+        ...(overrideMirror ? { registryMirror: overrideMirror } : {}),
+        enableOnComplete: true
+      });
+    } catch {
+      // Inline failure strip inside AcpEngineDetail displays error & retry controls.
+    }
+  };
+
+  const handleUpdateAcp = async (overrideMirror?: AcpRegistryMirrorId) => {
+    if (!onUpdateAcpAgent || !activeManagedId) return;
+    onError(null);
+    try {
+      await onUpdateAcpAgent({
+        id: activeManagedId,
+        ...(overrideMirror ? { registryMirror: overrideMirror } : {})
+      });
+    } catch {
+      // Inline failure strip inside AcpEngineDetail displays error & retry controls.
+    }
+  };
+
+  const handleUninstallAcp = async (purgeOfficialConfig: boolean) => {
+    if (!onUninstallAcpAgent || !activeManagedId) return;
+    onError(null);
+    try {
+      await onUninstallAcpAgent({ id: activeManagedId, purgeOfficialConfig });
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  };
+
+  const handleCancelAcpTask = async () => {
+    if (!onCancelAcpAgentTask || !activeManagedId) return;
+    onError(null);
+    await onCancelAcpAgentTask(activeManagedId).catch((err) =>
+      onError(err instanceof Error ? err.message : String(err))
+    );
+  };
+
+  const handleChangeRegistryMirror = async (mirror: AcpRegistryMirrorId) => {
+    if (!onSetAcpRegistryMirror) return;
+    onError(null);
+    await onSetAcpRegistryMirror(mirror).catch((err) =>
+      onError(err instanceof Error ? err.message : String(err))
+    );
+  };
+
   const handleConfigureBridge = async (enabled: boolean, probeNow: boolean) => {
     if (!activeBridgeType) return;
     onError(null);
@@ -291,6 +361,11 @@ export function useAcpEnginesController({
     handleConfigureAcp,
     handleCreateCustomAcpSubmit,
     handleRemoveCustomAcp,
+    handleInstallAcp,
+    handleUpdateAcp,
+    handleUninstallAcp,
+    handleCancelAcpTask,
+    handleChangeRegistryMirror,
     handleConfigureBridge
   };
 }

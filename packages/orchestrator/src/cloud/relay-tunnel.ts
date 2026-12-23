@@ -116,6 +116,12 @@ export class CloudRelayTunnel {
           ...(params.params !== undefined ? { params: params.params } : {})
         };
 
+    const rpcTimeoutMs =
+      method === 'acp.installAgent' || method === 'acp.updateAgent'
+        ? 900_000
+        : method === 'acp.uninstallAgent'
+          ? 60_000
+          : DEFAULT_REMOTE_RPC_TIMEOUT_MS;
     const result = await new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRemoteRpcs.delete(requestId);
@@ -124,7 +130,7 @@ export class CloudRelayTunnel {
             `Timed out waiting for remote Host Node "${targetDeviceId}" to respond to "${method}".`
           )
         );
-      }, DEFAULT_REMOTE_RPC_TIMEOUT_MS);
+      }, rpcTimeoutMs);
       timer.unref?.();
       this.pendingRemoteRpcs.set(requestId, { resolve, reject, timer, encrypted: Boolean(unlocked) });
       try {

@@ -32,6 +32,10 @@ export const CODEX_BRIDGE_CAPABILITIES: Readonly<BridgeRuntimeCapabilities> = {
 export interface CodexBridgeOptions {
   /** Path or executable name of the official Codex CLI (auto-detected when omitted). */
   binaryPath?: string;
+  /** Optional prefix arguments prepended before both `baseArgs` (`exec --json`) and `--version` probes (e.g. `[jsEntry]`). */
+  commandPrefixArgs?: readonly string[];
+  /** Opt-in flag preserving `ELECTRON_RUN_AS_NODE=1` when `binaryPath` is the Electron/Node host binary. */
+  preserveElectronRunAsNode?: boolean;
   /** Target Codex model passed via `-m <model>` (default: 'gpt-6.3-astra'). */
   model?: string;
   /** Reasoning effort policy passed via `-c model_reasoning_effort=...` (default: 'default', which omits the flag to use Codex CLI's native default). */

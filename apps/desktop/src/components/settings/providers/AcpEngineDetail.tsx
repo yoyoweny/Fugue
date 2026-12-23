@@ -1,20 +1,34 @@
 import { useState } from 'react';
-import { ArrowClockwise, Check, Copy, Trash } from '@phosphor-icons/react';
+import { Check } from '@phosphor-icons/react';
 import { isGenericEngineModelAlias } from '@fugue/client-core';
-import type { AcpAgentDescriptor, ProviderModelConfigItem } from '@fugue/protocol';
+import type {
+  AcpAgentDescriptor,
+  AcpRegistryMirrorId,
+  ProviderModelConfigItem
+} from '@fugue/protocol';
 import { getMessages, type EffectiveLocale } from '../../../i18n';
 import type { AcpPresetHealthView } from '../../../state/workbench-store';
 import { formatCompactModelLabel } from '../../chat/composer/engine-switcher-model';
-import { EngineBrandIcon } from '../../ui/EngineBrandIcon';
 import { SelectMenu } from '../../ui/SelectMenu';
 import { Switch } from '../../ui/Switch';
 import type { NativeAgentPreset } from '../shared';
 import { AcpAdvancedCommandSection } from './AcpAdvancedCommandSection';
 import {
+  AcpAuthAndDiagnosticStrip,
+  AcpEngineHeader
+} from './AcpEngineHeaderAndAlerts';
+import {
+  AcpDownloadSourceRow,
+  AcpLifecycleProgressStrip,
+  AcpManagedUninstallFooter
+} from './AcpLifecycleSections';
+import {
+  buildRunnableAcpLoginCommand,
   getAcpHealthBadgeMeta,
   getActionableAcpHint,
   getPresetNaturalDescription
 } from './acp-health';
+import { UninstallManagedAgentModal } from './UninstallManagedAgentModal';
 
 export interface AcpEngineDetailProps {
   locale: EffectiveLocale;
@@ -23,6 +37,7 @@ export interface AcpEngineDetailProps {
   descriptor?: AcpAgentDescriptor;
   health: AcpPresetHealthView;
   enabledNativeModels: readonly ProviderModelConfigItem[];
+  registryMirror?: AcpRegistryMirrorId;
   nameValue: string;
   commandValue: string;
   argsValue: string;
@@ -45,6 +60,11 @@ export interface AcpEngineDetailProps {
     extra?: { defaultModelOverride?: string; fallbackModelOverride?: string; resetCommandDefaults?: boolean }
   ) => Promise<void>;
   onRemoveCustom: () => Promise<void>;
+  onInstallAgent?: (overrideMirror?: AcpRegistryMirrorId) => Promise<void>;
+  onUpdateAgent?: (overrideMirror?: AcpRegistryMirrorId) => Promise<void>;
+  onUninstallAgent?: (purgeOfficialConfig: boolean) => Promise<void>;
+  onCancelAgentTask?: () => Promise<void>;
+  onChangeRegistryMirror?: (mirror: AcpRegistryMirrorId) => Promise<void>;
 }
 
 export function AcpEngineDetail({
@@ -54,6 +74,7 @@ export function AcpEngineDetail({
   descriptor,
   health,
   enabledNativeModels,
+  registryMirror,
   nameValue,
   commandValue,
   argsValue,
@@ -71,12 +92,19 @@ export function AcpEngineDetail({
   onChangeFallback,
   onToggleAdvanced,
   onConfigure,
-  onRemoveCustom
+  onRemoveCustom,
+  onInstallAgent,
+  onUpdateAgent,
+  onUninstallAgent,
+  onCancelAgentTask,
+  onChangeRegistryMirror
 }: AcpEngineDetailProps) {
   const m = getMessages(locale);
   const zh = locale === 'zh-CN';
   const isCustom = !preset;
-  const [copiedLoginCmd, setCopiedLoginCmd] = useState(false);
+  const [uninstallModalOpen, setUninstallModalOpen] = useState(false);
+  const [uninstallingModal, setUninstallingModal] = useState(false);
+
   const agentId = descriptor?.id ?? preset?.id ?? '';
   const rawDisplayName =
     preset?.id === 'dsh' ? 'DSH' : (descriptor?.displayName ?? preset?.displayName ?? agentId);
@@ -86,7 +114,12 @@ export function AcpEngineDetail({
       : rawDisplayName;
   const defaultCommand = preset?.defaultCommand ?? descriptor?.command ?? '';
   const defaultArgs = preset?.defaultArgs ?? descriptor?.args ?? [];
-  const loginCommand = preset?.authHint ?? `${defaultCommand || descriptor?.command || agentId} login`;
+  const loginCommand = buildRunnableAcpLoginCommand({
+    descriptor,
+    authHint: preset?.authHint,
+    defaultCommand,
+    agentId
+  });
   const description = preset
     ? getPresetNaturalDescription(preset.id, locale)
     : descriptor?.description ||
@@ -94,30 +127,41 @@ export function AcpEngineDetail({
         ? '本机自定义智能体，可在对话与多智能体任务中统一调度。'
         : 'Custom local agent available across chat and multi-agent tasks.');
   const enabled = Boolean(descriptor?.enabled);
+  const installState = descriptor?.installState;
+  const hasLifecycleState = installState !== undefined;
+  const installable = descriptor?.installable === true;
+  const isTaskBusy =
+    installState === 'installing' ||
+    installState === 'updating' ||
+    installState === 'uninstalling';
+  const effectiveMirror: AcpRegistryMirrorId =
+    registryMirror ?? descriptor?.registryMirror ?? 'official';
   const badge = getAcpHealthBadgeMeta(health, locale);
   const actionableHint = getActionableAcpHint(health, locale);
-  const showDiagnosticStrip = Boolean(
-    actionableHint ||
-      (health.status !== 'available' && health.status !== 'disabled' && health.detail)
+
+  const showDownloadSource =
+    hasLifecycleState &&
+    installable &&
+    installState !== 'installed_external' &&
+    Boolean(onChangeRegistryMirror);
+  const activeProgress = descriptor?.installProgress;
+  const showProgressStrip = Boolean(
+    activeProgress && (isTaskBusy || activeProgress.phase === 'failed')
   );
+  const showManagedUninstallFooter =
+    installState === 'installed_managed' && Boolean(onUninstallAgent);
+
   const discoveredModels = (descriptor?.discoveredModels ?? []).filter(
     (item) => item.modelId.trim().length > 0 && !isGenericEngineModelAlias(health.engineType, item.modelId)
   );
-  const activeDefaultModel = modelValue.trim() || descriptor?.defaultModel?.trim() || discoveredModels[0]?.modelId || '';
+  const activeDefaultModel =
+    modelValue.trim() || descriptor?.defaultModel?.trim() || discoveredModels[0]?.modelId || '';
   const chipModels =
     discoveredModels.length > 0
       ? discoveredModels
       : activeDefaultModel && !isGenericEngineModelAlias(health.engineType, activeDefaultModel)
         ? [{ modelId: activeDefaultModel, name: formatCompactModelLabel(activeDefaultModel) }]
         : [];
-  const statusDotClass =
-    health.status === 'available' && !health.quotaExhausted
-      ? 'bg-[var(--tone-emerald)]'
-      : health.status === 'error'
-        ? 'bg-[var(--tone-rose)]'
-        : health.status === 'disabled'
-          ? 'bg-[var(--ink-muted)] opacity-50'
-          : 'bg-[var(--tone-amber)]';
 
   return (
     <section
@@ -125,116 +169,92 @@ export function AcpEngineDetail({
       data-testid={`native-agent-panel-${agentId}`}
       className="flex flex-col gap-5"
     >
-      {/* Header + Brand Emblem + Calm Status Dot + Recheck Button (Warm Atelier Settings) */}
-      <div className="flex items-start justify-between gap-4 border-b border-[var(--edge-whisper)] pb-4">
-        <div className="flex min-w-0 items-center gap-3.5">
-          <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] bg-[var(--surface-elevated)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)] shadow-[0_1px_3px_var(--shadow-composer-key)]">
-            <EngineBrandIcon engine={engineKey} size={20} />
-          </span>
-          <div className="min-w-0 flex flex-col gap-0.5">
-            <h3 className="truncate text-[16px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)]">
-              {displayName}
-            </h3>
-            <span
-              data-testid="acp-health-badge"
-              data-acp-health={health.status}
-              className={`inline-flex items-center gap-1.5 text-[12px] font-medium ${badge.textClass}`}
-            >
-              <span aria-hidden="true" className={`inline-block h-1.5 w-1.5 rounded-full ${statusDotClass}`} />
-              <span>{badge.label}</span>
-            </span>
-          </div>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2.5">
-          {enabled && (
-            <button
-              type="button"
-              disabled={busy || !canConfigure}
-              onClick={() => void onConfigure(true, true)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-elevated)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-subtle)] shadow-[0_1px_2px_var(--shadow-composer-key)] hover:bg-[var(--surface-field)] disabled:opacity-45 transition-colors duration-150 cursor-pointer"
-            >
-              <ArrowClockwise size={13} weight="regular" className={busy ? 'animate-spin' : ''} aria-hidden="true" />
-              <span>{busy ? m.settings.detecting : m.settings.recheckBridge}</span>
-            </button>
-          )}
-          {enabled && isCustom && canRemove && (
-            <button
-              type="button"
-              disabled={removing}
-              onClick={() => void onRemoveCustom()}
-              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1.5 text-[12px] font-medium text-[var(--tone-rose)] hover:bg-[var(--tone-rose-soft)] disabled:opacity-45 transition-colors cursor-pointer"
-            >
-              <Trash size={13} weight="regular" aria-hidden="true" />
-              <span>{zh ? '移除' : 'Remove'}</span>
-            </button>
-          )}
-        </div>
-      </div>
+      <AcpEngineHeader
+        locale={locale}
+        engineKey={engineKey}
+        displayName={displayName}
+        descriptor={descriptor}
+        health={health}
+        badge={badge}
+        installState={installState}
+        installable={installable}
+        isTaskBusy={isTaskBusy}
+        isCustom={isCustom}
+        enabled={enabled}
+        busy={busy}
+        removing={removing}
+        canConfigure={canConfigure}
+        canRemove={canRemove}
+        onConfigure={(nextEnabled, probeNow) => onConfigure(nextEnabled, probeNow)}
+        onRemoveCustom={onRemoveCustom}
+        onInstallAgent={onInstallAgent ? () => onInstallAgent() : undefined}
+        onUpdateAgent={onUpdateAgent ? () => onUpdateAgent() : undefined}
+        onCancelAgentTask={onCancelAgentTask}
+      />
 
       <p className="text-[13px] leading-relaxed text-[var(--ink-secondary)]">{description}</p>
 
-      {/* Actionable Install / Auth / Diagnostic Strip (strictly hidden when healthy & ready) */}
-      {showDiagnosticStrip && (
-        <div
-          data-testid="acp-health-guidance"
-          className={`flex flex-col gap-1 rounded-xl px-3.5 py-2.5 text-[12px] leading-relaxed ${
-            health.status === 'error'
-              ? 'bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]'
-              : health.status === 'missing_binary' ||
-                  health.status === 'auth_required' ||
-                  health.quotaExhausted
-                ? 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]'
-                : 'bg-[var(--surface-field)] text-[var(--ink-secondary)]'
-          }`}
-        >
-          {actionableHint && <span className="font-medium">{actionableHint}</span>}
-          {health.detail && (
-            <span className="font-mono text-[11.5px] opacity-90">{health.detail}</span>
-          )}
-          {health.status === 'auth_required' && (
-            <div className="mt-1 flex flex-wrap items-center gap-2">
-              <code className="rounded bg-[var(--surface-canvas)] px-2 py-0.5 font-mono text-[11.5px] text-[var(--ink-primary)]">
-                {loginCommand}
-              </code>
-              <button
-                type="button"
-                data-testid="acp-copy-login-cmd-btn"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(loginCommand).catch(() => undefined);
-                  setCopiedLoginCmd(true);
-                  window.setTimeout(() => setCopiedLoginCmd(false), 1_800);
-                }}
-                className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:underline cursor-pointer"
-              >
-                {copiedLoginCmd ? (
-                  <Check size={12} weight="bold" aria-hidden="true" />
-                ) : (
-                  <Copy size={12} weight="regular" aria-hidden="true" />
-                )}
-                <span>
-                  {copiedLoginCmd
-                    ? m.common.copied
-                    : zh
-                      ? '复制登录命令'
-                      : 'Copy login command'}
-                </span>
-              </button>
-            </div>
-          )}
-        </div>
+      {showProgressStrip && activeProgress && (
+        <AcpLifecycleProgressStrip
+          locale={locale}
+          progress={activeProgress}
+          mirror={effectiveMirror}
+          onRetry={(overrideMirror) => {
+            if (activeProgress.operation === 'update' && onUpdateAgent) {
+              void onUpdateAgent(overrideMirror);
+            } else if (onInstallAgent) {
+              void onInstallAgent(overrideMirror);
+            }
+          }}
+        />
       )}
 
-      {/* Tactile Selectable Model Chips (Warm Atelier Settings) */}
+      <AcpAuthAndDiagnosticStrip
+        locale={locale}
+        displayName={displayName}
+        health={health}
+        actionableHint={actionableHint}
+        loginCommand={loginCommand}
+        hasLifecycleState={hasLifecycleState}
+        enabled={enabled}
+        busy={busy}
+        canConfigure={canConfigure}
+        onRecheck={() => onConfigure(true, true)}
+      />
+
+      {showDownloadSource && onChangeRegistryMirror && (
+        <AcpDownloadSourceRow
+          locale={locale}
+          mirror={effectiveMirror}
+          disabled={isTaskBusy}
+          onChangeMirror={(next) => void onChangeRegistryMirror(next)}
+        />
+      )}
+
+      {installState === 'installed_external' && (
+        <p data-testid="acp-external-note" className="text-[12px] leading-relaxed text-[var(--ink-muted)]">
+          {zh
+            ? '本机已有安装，Fugue 仅按需调用，不会修改或卸载你的原有程序。'
+            : 'Already installed on this machine. Fugue uses it on demand and will never modify or uninstall your copy.'}
+        </p>
+      )}
+
       {chipModels.length > 0 && (
-        <div className="flex flex-col gap-2" data-testid="acp-available-models-section">
+        <div
+          className={`flex flex-col gap-2 ${!enabled ? 'opacity-65' : ''}`}
+          data-testid="acp-available-models-section"
+        >
           <div className="text-[13px] font-semibold text-[var(--ink-primary)]">
             {m.settings.modelsListTitle}
           </div>
           <p className="text-[12px] text-[var(--ink-muted)]">
-            {zh
-              ? '选择该引擎默认调度的模型，对话中随时可在底部级联切换器热切。'
-              : 'Pick the default model for this engine. You can switch anytime from the composer.'}
+            {!enabled
+              ? zh
+                ? '启用后可在对话中选用'
+                : 'Enable to use these models in conversations.'
+              : zh
+                ? '选择该引擎默认调度的模型，对话中随时可在底部级联切换器热切。'
+                : 'Pick the default model for this engine. You can switch anytime from the composer.'}
           </p>
           <div className="mt-0.5 flex flex-wrap gap-2">
             {chipModels.map((item) => {
@@ -245,7 +265,7 @@ export function AcpEngineDetail({
                   type="button"
                   data-testid={`acp-model-chip-${item.modelId}`}
                   aria-pressed={selected}
-                  disabled={busy}
+                  disabled={busy || isTaskBusy}
                   onClick={() => {
                     onChangeModel(item.modelId);
                     if (enabled && canConfigure) {
@@ -267,38 +287,38 @@ export function AcpEngineDetail({
         </div>
       )}
 
-      {/* 1-Click Opt-In or Enabled Control Strip */}
-      {!enabled ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--edge-whisper)] pt-4">
-          <p className="text-[12.5px] text-[var(--ink-secondary)]">
-            {zh
-              ? '默认静默，不会在启动时扫描本机环境。点击下方按钮立即检测并启用。'
-              : 'Opt-in only — Fugue never probes your environment on startup. Click to detect and enable.'}
-          </p>
-          <button
-            type="button"
-            disabled={busy || !canConfigure}
-            onClick={() => void onConfigure(true, true)}
-            className="shrink-0 rounded-full bg-[var(--accent)] px-4 py-2 text-[13px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 transition-colors duration-150 cursor-pointer"
-          >
-            {busy ? m.settings.detecting : m.settings.detectAndEnable}
-          </button>
-        </div>
-      ) : (
-        <div className="flex items-center justify-between gap-4 border-t border-[var(--edge-whisper)] pt-4">
-          <span className="text-[13px] font-medium text-[var(--ink-primary)]">
-            {zh ? '已在工作台中启用' : 'Enabled in workbench'}
-          </span>
-          <Switch
-            checked={enabled}
-            disabled={busy || !canConfigure}
-            onCheckedChange={(checked) => void onConfigure(checked, false)}
-            ariaLabel={`${displayName} ${enabled ? m.common.enabled : m.common.disabled}`}
-          />
-        </div>
+      {(!hasLifecycleState || (installState === 'not_installed' && !installable)) && (
+        !enabled ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--edge-whisper)] pt-4">
+            <p className="text-[12.5px] text-[var(--ink-secondary)]">
+              {zh
+                ? '默认静默，不会在启动时扫描本机环境。点击下方按钮立即检测并启用。'
+                : 'Opt-in only — Fugue never probes your environment on startup. Click to detect and enable.'}
+            </p>
+            <button
+              type="button"
+              disabled={busy || !canConfigure}
+              onClick={() => void onConfigure(true, true)}
+              className="shrink-0 rounded-full bg-[var(--accent)] px-4 py-2 text-[13px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-hover)] disabled:opacity-45 transition-colors duration-150 cursor-pointer"
+            >
+              {busy ? m.settings.detecting : m.settings.detectAndEnable}
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-4 border-t border-[var(--edge-whisper)] pt-4">
+            <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+              {zh ? '已在工作台中启用' : 'Enabled in workbench'}
+            </span>
+            <Switch
+              checked={enabled}
+              disabled={busy || !canConfigure}
+              onCheckedChange={(checked) => void onConfigure(checked, false)}
+              ariaLabel={`${displayName} ${enabled ? m.common.enabled : m.common.disabled}`}
+            />
+          </div>
+        )
       )}
 
-      {/* Quota Backup Model inline ONLY when quota exhausted; otherwise tucked inside collapsed Advanced section */}
       {health.quotaExhausted && (
         <div className="flex flex-col gap-2 border-t border-[var(--edge-whisper)] pt-4">
           <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
@@ -325,7 +345,6 @@ export function AcpEngineDetail({
         </div>
       )}
 
-      {/* Collapsed-by-Default Advanced Command & Fallback Settings */}
       <AcpAdvancedCommandSection
         locale={locale}
         isCustom={isCustom}
@@ -339,7 +358,7 @@ export function AcpEngineDetail({
         fallbackValue={fallbackValue}
         enabledNativeModels={enabledNativeModels}
         advancedOpen={advancedOpen}
-        busy={busy}
+        busy={busy || isTaskBusy}
         canConfigure={canConfigure}
         onChangeName={onChangeName}
         onChangeCommand={onChangeCommand}
@@ -348,6 +367,37 @@ export function AcpEngineDetail({
         onChangeFallback={onChangeFallback}
         onToggleAdvanced={onToggleAdvanced}
         onConfigure={onConfigure}
+      />
+
+      {showManagedUninstallFooter && (
+        <AcpManagedUninstallFooter
+          locale={locale}
+          managedSizeBytes={descriptor?.managedSizeBytes}
+          disabled={busy || isTaskBusy}
+          onClickUninstall={() => setUninstallModalOpen(true)}
+        />
+      )}
+
+      <UninstallManagedAgentModal
+        open={uninstallModalOpen}
+        locale={locale}
+        displayName={displayName}
+        managedSizeBytes={descriptor?.managedSizeBytes}
+        removableConfigPaths={descriptor?.removableConfigPaths}
+        busy={uninstallingModal || installState === 'uninstalling'}
+        onCancel={() => {
+          if (!uninstallingModal) setUninstallModalOpen(false);
+        }}
+        onConfirm={async (purgeOfficialConfig) => {
+          if (!onUninstallAgent || uninstallingModal) return;
+          setUninstallingModal(true);
+          try {
+            await onUninstallAgent(purgeOfficialConfig);
+            setUninstallModalOpen(false);
+          } finally {
+            setUninstallingModal(false);
+          }
+        }}
       />
     </section>
   );

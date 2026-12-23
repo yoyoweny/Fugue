@@ -63,6 +63,8 @@ export function SettingsNavigator({
   const [activeProviderSlot, setActiveProviderSlot] = useState<DirectVendorSlotId>(
     initialProviderSlot ?? 'deepseek'
   );
+  const [activeHostAgentEngine, setActiveHostAgentEngine] = useState<string | null>(null);
+  const [activeHostAgentTitle, setActiveHostAgentTitle] = useState<string | undefined>(undefined);
   const [reduceMotion, setReduceMotion] = useState(false);
 
   const slideAnim = useRef(new Animated.Value(0)).current;
@@ -178,11 +180,19 @@ export function SettingsNavigator({
   );
 
   const pushRoute = useCallback(
-    (nextRoute: SettingsRouteId, providerSlot?: DirectVendorSlotId) => {
+    (
+      nextRoute: SettingsRouteId,
+      providerSlot?: DirectVendorSlotId,
+      hostAgent?: { engineType: string; displayName: string }
+    ) => {
       triggerSelectionHaptic(snapshot.hapticsEnabled);
       if (providerSlot) setActiveProviderSlot(providerSlot);
+      if (hostAgent) {
+        setActiveHostAgentEngine(hostAgent.engineType);
+        setActiveHostAgentTitle(hostAgent.displayName);
+      }
       setRouteStack((prev) => {
-        if (prev[prev.length - 1] === nextRoute && !providerSlot) return prev;
+        if (prev[prev.length - 1] === nextRoute && !providerSlot && !hostAgent) return prev;
         return [...prev, nextRoute];
       });
       animateRouteTransition('push');
@@ -223,11 +233,12 @@ export function SettingsNavigator({
       resolveSettingsHeaderTitle({
         route: currentRoute,
         activeProviderSlot,
+        activeHostAgentTitle,
         locale,
         hasAuthSession: Boolean(snapshot.authSession),
         t
       }),
-    [activeProviderSlot, currentRoute, locale, snapshot.authSession, t]
+    [activeHostAgentTitle, activeProviderSlot, currentRoute, locale, snapshot.authSession, t]
   );
 
   const isSignedOutAccountRoute = currentRoute === 'account_sync' && !snapshot.authSession;
@@ -262,6 +273,7 @@ export function SettingsNavigator({
         <SettingsRouteStage
           currentRoute={currentRoute}
           activeProviderSlot={activeProviderSlot}
+          activeHostAgentEngine={activeHostAgentEngine}
           store={store}
           snapshot={snapshot}
           palette={palette}

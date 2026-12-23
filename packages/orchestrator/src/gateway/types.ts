@@ -8,11 +8,23 @@ import type {
 } from '@fugue/knowledge';
 import type {
   AcpAgentDescriptor,
+  AcpCancelAgentTaskRpcParams,
+  AcpCancelAgentTaskRpcResult,
+  AcpCheckAgentUpdatesRpcParams,
+  AcpCheckAgentUpdatesRpcResult,
   AcpConfigureAgentRpcParams,
+  AcpInstallAgentRpcParams,
+  AcpInstallAgentRpcResult,
   AcpListAgentsRpcParams,
   AcpProbeAgentsRpcParams,
   AcpProbeAgentsRpcResult,
   AcpRemoveCustomAgentRpcResult,
+  AcpSetRegistryMirrorRpcParams,
+  AcpSetRegistryMirrorRpcResult,
+  AcpUninstallAgentRpcParams,
+  AcpUninstallAgentRpcResult,
+  AcpUpdateAgentRpcParams,
+  AcpUpdateAgentRpcResult,
   AgentEngineType,
   AgentForkRpcParams,
   AgentInstanceSummary,
@@ -147,6 +159,12 @@ export interface GatewayAcpController {
   probeAgents?(params?: AcpProbeAgentsRpcParams): Promise<AcpProbeAgentsRpcResult>;
   configureAgent(params: AcpConfigureAgentRpcParams): Promise<AcpAgentDescriptor>;
   removeCustomAgent(id: string): Promise<AcpRemoveCustomAgentRpcResult>;
+  installAgent?(params: AcpInstallAgentRpcParams): Promise<AcpInstallAgentRpcResult>;
+  updateAgent?(params: AcpUpdateAgentRpcParams): Promise<AcpUpdateAgentRpcResult>;
+  uninstallAgent?(params: AcpUninstallAgentRpcParams): Promise<AcpUninstallAgentRpcResult>;
+  cancelAgentTask?(params: AcpCancelAgentTaskRpcParams): Promise<AcpCancelAgentTaskRpcResult>;
+  checkAgentUpdates?(params?: AcpCheckAgentUpdatesRpcParams): Promise<AcpCheckAgentUpdatesRpcResult>;
+  setRegistryMirror?(params: AcpSetRegistryMirrorRpcParams): Promise<AcpSetRegistryMirrorRpcResult>;
 }
 
 export interface LocalDaemonGatewayOptions {

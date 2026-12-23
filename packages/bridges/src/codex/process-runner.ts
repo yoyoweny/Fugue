@@ -10,13 +10,14 @@ import {
 
 export function probeCodexBinaryAvailability(options: {
   binaryPath: string;
+  commandPrefixArgs?: readonly string[];
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
   spawnImpl: SpawnLike;
   killProcessGroupImpl: ProcessGroupKiller;
   platform?: NodeJS.Platform;
 }): Promise<boolean> {
-  const { binaryPath, env, timeoutMs, spawnImpl, killProcessGroupImpl } = options;
+  const { binaryPath, commandPrefixArgs, env, timeoutMs, spawnImpl, killProcessGroupImpl } = options;
   const platform = options.platform ?? process.platform;
   const isWindows = platform === 'win32';
   return new Promise<boolean>((resolve) => {
@@ -43,7 +44,7 @@ export function probeCodexBinaryAvailability(options: {
       child = spawnBridgeProcess(
         spawnImpl,
         binaryPath,
-        ['--version'],
+        [...(commandPrefixArgs ?? []), '--version'],
         {
           env,
           detached: !isWindows,

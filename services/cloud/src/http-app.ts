@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { getEnabledAuthProviders } from './config.js';
+import { handleGetAgentsManifest } from './agents-manifest.js';
 import { verifyAccessToken } from './jwt-tokens.js';
 import {
   handleEmailRequestCode,
@@ -129,7 +130,7 @@ export async function handleCloudHttpRequest(
       ctx.sendJson(req, res, 200, {
         ok: true,
         service: '@fugue/cloud',
-        version: '0.9.2',
+        version: '0.10.0',
         providers: getEnabledAuthProviders(ctx.config),
         ...(storageStats ? { storageBytes: storageStats.storageBytes } : {})
       });
@@ -143,7 +144,7 @@ export async function handleCloudHttpRequest(
       ctx.sendJson(req, res, dbOk ? 200 : 503, {
         ok: dbOk,
         service: '@fugue/cloud',
-        version: '0.9.2',
+        version: '0.10.0',
         db: dbOk ? 'ok' : 'unavailable',
         relay: stats,
         ...(storageStats ? { storageBytes: storageStats.storageBytes } : {})
@@ -158,6 +159,11 @@ export async function handleCloudHttpRequest(
 
     if (method === 'GET' && path === '/v1/auth/providers') {
       ctx.sendJson(req, res, 200, { providers: getEnabledAuthProviders(ctx.config) });
+      return;
+    }
+
+    if (method === 'GET' && path === '/v1/agents/manifest') {
+      handleGetAgentsManifest(ctx, req, res);
       return;
     }
 

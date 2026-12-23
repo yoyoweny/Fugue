@@ -355,6 +355,10 @@ export class OrchestratorStoreBase {
     return this.engineHandlesRepo.deleteByAgent(agentId);
   }
 
+  deleteEngineHandlesByEngine(engineType: StoredSessionEngineHandle['engineType']): number {
+    return this.engineHandlesRepo.deleteByEngine(engineType);
+  }
+
   invalidateEngineHandlesAfterTurn(agentId: string, maxValidTurn: number, now?: number): number {
     return this.engineHandlesRepo.invalidateAfterTurn(agentId, maxValidTurn, now);
   }

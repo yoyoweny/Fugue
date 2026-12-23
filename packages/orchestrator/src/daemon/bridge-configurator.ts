@@ -22,6 +22,7 @@ import type {
   BridgeRegistrationMetadata,
   BridgedAgentEngineType
 } from '../session-host.js';
+import type { ManagedAcpLaunchResolution } from '../acp-manager/index.js';
 import type { DaemonAcpBridgeFactory, DaemonBridgeFactory } from './types.js';
 
 export const defaultBridgeFactory: DaemonBridgeFactory = (engineType, cfg) => {
@@ -68,11 +69,13 @@ export function createDaemonAcpProcessPool(
 }
 
 export function createDefaultAcpBridgeFactory(
-  processPool?: AcpProcessPool
+  processPool?: AcpProcessPool,
+  resolveManagedLaunch?: (cfg: StoredAcpAgentConfig) => ManagedAcpLaunchResolution | undefined
 ): DaemonAcpBridgeFactory {
   return (cfg) => {
     const preset = cfg.presetId !== 'custom' ? getAcpPresetSpec(cfg.presetId) : undefined;
     const isDefaultCommand = preset !== undefined && cfg.command === preset.command;
+    const managed = resolveManagedLaunch?.(cfg);
     const initialDiscoveredMetadata =
       (cfg.discoveredModels && cfg.discoveredModels.length > 0) ||
       (cfg.discoveredConfigOptions && cfg.discoveredConfigOptions.length > 0)
@@ -86,18 +89,26 @@ export function createDefaultAcpBridgeFactory(
             ...(cfg.defaultModel !== undefined ? { defaultModel: cfg.defaultModel } : {})
           }
         : undefined;
+    const effectiveCommand = managed ? managed.command : cfg.command;
+    const effectiveArgs = managed ? managed.args : cfg.args;
+    const effectiveEnv = managed ? managed.env : cfg.env;
+    const effectiveFallbacks = managed?.fallbackLaunchers
+      ? managed.fallbackLaunchers
+      : isDefaultCommand && preset?.fallbackLaunchers
+        ? preset.fallbackLaunchers
+        : undefined;
     return new AcpBridge({
       engineType: cfg.engineType,
       presetId: cfg.presetId,
-      command: cfg.command,
-      args: cfg.args,
-      ...(isDefaultCommand && preset?.fallbackLaunchers
-        ? { fallbackLaunchers: preset.fallbackLaunchers }
-        : {}),
+      command: effectiveCommand,
+      ...(managed?.commandPrefixArgs ? { commandPrefixArgs: managed.commandPrefixArgs } : {}),
+      ...(managed?.preserveElectronRunAsNode ? { preserveElectronRunAsNode: true } : {}),
+      args: effectiveArgs,
+      ...(effectiveFallbacks ? { fallbackLaunchers: effectiveFallbacks } : {}),
       ...(isDefaultCommand && preset?.fallbackToCodexExec !== undefined
         ? { fallbackToCodexExec: preset.fallbackToCodexExec }
         : {}),
-      ...(cfg.env !== undefined ? { env: cfg.env } : {}),
+      ...(effectiveEnv !== undefined ? { env: effectiveEnv } : {}),
       ...(cfg.defaultModel !== undefined ? { model: cfg.defaultModel } : {}),
       ...(initialDiscoveredMetadata !== undefined ? { initialDiscoveredMetadata } : {}),
       ...(processPool !== undefined ? { processPool } : {})

@@ -1,3 +1,11 @@
+export {
+  AGENTS_MANIFEST_CACHE_CONTROL,
+  AGENTS_MANIFEST_MAX_BYTES,
+  BUILTIN_AGENTS_MANIFEST,
+  parseAndValidateAgentsManifest,
+  resolveAgentsManifest,
+  type ResolvedAgentsManifest
+} from './agents-manifest.js';
 export { getEnabledAuthProviders, loadCloudConfigFromEnv, normalizePrivateKeyPem } from './config.js';
 export { createDefaultEmailSender } from './email-sender.js';
 export {

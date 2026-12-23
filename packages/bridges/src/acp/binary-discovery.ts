@@ -225,13 +225,14 @@ export function discoverAcpBinary(
 
 export function probeAcpBinaryVersion(options: {
   command: string;
+  commandPrefixArgs?: readonly string[];
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
   spawnImpl: SpawnLike;
   killProcessGroupImpl: ProcessGroupKiller;
   platform?: NodeJS.Platform;
 }): Promise<boolean> {
-  const { command, env, timeoutMs, spawnImpl, killProcessGroupImpl } = options;
+  const { command, commandPrefixArgs, env, timeoutMs, spawnImpl, killProcessGroupImpl } = options;
   const platform = options.platform ?? process.platform;
   return new Promise<boolean>((resolve) => {
     let settled = false;
@@ -247,7 +248,7 @@ export function probeAcpBinaryVersion(options: {
       child = spawnBridgeProcess(
         spawnImpl,
         command,
-        ['--version'],
+        [...(commandPrefixArgs ?? []), '--version'],
         {
           stdio: ['ignore', 'pipe', 'pipe'],
           env,

@@ -121,6 +121,9 @@ export function cloneGeneralPreferences(prefs: GeneralUserPreferences): GeneralU
       : {}),
     ...(typeof prefs.allowPeerAgentCollaboration === 'boolean'
       ? { allowPeerAgentCollaboration: prefs.allowPeerAgentCollaboration }
+      : {}),
+    ...(prefs.acpRegistryMirror === 'official' || prefs.acpRegistryMirror === 'npmmirror'
+      ? { acpRegistryMirror: prefs.acpRegistryMirror }
       : {})
   };
 }
@@ -174,6 +177,10 @@ export function normalizeGeneralPreferences(raw: unknown): GeneralUserPreference
     typeof obj.allowPeerAgentCollaboration === 'boolean'
       ? obj.allowPeerAgentCollaboration
       : undefined;
+  const acpRegistryMirror =
+    obj.acpRegistryMirror === 'official' || obj.acpRegistryMirror === 'npmmirror'
+      ? obj.acpRegistryMirror
+      : undefined;
   return {
     customInstructions,
     defaultExpandThinking,
@@ -183,7 +190,8 @@ export function normalizeGeneralPreferences(raw: unknown): GeneralUserPreference
     ...(anonymousDiagnosticsEnabled !== undefined ? { anonymousDiagnosticsEnabled } : {}),
     ...(autoProbeLocalAcpOnBoot !== undefined ? { autoProbeLocalAcpOnBoot } : {}),
     ...(shareCrossEngineMemory !== undefined ? { shareCrossEngineMemory } : {}),
-    ...(allowPeerAgentCollaboration !== undefined ? { allowPeerAgentCollaboration } : {})
+    ...(allowPeerAgentCollaboration !== undefined ? { allowPeerAgentCollaboration } : {}),
+    ...(acpRegistryMirror !== undefined ? { acpRegistryMirror } : {})
   };
 }
 
@@ -247,6 +255,10 @@ export function applyGeneralPreferencesPatch(
     typeof patch.allowPeerAgentCollaboration === 'boolean'
       ? patch.allowPeerAgentCollaboration
       : current.allowPeerAgentCollaboration;
+  const nextAcpRegistryMirror =
+    patch.acpRegistryMirror === 'official' || patch.acpRegistryMirror === 'npmmirror'
+      ? patch.acpRegistryMirror
+      : current.acpRegistryMirror;
   return {
     customInstructions:
       typeof patch.customInstructions === 'string'
@@ -273,6 +285,7 @@ export function applyGeneralPreferencesPatch(
       : {}),
     ...(nextAllowPeerAgentCollaboration !== undefined
       ? { allowPeerAgentCollaboration: nextAllowPeerAgentCollaboration }
-      : {})
+      : {}),
+    ...(nextAcpRegistryMirror !== undefined ? { acpRegistryMirror: nextAcpRegistryMirror } : {})
   };
 }

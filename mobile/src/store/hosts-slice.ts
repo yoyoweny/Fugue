@@ -1,4 +1,4 @@
-import type { AcpAgentDescriptor, AgentCreateRpcParams, AgentInstanceSummary, CloudDeviceSummary, EventEnvelope, ProjectWorkspace, SwarmSessionSnapshot, WorkspaceGitDiffRpcResult } from '@fugue/protocol';
+import type { AgentCreateRpcParams, AgentInstanceSummary, CloudDeviceSummary, EventEnvelope, ProjectWorkspace, SwarmSessionSnapshot, WorkspaceGitDiffRpcResult } from '@fugue/protocol';
 import { buildInteractionScopedKey } from '../core/mobile-helpers';
 import { POCKET_DIRECT_NODE_ID, type HostNodeSummary, type LanHostRecord, type MobileChatMessage, type PendingToolApproval } from '../core/mobile-types';
 import { createEmptyHostCache, sortDevicesOnlineFirst } from './selectors';
@@ -141,13 +141,7 @@ export function removeStoreLanHost(store: MobileStoreInternals, deviceId: string
   });
 }
 
-export function listStoreHostAcpAgents(
-  store: MobileStoreInternals,
-  deviceId: string
-): Promise<AcpAgentDescriptor[]> {
-  const lan = store.getLanEndpoint(deviceId);
-  return lan ? store.lanClient.listAcpAgents(lan) : store.relayClient.listAcpAgents(deviceId);
-}
+export { listStoreHostAcpAgents } from './host-acp-lifecycle';
 
 export async function stopStoreAllSwarmOnHost(
   store: MobileStoreInternals,

@@ -7,15 +7,20 @@ import {
   emitRuntimeEvent,
   setRuntimeObserverEnabled
 } from '@fugue/client-core';
-import { inferProviderAccountId } from '@fugue/protocol';
+import { inferProviderAccountId, type EventEnvelope } from '@fugue/protocol';
 import { ModelRegistry } from '@fugue/providers';
 import { createCoreToolSet, createGeneralPurposeTools } from '@fugue/tools';
 import { FileTier0AnchorStore, JsonlTraceRecorder } from '@fugue/trace';
+import { ManagedAcpLifecycleService } from '../acp-manager/index.js';
 import { WorkspaceCheckpointManager } from '../checkpoint-manager.js';
 import type { CloudConnector } from '../cloud-connector.js';
 import { LocalDaemonGateway, type StartedDaemonGateway } from '../gateway.js';
 import { initBuildOverlay } from '../noop-overlay.js';
-import { LocalWorkspaceOrchestrator, StallWatchdog } from '../orchestrator.js';
+import {
+  GENERAL_WORKSPACE_PROJECT_ID,
+  LocalWorkspaceOrchestrator,
+  StallWatchdog
+} from '../orchestrator.js';
 import { LocalProviderVault } from '../provider-vault.js';
 import { AdaptiveResourceGovernor } from '../resource-governor.js';
 import { RuntimeSettingsStore } from '../runtime-config.js';
@@ -126,9 +131,35 @@ export async function startLocalDaemonFromEnv(
 
   const mcpRuntime = createDaemonMcpRuntime(appVersion);
   const resourceGovernor = new AdaptiveResourceGovernor();
+  let cloudConnectorRef: CloudConnector | undefined;
+  let gatewayRef: LocalDaemonGateway | undefined;
+
+  const acpLifecycleService = new ManagedAcpLifecycleService({
+    dataDir,
+    runtimeSettings,
+    cloudBaseUrl: () =>
+      overrides.cloudServerUrl ??
+      safeDaemonEnv.FUGUE_CLOUD_SERVER_URL?.trim() ??
+      safeDaemonEnv.FUGUE_CLOUD_URL?.trim() ??
+      undefined,
+    ...(overrides.acpManagerFetchImpl ? { fetchImpl: overrides.acpManagerFetchImpl } : {}),
+    ...(overrides.acpManagerResolveRegistryUrl
+      ? { resolveRegistryUrl: overrides.acpManagerResolveRegistryUrl }
+      : {}),
+    ...(overrides.acpManagerForceManagedRuntime !== undefined
+      ? { forceManagedRuntime: overrides.acpManagerForceManagedRuntime }
+      : {}),
+    ...(overrides.acpManagerSpawnImpl ? { spawnImpl: overrides.acpManagerSpawnImpl } : {}),
+    ...(overrides.acpManagerHomeDir ? { homeDir: overrides.acpManagerHomeDir } : {}),
+    ...(overrides.acpManagerEnv ? { env: overrides.acpManagerEnv } : {}),
+    ...(overrides.now ? { now: overrides.now } : {})
+  });
   const acpProcessPool = createDaemonAcpProcessPool(resourceGovernor, overrides.now);
   const acpBridgeFactory =
-    overrides.acpBridgeFactory ?? createDefaultAcpBridgeFactory(acpProcessPool);
+    overrides.acpBridgeFactory ??
+    createDefaultAcpBridgeFactory(acpProcessPool, (cfg) =>
+      acpLifecycleService.resolveManagedLaunch(cfg)
+    );
   const checkpointManager = new WorkspaceCheckpointManager({ dataDir });
   const skillsManager = new SkillsManager({
     dataDir,
@@ -204,9 +235,6 @@ export async function startLocalDaemonFromEnv(
     });
   }
 
-  let cloudConnectorRef: CloudConnector | undefined;
-  let gatewayRef: LocalDaemonGateway | undefined;
-
   const notifyCapabilitiesChanged = (): void => {
     void cloudConnectorRef?.notifyCapabilitiesChanged();
   };
@@ -219,7 +247,28 @@ export async function startLocalDaemonFromEnv(
   });
 
   const acpController = createDaemonAcpController({
-    runtimeSettings, sessionHost, acpBridgeFactory,
+    runtimeSettings,
+    sessionHost,
+    acpBridgeFactory,
+    lifecycleService: acpLifecycleService,
+    deleteEngineHandles: (engineType) => {
+      store.deleteEngineHandlesByEngine(engineType);
+    },
+    onLifecycleProgress: (progress) => {
+      const envelope: EventEnvelope = {
+        seq: 0,
+        projectId: GENERAL_WORKSPACE_PROJECT_ID,
+        agentId: progress.agentId,
+        runId: 'acp_lifecycle',
+        timestamp: progress.updatedAt || Date.now(),
+        payload: { type: 'acp.lifecycle.progress', progress }
+      };
+      gatewayRef?.broadcastGlobalEvent(envelope.payload, {
+        agentId: envelope.agentId,
+        runId: envelope.runId
+      });
+      cloudConnectorRef?.forwardLiveEvent(envelope);
+    },
     preferDiagnoseHealth:
       overrides.acpDiagnoseHealthImpl !== undefined || overrides.acpBridgeFactory === undefined,
     ...(overrides.acpDiagnoseHealthImpl ? { diagnoseHealth: overrides.acpDiagnoseHealthImpl } : {}),

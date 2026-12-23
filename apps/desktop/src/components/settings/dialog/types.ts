@@ -4,6 +4,10 @@ import {
   type AcpAgentDescriptor,
   type AcpConfigureAgentRpcParams,
   type AcpConfigureAgentRpcResult,
+  type AcpInstallAgentRpcParams,
+  type AcpRegistryMirrorId,
+  type AcpUninstallAgentRpcParams,
+  type AcpUpdateAgentRpcParams,
   type BridgeConfigureRpcParams,
   type BridgeStatusSummary,
   type DiagnosticsExportBundleRpcResult,
@@ -184,6 +188,12 @@ export interface SettingsDialogProps {
     params: AcpConfigureAgentRpcParams
   ) => Promise<AcpAgentDescriptor | AcpConfigureAgentRpcResult | void>;
   onRemoveCustomAcpAgent?: (id: string) => Promise<boolean | void>;
+  onInstallAcpAgent?: (params: AcpInstallAgentRpcParams) => Promise<unknown>;
+  onUpdateAcpAgent?: (params: AcpUpdateAgentRpcParams) => Promise<unknown>;
+  onUninstallAcpAgent?: (params: AcpUninstallAgentRpcParams) => Promise<unknown>;
+  onCancelAcpAgentTask?: (id: string) => Promise<unknown>;
+  onCheckAcpAgentUpdates?: () => Promise<unknown>;
+  onSetAcpRegistryMirror?: (mirror: AcpRegistryMirrorId) => Promise<unknown>;
   onUpdatePermissionPolicy?: (patch: PermissionsUpdatePolicyRpcParams) => Promise<void>;
   onUpdateGeneralPreferences?: (patch: PreferencesUpdateRpcParams) => Promise<void>;
   onExportDiagnosticsBundle?: () => Promise<DiagnosticsExportBundleRpcResult>;

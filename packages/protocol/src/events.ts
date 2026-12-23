@@ -1,3 +1,4 @@
+import type { AcpAgentInstallProgress } from './acp-lifecycle.js';
 import type {
   AgentEngineType,
   BlackboardTask,
@@ -113,6 +114,7 @@ export type AgentEventPayload =
       previousStateCard?: AnchoredStateCard;
     }
   | { type: 'context.healed'; turn: number; recoveryDetail: string }
+  | { type: 'acp.lifecycle.progress'; progress: AcpAgentInstallProgress }
   | { type: 'collab.board_posted'; groupId: string; message: BoardMessage }
   | { type: 'collab.task_updated'; groupId: string; task: BlackboardTask }
   | {

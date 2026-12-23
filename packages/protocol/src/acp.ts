@@ -1,3 +1,8 @@
+import type {
+  AcpAgentInstallProgress,
+  AcpAgentInstallState,
+  AcpRegistryMirrorId
+} from './acp-lifecycle.js';
 import type { AcpPresetId, AgentEngineType, PeerCollabCapability } from './collaboration.js';
 import type { CrossEngineHandoffMode } from './messages.js';
 import type { ExplicitReasoningEffort } from './models.js';
@@ -353,6 +358,28 @@ export interface AcpAgentDescriptor {
   promptCapabilities?: AcpAgentCapabilities['promptCapabilities'];
   /** Declares whether this ACP engine supports bidirectional peer collaboration MCP or context-only fallback. */
   peerCollabCapability?: PeerCollabCapability;
+  /** v0.10.0 managed ACP installation & lifecycle state (always populated by daemon). */
+  installState?: AcpAgentInstallState;
+  /** True when Fugue can one-click install/manage this agent from a verified registry source. */
+  installable?: boolean;
+  /** Installed SemVer string detected from managed receipt/package.json or external CLI. */
+  installedVersion?: string;
+  /** Latest upstream SemVer string returned by registry update check. */
+  latestVersion?: string;
+  /** True when `latestVersion` is strictly newer than `installedVersion`. */
+  updateAvailable?: boolean;
+  /** Absolute path to `<dataDir>/managed-agents/<id>` when managed by Fugue. */
+  managedDir?: string;
+  /** Disk footprint of `<dataDir>/managed-agents/<id>` in bytes when managed. */
+  managedSizeBytes?: number;
+  /** Resolved executable path (managed binary first, then external PATH/well-known binary). */
+  resolvedBinaryPath?: string;
+  /** Validated existing official CLI config/auth paths that uninstall can optionally purge. */
+  removableConfigPaths?: string[];
+  /** Live installation/update/uninstall progress snapshot when an operation is active or recently ended. */
+  installProgress?: AcpAgentInstallProgress;
+  /** Active npm registry mirror preference used for managed installs/updates. */
+  registryMirror?: AcpRegistryMirrorId;
   capabilities: BridgeRuntimeCapabilities;
 }
 
@@ -395,3 +422,18 @@ export interface AcpConfigureAgentRpcParams {
 export interface AcpConfigureAgentRpcResult { agent: AcpAgentDescriptor; }
 export interface AcpRemoveCustomAgentRpcParams { id: string; }
 export interface AcpRemoveCustomAgentRpcResult { ok: boolean; id: string; }
+
+export type {
+  AcpCancelAgentTaskRpcParams,
+  AcpCancelAgentTaskRpcResult,
+  AcpCheckAgentUpdatesRpcParams,
+  AcpCheckAgentUpdatesRpcResult,
+  AcpInstallAgentRpcParams,
+  AcpInstallAgentRpcResult,
+  AcpSetRegistryMirrorRpcParams,
+  AcpSetRegistryMirrorRpcResult,
+  AcpUninstallAgentRpcParams,
+  AcpUninstallAgentRpcResult,
+  AcpUpdateAgentRpcParams,
+  AcpUpdateAgentRpcResult
+} from './acp-lifecycle.js';

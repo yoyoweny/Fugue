@@ -124,6 +124,7 @@ export function loadCloudConfigFromEnv(
     env.CLOUD_WS_HEARTBEAT_TIMEOUT_MS,
     Math.max(wsHeartbeatIntervalMs * 3, 75_000)
   );
+  const agentsManifestPath = readOptionalTrimmed(env.FUGUE_AGENTS_MANIFEST_PATH);
 
   return {
     host: readOptionalTrimmed(env.CLOUD_HOST) ?? '0.0.0.0',
@@ -167,6 +168,7 @@ export function loadCloudConfigFromEnv(
       readOptionalTrimmed(env.FUGUE_CLOUD_MAX_DEVICES) ?? env.CLOUD_MAX_DEVICES,
       32
     ),
+    ...(agentsManifestPath !== undefined ? { agentsManifestPath } : {}),
     ...(tlsCertPem && tlsKeyPem
       ? {
           tls: {

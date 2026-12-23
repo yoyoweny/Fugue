@@ -9,6 +9,7 @@ import type { StudioPalette } from '../../theme/monochrome-studio';
 import { AccountSyncScreen } from './AccountSyncScreen';
 import { AppearanceSettingsScreen } from './AppearanceSettingsScreen';
 import { DiagnosticsAboutScreen } from './DiagnosticsAboutScreen';
+import { HostAgentDetailScreen } from './HostAgentActionSheet';
 import { HostsSettingsScreen } from './HostsSettingsScreen';
 import { LoggedInDevicesScreen } from './LoggedInDevicesScreen';
 import { ProviderDetailScreen } from './ProviderDetailScreen';
@@ -21,12 +22,17 @@ import { VoiceHapticsScreen } from './VoiceHapticsScreen';
 export interface SettingsRouteStageProps {
   currentRoute: SettingsRouteId;
   activeProviderSlot: DirectVendorSlotId;
+  activeHostAgentEngine: string | null;
   store: MobileStore;
   snapshot: MobileStoreSnapshot;
   palette: StudioPalette;
   t: MobileStrings;
   locale: ResolvedMobileLocale;
-  onPushRoute: (route: SettingsRouteId, providerSlot?: DirectVendorSlotId) => void;
+  onPushRoute: (
+    route: SettingsRouteId,
+    providerSlot?: DirectVendorSlotId,
+    hostAgent?: { engineType: string; displayName: string }
+  ) => void;
   onClose: () => void;
   onOpenConnectHost: (initialTab?: 'qr' | 'lan' | 'cloud') => void;
   onRegisterBackInterceptor: (handler: (() => boolean) | null) => void;
@@ -35,6 +41,7 @@ export interface SettingsRouteStageProps {
 export function SettingsRouteStage({
   currentRoute,
   activeProviderSlot,
+  activeHostAgentEngine,
   store,
   snapshot,
   palette,
@@ -72,11 +79,14 @@ export function SettingsRouteStage({
         <ProvidersSettingsScreen
           {...commonSubProps}
           onSelectProvider={(slotId) => onPushRoute('provider_detail', slotId)}
+          onSelectHostAgent={(agent) => onPushRoute('host_agent_detail', undefined, agent)}
           onOpenSkillsMemory={() => onPushRoute('skills_memory')}
         />
       );
     case 'provider_detail':
       return <ProviderDetailScreen {...commonSubProps} slotId={activeProviderSlot} />;
+    case 'host_agent_detail':
+      return <HostAgentDetailScreen {...commonSubProps} engineType={activeHostAgentEngine} />;
     case 'skills_memory':
       return <SkillsMemoryScreen {...commonSubProps} />;
     case 'appearance':

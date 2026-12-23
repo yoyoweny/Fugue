@@ -80,13 +80,16 @@ export async function spawnAndInitializeAcpTransport(options: {
 
   let child: ChildProcess;
   try {
+    const effectiveEnv = launcher.preserveElectronRunAsNode
+      ? { ...env, ELECTRON_RUN_AS_NODE: '1' }
+      : env;
     child = spawnBridgeProcess(
       spawnImpl,
       launcher.command,
-      [...launcher.args],
+      [...(launcher.commandPrefixArgs ?? []), ...launcher.args],
       {
         cwd: workspaceRoot,
-        env,
+        env: effectiveEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: platform !== 'win32',
         windowsHide: true
@@ -350,7 +353,7 @@ export async function spawnAndInitializeAcpTransport(options: {
       'initialize',
       {
         protocolVersion: ACP_PROTOCOL_VERSION,
-        clientInfo: { name: 'fugue', version: '0.9.2' },
+        clientInfo: { name: 'fugue', version: '0.10.0' },
         clientCapabilities: {
           fs: { readTextFile: true, writeTextFile: true },
           terminal: false

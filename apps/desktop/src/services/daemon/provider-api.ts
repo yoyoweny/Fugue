@@ -1,12 +1,24 @@
 import type {
+  AcpCancelAgentTaskRpcParams,
+  AcpCancelAgentTaskRpcResult,
+  AcpCheckAgentUpdatesRpcParams,
+  AcpCheckAgentUpdatesRpcResult,
   AcpConfigureAgentRpcParams,
   AcpConfigureAgentRpcResult,
+  AcpInstallAgentRpcParams,
+  AcpInstallAgentRpcResult,
   AcpListAgentsRpcParams,
   AcpListAgentsRpcResult,
   AcpProbeAgentsRpcParams,
   AcpProbeAgentsRpcResult,
   AcpRemoveCustomAgentRpcParams,
   AcpRemoveCustomAgentRpcResult,
+  AcpSetRegistryMirrorRpcParams,
+  AcpSetRegistryMirrorRpcResult,
+  AcpUninstallAgentRpcParams,
+  AcpUninstallAgentRpcResult,
+  AcpUpdateAgentRpcParams,
+  AcpUpdateAgentRpcResult,
   BridgeConfigureRpcParams,
   BridgeListStatusRpcResult,
   BridgeStatusSummary,
@@ -156,6 +168,48 @@ export function createProviderApi(call: DaemonRpcCaller) {
       signal?: AbortSignal
     ): Promise<AcpRemoveCustomAgentRpcResult> {
       return call('acp.removeCustomAgent', params, signal);
+    },
+
+    installAcpAgent(
+      params: AcpInstallAgentRpcParams,
+      signal?: AbortSignal
+    ): Promise<AcpInstallAgentRpcResult> {
+      return call('acp.installAgent', params, signal, 900_000);
+    },
+
+    updateAcpAgent(
+      params: AcpUpdateAgentRpcParams,
+      signal?: AbortSignal
+    ): Promise<AcpUpdateAgentRpcResult> {
+      return call('acp.updateAgent', params, signal, 900_000);
+    },
+
+    uninstallAcpAgent(
+      params: AcpUninstallAgentRpcParams,
+      signal?: AbortSignal
+    ): Promise<AcpUninstallAgentRpcResult> {
+      return call('acp.uninstallAgent', params, signal, 60_000);
+    },
+
+    cancelAcpAgentTask(
+      params: AcpCancelAgentTaskRpcParams,
+      signal?: AbortSignal
+    ): Promise<AcpCancelAgentTaskRpcResult> {
+      return call('acp.cancelAgentTask', params, signal);
+    },
+
+    checkAcpAgentUpdates(
+      params?: AcpCheckAgentUpdatesRpcParams,
+      signal?: AbortSignal
+    ): Promise<AcpCheckAgentUpdatesRpcResult> {
+      return call('acp.checkAgentUpdates', params, signal, 20_000);
+    },
+
+    setAcpRegistryMirror(
+      params: AcpSetRegistryMirrorRpcParams,
+      signal?: AbortSignal
+    ): Promise<AcpSetRegistryMirrorRpcResult> {
+      return call('acp.setRegistryMirror', params, signal);
     }
   };
 }

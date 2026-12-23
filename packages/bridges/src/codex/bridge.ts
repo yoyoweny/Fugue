@@ -64,6 +64,8 @@ export class CodexBridge implements ExternalRuntimeBridge {
   readonly capabilities: BridgeRuntimeCapabilities = { ...CODEX_BRIDGE_CAPABILITIES };
 
   private readonly binaryPath: string;
+  private readonly commandPrefixArgs: readonly string[];
+  private readonly preserveElectronRunAsNode: boolean;
   private readonly model: string;
   private readonly hasExplicitModel: boolean;
   private readonly reasoningEffort: CodexReasoningEffort;
@@ -98,6 +100,8 @@ export class CodexBridge implements ExternalRuntimeBridge {
         resolvedBinary;
     }
     this.binaryPath = resolvedBinary;
+    this.commandPrefixArgs = options.commandPrefixArgs ? [...options.commandPrefixArgs] : [];
+    this.preserveElectronRunAsNode = options.preserveElectronRunAsNode === true;
     const rawConfiguredModel = options.model?.trim();
     this.hasExplicitModel = Boolean(rawConfiguredModel && !isCodexGenericModelAlias(rawConfiguredModel));
     this.model = this.hasExplicitModel ? rawConfiguredModel! : DEFAULT_CODEX_MODEL;
@@ -138,13 +142,20 @@ export class CodexBridge implements ExternalRuntimeBridge {
   private buildEnv(): NodeJS.ProcessEnv {
     // Preserve host proxy & developer env vars while strictly stripping FUGUE_* and ELECTRON_* secrets (`SEC-01`).
     const merged: NodeJS.ProcessEnv = { ...sanitizeBridgeChildEnv(process.env), ...CODEX_NON_INTERACTIVE_ENV };
-    for (const [k, v] of Object.entries(sanitizeBridgeChildEnv(this.extraEnv))) {
+    for (const [k, v] of Object.entries(
+      sanitizeBridgeChildEnv(this.extraEnv, {
+        preserveElectronRunAsNode: this.preserveElectronRunAsNode
+      })
+    )) {
       if (k.toLowerCase() === 'path') {
         for (const existingKey of Object.keys(merged)) {
           if (existingKey.toLowerCase() === 'path' && existingKey !== k) delete merged[existingKey];
         }
       }
       merged[k] = v;
+    }
+    if (this.preserveElectronRunAsNode) {
+      merged.ELECTRON_RUN_AS_NODE = '1';
     }
     return merged;
   }
@@ -162,6 +173,7 @@ export class CodexBridge implements ExternalRuntimeBridge {
     }
     return probeCodexBinaryAvailability({
       binaryPath: this.binaryPath,
+      ...(this.commandPrefixArgs.length > 0 ? { commandPrefixArgs: this.commandPrefixArgs } : {}),
       env: this.buildEnv(),
       timeoutMs: this.availabilityTimeoutMs,
       spawnImpl: this.spawnImpl,
@@ -198,7 +210,7 @@ export class CodexBridge implements ExternalRuntimeBridge {
     }
 
     const effectivePrompt = applyCrossEngineHandoffToPrompt(params.prompt, params.contextHandoff);
-    return [...this.baseArgs, ...managedArgs, ...this.extraArgs, effectivePrompt];
+    return [...this.commandPrefixArgs, ...this.baseArgs, ...managedArgs, ...this.extraArgs, effectivePrompt];
   }
 
   async *dispatchPrompt(params: BridgeDispatchParams): AsyncIterable<EventEnvelope> {

@@ -182,18 +182,30 @@ describe('Phase U5 Round 2 — Security P0s & Data-Flow P1s', () => {
     expect(hellos.length).toBeGreaterThan(helloCountBefore);
     expect(hellos[hellos.length - 1]?.e2eeEnabled).toBe(true);
 
+    const waitNextRpcRequest = async (prevCount: number) => {
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        const frames = ws.sentFrames.filter((f) => f.type === 'relay.rpc_request');
+        if (frames.length > prevCount) {
+          return frames[frames.length - 1] as Extract<CloudRelayFrame, { type: 'relay.rpc_request' }>;
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      throw new Error('Timed out waiting for relay.rpc_request frame');
+    };
+
     // Hybrid frame injection: plaintext result ignored when encryptedPayload is present
+    const countBeforeReq1 = ws.sentFrames.filter((f) => f.type === 'relay.rpc_request').length;
     const rpcP = store.getRelayClient().listProjects('host_e2ee');
-    await new Promise((r) => setTimeout(r, 10));
-    const req1 = ws.sentFrames.filter((f) => f.type === 'relay.rpc_request').pop() as Extract<CloudRelayFrame, { type: 'relay.rpc_request' }>;
+    const req1 = await waitNextRpcRequest(countBeforeReq1);
     const realEnc = await encryptE2eeEnvelope({ ok: true, result: [{ projectId: 'real_proj', name: 'Real', workspaceRoot: '/', createdAt: 1 }] }, { passphrase: pass, deviceId: 'host_e2ee' });
     ws.pushServerFrame({ type: 'relay.rpc_response', requestId: req1.requestId, sourceDeviceId: 'host_e2ee', targetDeviceId: 'mob_sec_relay', ok: true, result: [{ projectId: 'forged' }], encryptedPayload: realEnc });
     await expect(rpcP).resolves.toEqual([{ projectId: 'real_proj', name: 'Real', workspaceRoot: '/', createdAt: 1 }]);
 
     // Plaintext ok:true response to encrypted RPC rejects with E2EE_REQUIRED
+    const countBeforeReq2 = ws.sentFrames.filter((f) => f.type === 'relay.rpc_request').length;
     const rpcP2 = store.getRelayClient().listProjects('host_e2ee');
-    await new Promise((r) => setTimeout(r, 10));
-    const req2 = ws.sentFrames.filter((f) => f.type === 'relay.rpc_request').pop() as Extract<CloudRelayFrame, { type: 'relay.rpc_request' }>;
+    const req2 = await waitNextRpcRequest(countBeforeReq2);
     ws.pushServerFrame({ type: 'relay.rpc_response', requestId: req2.requestId, sourceDeviceId: 'host_e2ee', targetDeviceId: 'mob_sec_relay', ok: true, result: [] });
     await expect(rpcP2).rejects.toThrow('E2EE_REQUIRED');
 

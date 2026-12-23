@@ -135,6 +135,35 @@ function resolveAuthCommand(presetId: AcpPresetId | 'custom', command: string): 
   }
 }
 
+/**
+ * Builds an immediately runnable sign-in command for an ACP agent.
+ * For Fugue-managed installations (not on global system PATH), resolves to the quoted managed
+ * executable path (or `node "<jsEntry>"`) plus the preset's sign-in subcommand.
+ */
+export function buildRunnableAcpLoginCommand(options: {
+  descriptor?: AcpAgentDescriptor;
+  authHint?: string;
+  defaultCommand?: string;
+  agentId: string;
+}): string {
+  const { descriptor, authHint, defaultCommand, agentId } = options;
+  const fallback = authHint?.trim() || `${defaultCommand || descriptor?.command || agentId} login`;
+  if (descriptor?.installState !== 'installed_managed') {
+    return fallback;
+  }
+  const resolvedBin = descriptor.resolvedBinaryPath?.trim();
+  if (!resolvedBin) {
+    return fallback;
+  }
+  const tokens = fallback.split(/\s+/).filter(Boolean);
+  const subArgs = tokens.length > 1 ? tokens.slice(1).join(' ') : 'login';
+  const quotedBin = `"${resolvedBin.replace(/"/g, '\\"')}"`;
+  if (/\.(?:c?m?js)$/i.test(resolvedBin)) {
+    return `node ${quotedBin} ${subArgs}`;
+  }
+  return `${quotedBin} ${subArgs}`;
+}
+
 export function getActionableAcpHint(
   health: AcpPresetHealthView,
   locale: EffectiveLocale

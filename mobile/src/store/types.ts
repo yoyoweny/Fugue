@@ -1,5 +1,8 @@
 import type { DerivedE2eeKeyMaterial } from '@fugue/client-core';
 import type {
+  AcpAgentDescriptor,
+  AcpAgentInstallProgress,
+  AcpRegistryMirrorId,
   AgentCreateRpcParams,
   AgentInstanceSummary,
   AgentPlanSnapshot,
@@ -11,6 +14,7 @@ import type {
   CloudSyncConversationEventType,
   CloudSyncDomain,
   CloudSyncItemKind,
+  EventEnvelope,
   GeneralUserPreferences,
   ProjectWorkspace,
   ReasoningEffortLevel,
@@ -153,6 +157,9 @@ export interface HostNodeWorkspaceCache {
   deviceId: string;
   projects: ProjectWorkspace[];
   agentsByProject: Record<string, AgentInstanceSummary[]>;
+  acpAgents?: AcpAgentDescriptor[];
+  acpProgressByAgentId?: Record<string, AcpAgentInstallProgress>;
+  acpRegistryMirror?: AcpRegistryMirrorId;
   selectedProjectId?: string;
   selectedAgentId?: string;
   messagesByAgent: Record<string, MobileChatMessage[]>;
@@ -383,6 +390,7 @@ export interface MobileStoreInternals {
   createRemoteAgentOnHost(deviceId: string, params: AgentCreateRpcParams): Promise<AgentInstanceSummary>;
   setServerUrl(serverUrl: string): void;
   connectRelayWithFreshToken(): Promise<void>;
+  ingestRemoteEvent(sourceDeviceId: string, envelope: EventEnvelope): void;
 
   recordLocalLwwAndEnqueue(params: { itemKind: CloudSyncItemKind; itemKey: string; payload: unknown; deleted?: boolean; calibratedTsMs?: number }): LwwItemTimestampEntry;
   enqueueConversationEvent(params: { eventId: string; conversationId: string; eventType: CloudSyncConversationEventType; payload: unknown; calibratedTsMs?: number }): void;

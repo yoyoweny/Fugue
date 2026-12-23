@@ -82,6 +82,12 @@ export function SettingsSectionContent({
         onConfigureBridge={dialogProps.onConfigureBridge}
         onConfigureAcpAgent={dialogProps.onConfigureAcpAgent}
         onRemoveCustomAcpAgent={dialogProps.onRemoveCustomAcpAgent}
+        onInstallAcpAgent={dialogProps.onInstallAcpAgent}
+        onUpdateAcpAgent={dialogProps.onUpdateAcpAgent}
+        onUninstallAcpAgent={dialogProps.onUninstallAcpAgent}
+        onCancelAcpAgentTask={dialogProps.onCancelAcpAgentTask}
+        onCheckAcpAgentUpdates={dialogProps.onCheckAcpAgentUpdates}
+        onSetAcpRegistryMirror={dialogProps.onSetAcpRegistryMirror}
         onEditModel={onEditModel}
         onModelRemoved={onModelRemoved}
         onError={onError}

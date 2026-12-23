@@ -6,7 +6,7 @@ import type {
   CloudRequestEmailCodeRpcResult, CloudRevokeDeviceRpcParams, CloudRevokeDeviceRpcResult,
   CloudSetHostRelayRpcParams, CloudSetHostRelayRpcResult, CloudStartOAuthRpcParams, CloudStartOAuthRpcResult,
   CloudSyncNowRpcResult, CloudUnlockSyncRpcParams, CloudUnlockSyncRpcResult,
-  CloudVerifyEmailRpcParams, CloudVerifyEmailRpcResult
+  CloudVerifyEmailRpcParams, CloudVerifyEmailRpcResult, EventEnvelope
 } from '@fugue/protocol';
 import { CloudAuthClient } from './auth-client.js';
 import { CloudE2eeSyncEngine } from './e2ee-sync-engine.js';
@@ -65,7 +65,7 @@ export class CloudConnector {
         return new GlobalWs(url);
       });
 
-    this.appVersion = options.appVersion ?? '0.9.2';
+    this.appVersion = options.appVersion ?? '0.10.0';
     this.getDeviceEnginesFn = options.getDeviceEngines;
     this.getActiveRunCountFn = options.getActiveRunCount;
     this.getLanPairingInfoFn = options.getLanPairingInfo;
@@ -400,6 +400,16 @@ export class CloudConnector {
 
   async notifyCapabilitiesChanged(): Promise<void> {
     return this.relayTunnel.notifyCapabilitiesChanged();
+  }
+
+  /**
+   * Forwards a daemon-originated global live event (such as `acp.lifecycle.progress`)
+   * over the active `/v1/relay` WebSocket tunnel when Host Relay is enabled so remote
+   * Mobile/iPad clients receive real-time progress updates alongside local SSE subscribers.
+   */
+  forwardLiveEvent(envelope: EventEnvelope): void {
+    if (this.closed) return;
+    this.relayTunnel.forwardLiveEventOverRelay(envelope);
   }
 
   async proxyRemoteRpc(params: CloudProxyRemoteRpcParams): Promise<CloudProxyRemoteRpcResult> {

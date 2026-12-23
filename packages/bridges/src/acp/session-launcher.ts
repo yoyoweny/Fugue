@@ -61,7 +61,11 @@ export async function acquireOrSpawnPooledAcpEntry(options: {
     params.contextHandoff?.handoffMode ??
     'full_projection';
   const poolLauncherKey = JSON.stringify({
-    launchers: launchers.map((launcher) => ({ cmd: launcher.command, args: launcher.args })),
+    launchers: launchers.map((launcher) => ({
+      cmd: launcher.command,
+      prefix: launcher.commandPrefixArgs ?? [],
+      args: launcher.args
+    })),
     envHash: computeExtraEnvDigest(extraEnv)
   });
 

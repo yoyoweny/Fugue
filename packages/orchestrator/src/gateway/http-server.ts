@@ -124,6 +124,9 @@ export class GatewayHttpServer {
         const candidate = createServer((req, res) => {
           void this.handleRequest(req, res, true);
         });
+        // Prevent Node 22's default 5-min requestTimeout from aborting slow-network managed ACP installs/updates.
+        candidate.requestTimeout = 0;
+        candidate.headersTimeout = 60_000;
         candidate.once('error', (err) => {
           rejectBind(err);
         });
@@ -178,6 +181,9 @@ export class GatewayHttpServer {
     this.server = createServer((req, res) => {
       void this.handleRequest(req, res, false);
     });
+    // Prevent Node 22's default 5-min requestTimeout from aborting slow-network managed ACP installs/updates.
+    this.server.requestTimeout = 0;
+    this.server.headersTimeout = 60_000;
 
     this.opts.onBeforeStart();
 

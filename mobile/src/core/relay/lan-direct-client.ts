@@ -58,7 +58,8 @@ export class LanDirectClient {
     endpoint: LanEndpointTarget,
     method: string,
     params?: unknown,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeoutMs?: number
   ): Promise<{ result: TResult; latencyMs: number }> {
     this.rpcCounter += 1;
     const id = `lan-rpc-${this.rpcCounter}`;
@@ -71,13 +72,47 @@ export class LanDirectClient {
       headers.Authorization = `Bearer ${endpoint.token.trim()}`;
     }
 
+    const effectiveTimeoutMs = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : undefined;
+    const timeoutController = effectiveTimeoutMs !== undefined ? new AbortController() : null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onCallerAbort = (): void => {
+      timeoutController?.abort();
+    };
+    if (timeoutController) {
+      if (signal?.aborted) {
+        timeoutController.abort();
+      } else if (signal) {
+        signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+      timer = setTimeout(() => timeoutController.abort(), effectiveTimeoutMs);
+    }
+
+    const requestSignal = timeoutController ? timeoutController.signal : signal;
     const t0 = this.nowFn();
-    const res = await this.fetchImpl(`${baseUrl}/rpc`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ jsonrpc: '2.0', id, method, params: params ?? {} }),
-      signal
-    });
+    let res: MobileFetchResponseLike;
+    try {
+      res = await this.fetchImpl(`${baseUrl}/rpc`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params: params ?? {} }),
+        signal: requestSignal
+      });
+    } catch (err) {
+      if (
+        effectiveTimeoutMs !== undefined &&
+        !signal?.aborted &&
+        err instanceof Error &&
+        err.name === 'AbortError'
+      ) {
+        throw new Error(`LAN RPC ${method} timed out after ${effectiveTimeoutMs}ms`);
+      }
+      throw err;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (signal && timeoutController) {
+        signal.removeEventListener('abort', onCallerAbort);
+      }
+    }
     const latencyMs = Math.max(0, this.nowFn() - t0);
 
     if (!res.ok) {
@@ -108,9 +143,16 @@ export class LanDirectClient {
     endpoint: LanEndpointTarget,
     method: string,
     params?: unknown,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeoutMs?: number
   ): Promise<TResult> {
-    const { result } = await this.callRpcWithTiming<TResult>(endpoint, method, params, signal);
+    const { result } = await this.callRpcWithTiming<TResult>(
+      endpoint,
+      method,
+      params,
+      signal,
+      timeoutMs
+    );
     return result;
   }
 
@@ -203,70 +245,51 @@ export class LanDirectClient {
   }
 
   async listProjects(endpoint: LanEndpointTarget): Promise<ProjectWorkspace[]> {
-    const res = await this.callRpc<ProjectWorkspace[] | { projects: ProjectWorkspace[] }>(
-      endpoint, 'project.list', {}
-    );
+    const res = await this.callRpc<ProjectWorkspace[] | { projects: ProjectWorkspace[] }>(endpoint, 'project.list', {});
     return Array.isArray(res) ? res : (res?.projects ?? []);
   }
-
   async listAgents(endpoint: LanEndpointTarget, projectId: string): Promise<AgentInstanceSummary[]> {
-    const res = await this.callRpc<AgentInstanceSummary[] | { agents: AgentInstanceSummary[] }>(
-      endpoint, 'agent.list', { projectId }
-    );
+    const res = await this.callRpc<AgentInstanceSummary[] | { agents: AgentInstanceSummary[] }>(endpoint, 'agent.list', { projectId });
     return Array.isArray(res) ? res : (res?.agents ?? []);
   }
-
   async listAcpAgents(endpoint: LanEndpointTarget): Promise<AcpAgentDescriptor[]> {
-    const res = await this.callRpc<{ agents: AcpAgentDescriptor[] } | AcpAgentDescriptor[]>(
-      endpoint, 'acp.listAgents', {}
-    );
+    const res = await this.callRpc<{ agents: AcpAgentDescriptor[] } | AcpAgentDescriptor[]>(endpoint, 'acp.listAgents', {});
     return Array.isArray(res) ? res : (res?.agents ?? []);
   }
-
   async createAgent(endpoint: LanEndpointTarget, params: AgentCreateRpcParams): Promise<AgentInstanceSummary> {
-    const res = await this.callRpc<AgentInstanceSummary | { agent: AgentInstanceSummary }>(
-      endpoint, 'agent.create', params
-    );
+    const res = await this.callRpc<AgentInstanceSummary | { agent: AgentInstanceSummary }>(endpoint, 'agent.create', params);
     return 'agent' in res ? res.agent : res;
   }
-
   async getSessionHistory(endpoint: LanEndpointTarget, params: SessionGetHistoryRpcParams): Promise<SessionGetHistoryRpcResult> {
     return this.callRpc<SessionGetHistoryRpcResult>(endpoint, 'session.getHistory', params);
   }
-
   async sendPrompt(endpoint: LanEndpointTarget, params: SessionSendRpcParams): Promise<SessionSendRpcResult> {
     return this.callRpc<SessionSendRpcResult>(endpoint, 'session.send', params);
   }
-
   async abortSession(endpoint: LanEndpointTarget, params: SessionAbortRpcParams): Promise<SessionAbortRpcResult> {
     return this.callRpc<SessionAbortRpcResult>(endpoint, 'session.abort', params);
   }
-
   async approveTool(endpoint: LanEndpointTarget, params: SessionApproveToolRpcParams): Promise<SessionApproveToolRpcResult> {
     return this.callRpc<SessionApproveToolRpcResult>(endpoint, 'session.approveTool', params);
   }
-
   async answerChoice(endpoint: LanEndpointTarget, params: SessionAnswerChoiceRpcParams): Promise<SessionAnswerChoiceRpcResult> {
     return this.callRpc<SessionAnswerChoiceRpcResult>(endpoint, 'session.answerChoice', params);
   }
-
   async getSwarmSession(endpoint: LanEndpointTarget, params: { projectId: string; agentId: string }): Promise<SwarmSessionSnapshot | null> {
     const res = await this.callRpc<{ swarm: SwarmSessionSnapshot | null }>(endpoint, 'swarm.getSession', params);
     return res?.swarm ?? null;
   }
-
   async stopAllSwarm(endpoint: LanEndpointTarget, params: { projectId: string; coordinatorAgentId: string }): Promise<SwarmSessionSnapshot | null> {
     const res = await this.callRpc<{ ok: boolean; swarm: SwarmSessionSnapshot | null }>(endpoint, 'swarm.stopAll', params);
     return res?.swarm ?? null;
   }
-
   async getWorkspaceGitDiff(endpoint: LanEndpointTarget, params: { projectId: string; agentId?: string }): Promise<WorkspaceGitDiffRpcResult> {
     return this.callRpc<WorkspaceGitDiffRpcResult>(endpoint, 'workspace.gitDiff', params);
   }
 
   subscribeProjectEvents(
     endpoint: LanEndpointTarget,
-    params: { projectId: string; lastSeenSeq?: number; clientId?: string },
+    params: { projectId: string; scope?: 'all'; lastSeenSeq?: number; clientId?: string },
     onEvent: (envelope: EventEnvelope) => void
   ): { close: () => void } {
     const controller = new AbortController();
@@ -278,10 +301,28 @@ export class LanDirectClient {
     const handleSseFrame = (frame: ParsedSseEvent): void => {
       if (!frame.data || frame.data === '[DONE]') return;
       try {
-        const parsed = JSON.parse(frame.data) as EventEnvelope;
-        if (parsed && typeof parsed === 'object' && typeof parsed.seq === 'number') {
+        const parsed = JSON.parse(frame.data) as
+          | EventEnvelope
+          | { type?: string; progress?: unknown };
+        if (parsed && typeof parsed === 'object' && 'seq' in parsed && typeof parsed.seq === 'number') {
           if (parsed.seq > cursorSeq) cursorSeq = parsed.seq;
-          onEvent(parsed);
+          onEvent(parsed as EventEnvelope);
+        } else if (
+          parsed &&
+          typeof parsed === 'object' &&
+          'type' in parsed &&
+          parsed.type === 'acp.lifecycle.progress' &&
+          'progress' in parsed &&
+          parsed.progress
+        ) {
+          onEvent({
+            projectId: params.projectId,
+            agentId: '__acp__',
+            runId: '',
+            seq: cursorSeq,
+            timestamp: Date.now(),
+            payload: parsed as unknown as EventEnvelope['payload']
+          });
         }
       } catch {
         // Skip keepalive or non-envelope frames.
@@ -290,6 +331,13 @@ export class LanDirectClient {
 
     const startRpcFallback = (): void => {
       if (closed || pollTimer !== null) return;
+      if (params.scope === 'all') {
+        pollTimer = setTimeout(() => {
+          pollTimer = null;
+          if (!closed) void runSse();
+        }, 2_000);
+        return;
+      }
       const pollOnce = async (): Promise<void> => {
         if (closed) return;
         try {
@@ -321,7 +369,8 @@ export class LanDirectClient {
     const runSse = async (): Promise<void> => {
       const baseUrl = this.buildBaseUrl(endpoint);
       const query = new URLSearchParams();
-      query.set('projectId', params.projectId);
+      if (params.scope === 'all') query.set('scope', 'all');
+      else query.set('projectId', params.projectId);
       query.set('lastSeenSeq', String(cursorSeq));
       if (params.clientId) query.set('clientId', params.clientId);
       const headers: Record<string, string> = { Accept: 'text/event-stream' };
@@ -360,6 +409,9 @@ export class LanDirectClient {
         for await (const frame of readUniversalSseEvents(res, controller.signal)) {
           if (closed) break;
           handleSseFrame(frame);
+        }
+        if (!closed && !controller.signal.aborted && params.scope === 'all') {
+          startRpcFallback();
         }
       } catch {
         if (!closed && !controller.signal.aborted) {

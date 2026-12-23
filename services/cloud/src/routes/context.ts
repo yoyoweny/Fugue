@@ -201,8 +201,9 @@ export class CloudRouteContext {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Authorization, Content-Type, Accept, Last-Event-ID, X-Request-Id'
+      'Authorization, Content-Type, Accept, If-None-Match, Last-Event-ID, X-Request-Id'
     );
+    res.setHeader('Access-Control-Expose-Headers', 'ETag');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (this.isHttpsRequest(req)) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');

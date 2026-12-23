@@ -5850,7 +5850,7 @@ describe('Phase U4 — Option A Zero-Unsolicited-Probe Boot, acp.probeAgents & S
           };
         }
       });
-      const codexProbeP = p24Ctrl.probeAgents!({ presetIds: ['codex'] });
+      const codexProbeP = p24Ctrl.probeAgents!({ presetIds: ['codex'], enableReady: true });
       await codexProbeEntered;
       await expect(
         p24Ctrl.configureAgent({ id: 'codex', presetId: 'custom', command: '', enabled: true })

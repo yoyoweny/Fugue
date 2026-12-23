@@ -50,6 +50,10 @@ export interface AcpBridgeOptions {
   presetId?: AcpPresetId | 'custom';
   /** Explicit executable override (defaults to preset command). */
   command?: string;
+  /** Optional prefix arguments prepended before both runtime `args` and `--version` probes (e.g. `[jsEntry]`). */
+  commandPrefixArgs?: readonly string[];
+  /** Opt-in flag preserving `ELECTRON_RUN_AS_NODE=1` when `command` is the Electron/Node host binary. */
+  preserveElectronRunAsNode?: boolean;
   /** Explicit CLI arguments override (defaults to preset args). */
   args?: readonly string[];
   /** Optional fallback launcher candidates tried when primary binary fails `ENOENT` or rejects ACP flag. */
@@ -97,6 +101,8 @@ export class AcpBridge implements ExternalRuntimeBridge {
 
   private readonly presetId: AcpPresetId | 'custom';
   private readonly command: string;
+  private readonly commandPrefixArgs: readonly string[];
+  private readonly preserveElectronRunAsNode: boolean;
   private readonly args: readonly string[];
   private readonly fallbackLaunchers: readonly AcpLauncherCommand[];
   private readonly fallbackToCodexExec: boolean;
@@ -124,6 +130,8 @@ export class AcpBridge implements ExternalRuntimeBridge {
     const preset = getAcpPresetSpec(options.presetId ?? options.engineType);
     this.presetId = options.presetId ?? preset?.presetId ?? 'custom';
     this.command = options.command?.trim() || preset?.command || '';
+    this.commandPrefixArgs = options.commandPrefixArgs ? [...options.commandPrefixArgs] : [];
+    this.preserveElectronRunAsNode = options.preserveElectronRunAsNode === true;
     this.args = options.args !== undefined ? [...options.args] : preset ? [...preset.args] : [];
     this.fallbackLaunchers =
       options.fallbackLaunchers !== undefined
@@ -203,7 +211,11 @@ export class AcpBridge implements ExternalRuntimeBridge {
   private buildChildEnv(): NodeJS.ProcessEnv {
     const merged: NodeJS.ProcessEnv = { ...sanitizeBridgeChildEnv(process.env), ...CODEX_NON_INTERACTIVE_ENV };
     if (this.extraEnv !== undefined) {
-      for (const [k, v] of Object.entries(sanitizeBridgeChildEnv(this.extraEnv))) {
+      for (const [k, v] of Object.entries(
+        sanitizeBridgeChildEnv(this.extraEnv, {
+          preserveElectronRunAsNode: this.preserveElectronRunAsNode
+        })
+      )) {
         if (k.toLowerCase() === 'path') {
           for (const existingKey of Object.keys(merged)) {
             if (existingKey.toLowerCase() === 'path' && existingKey !== k) delete merged[existingKey];
@@ -211,6 +223,9 @@ export class AcpBridge implements ExternalRuntimeBridge {
         }
         merged[k] = v;
       }
+    }
+    if (this.preserveElectronRunAsNode) {
+      merged.ELECTRON_RUN_AS_NODE = '1';
     }
     return merged;
   }
@@ -220,13 +235,25 @@ export class AcpBridge implements ExternalRuntimeBridge {
     if (this.command.length > 0) {
       let effectiveCmd = this.presetId === 'codex' && this.command === 'codex' ? resolveCodexBinaryPath() : this.command;
       if (!this.hasCustomSpawnImpl) effectiveCmd = discoverAcpBinary(effectiveCmd, { env: this.buildChildEnv() }) ?? effectiveCmd;
-      list.push({ command: effectiveCmd, args: this.args });
+      list.push({
+        command: effectiveCmd,
+        ...(this.commandPrefixArgs.length > 0 ? { commandPrefixArgs: this.commandPrefixArgs } : {}),
+        args: this.args,
+        ...(this.preserveElectronRunAsNode ? { preserveElectronRunAsNode: true } : {})
+      });
     }
     for (const fb of this.fallbackLaunchers) {
       const trimmed = fb.command.trim();
       if (trimmed.length > 0) {
         const resolvedFb = this.hasCustomSpawnImpl ? trimmed : (discoverAcpBinary(trimmed, { env: this.buildChildEnv() }) ?? trimmed);
-        list.push({ command: resolvedFb, args: fb.args });
+        list.push({
+          command: resolvedFb,
+          ...(fb.commandPrefixArgs && fb.commandPrefixArgs.length > 0
+            ? { commandPrefixArgs: fb.commandPrefixArgs }
+            : {}),
+          args: fb.args,
+          ...(fb.preserveElectronRunAsNode ? { preserveElectronRunAsNode: true } : {})
+        });
       }
     }
     return list;
@@ -235,6 +262,8 @@ export class AcpBridge implements ExternalRuntimeBridge {
   private createCodexFallbackBridge(): ExternalRuntimeBridge {
     return this.codexFallbackBridge ?? new CodexBridge({
       ...(this.command && this.command !== 'codex' ? { binaryPath: this.command } : {}),
+      ...(this.commandPrefixArgs.length > 0 ? { commandPrefixArgs: this.commandPrefixArgs } : {}),
+      ...(this.preserveElectronRunAsNode ? { preserveElectronRunAsNode: true } : {}),
       ...(this.defaultModel !== undefined ? { model: this.defaultModel } : {}),
       ...(this.extraEnv !== undefined ? { env: this.extraEnv } : {}),
       timeoutMs: this.timeoutMs,
@@ -247,11 +276,20 @@ export class AcpBridge implements ExternalRuntimeBridge {
     if (this.availabilityCheck !== undefined) {
       try { return await this.availabilityCheck(); } catch { return false; }
     }
-    const env = this.buildChildEnv();
+    const baseEnv = this.buildChildEnv();
     for (const launcher of this.resolveLaunchers()) {
+      const probeEnv = launcher.preserveElectronRunAsNode
+        ? { ...baseEnv, ELECTRON_RUN_AS_NODE: '1' }
+        : baseEnv;
       const ok = await probeAcpBinaryVersion({
-        command: launcher.command, env, timeoutMs: this.availabilityTimeoutMs,
-        spawnImpl: this.spawnImpl, killProcessGroupImpl: this.killProcessGroupImpl
+        command: launcher.command,
+        ...(launcher.commandPrefixArgs && launcher.commandPrefixArgs.length > 0
+          ? { commandPrefixArgs: launcher.commandPrefixArgs }
+          : {}),
+        env: probeEnv,
+        timeoutMs: this.availabilityTimeoutMs,
+        spawnImpl: this.spawnImpl,
+        killProcessGroupImpl: this.killProcessGroupImpl
       });
       if (ok) return true;
     }

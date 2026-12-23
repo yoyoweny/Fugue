@@ -155,4 +155,39 @@ export interface MobileSettingsStrings {
   storageCacheClearButton: string;
   storageCacheClearedToast: (evictedCount: number, sizeLabel: string) => string;
   storageCacheFootnote: string;
+
+  // v0.10.0 Managed ACP Agent Lifecycle
+  localAgentsHostHeader: (hostName: string) => string;
+  localAgentNotInstalledSub: string;
+  localAgentNotInstalledExternalSub: string;
+  localAgentExternalSub: (version: string | undefined, enabled: boolean) => string;
+  localAgentManagedSub: (version: string | undefined, enabled: boolean) => string;
+  localAgentUpdateTag: (latestVersion: string) => string;
+  localAgentAuthNeededTag: string;
+  localAgentInstallPill: string;
+  localAgentExternalTag: string;
+  localAgentOfflineBanner: string;
+  localAgentMirrorOfficial: string;
+  localAgentMirrorCn: string;
+  localAgentInstallOnHostCta: (hostName: string) => string;
+  localAgentExternalInstallNote: string;
+  localAgentEnableInFugue: string;
+  localAgentExternalHonestNote: string;
+  localAgentUpdateToCta: (latestVersion: string) => string;
+  localAgentCheckUpdatesCta: string;
+  localAgentCheckingUpdates: string;
+  localAgentUninstallAction: (name: string) => string;
+  localAgentViewLogsToggle: (expanded: boolean) => string;
+  localAgentCancelTask: string;
+  localAgentPhaseLabel: (
+    operation: 'install' | 'update' | 'uninstall',
+    phase: string,
+    percent?: number
+  ) => string;
+  localAgentUninstallTitle: (name: string) => string;
+  localAgentUninstallBullets: (sizeLabel?: string) => string[];
+  localAgentPurgeConfigLabel: string;
+  localAgentConfirmUninstallCta: string;
+  localAgentManagedTag: string;
+  localAgentExistingTag: string;
 }

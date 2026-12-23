@@ -55,6 +55,11 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
     onConfigureBridge,
     onConfigureAcpAgent,
     onRemoveCustomAcpAgent,
+    onInstallAcpAgent,
+    onUpdateAcpAgent,
+    onUninstallAcpAgent,
+    onCancelAcpAgentTask,
+    onSetAcpRegistryMirror,
     onEditModel,
     onModelRemoved,
     onError
@@ -159,6 +164,11 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
     activeBridge,
     onConfigureAcpAgent,
     onRemoveCustomAcpAgent,
+    onInstallAcpAgent,
+    onUpdateAcpAgent,
+    onUninstallAcpAgent,
+    onCancelAcpAgentTask,
+    onSetAcpRegistryMirror,
     onConfigureBridge,
     onSelectProviderTab: selectProviderTab,
     onError
@@ -285,6 +295,7 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
               descriptor={activeAcpDescriptor}
               health={activeAcpHealth}
               enabledNativeModels={enabledNativeModels}
+              registryMirror={generalPreferences?.acpRegistryMirror ?? activeAcpDescriptor?.registryMirror}
               nameValue={
                 ownRecordGet(acpCtrl.acpNameDrafts, normalizedSelected) ??
                 activeAcpDescriptor?.displayName ??
@@ -326,6 +337,13 @@ export function ProvidersSettingsPanel(props: ProvidersSettingsPanelProps) {
               onToggleAdvanced={(open) => acpCtrl.setAcpAdvancedOpenState(normalizedSelected, open)}
               onConfigure={acpCtrl.handleConfigureAcp}
               onRemoveCustom={acpCtrl.handleRemoveCustomAcp}
+              onInstallAgent={onInstallAcpAgent ? acpCtrl.handleInstallAcp : undefined}
+              onUpdateAgent={onUpdateAcpAgent ? acpCtrl.handleUpdateAcp : undefined}
+              onUninstallAgent={onUninstallAcpAgent ? acpCtrl.handleUninstallAcp : undefined}
+              onCancelAgentTask={onCancelAcpAgentTask ? acpCtrl.handleCancelAcpTask : undefined}
+              onChangeRegistryMirror={
+                onSetAcpRegistryMirror ? acpCtrl.handleChangeRegistryMirror : undefined
+              }
             />
           )}
 

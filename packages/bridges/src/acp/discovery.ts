@@ -71,6 +71,8 @@ export interface DiagnoseAcpHealthOptions extends DiscoverAcpBinaryOptions {
   probeTimeoutMs?: number;
   /** Injectable probe runner for deterministic offline testing. */
   runProbe?: AcpProbeRunner;
+  /** Strictly opt-in: preserves `ELECTRON_RUN_AS_NODE=1` when probing a Fugue-managed JS entrypoint via Electron host. */
+  preserveElectronRunAsNode?: boolean;
 }
 
 const DEFAULT_DIAGNOSTIC_PROBE_TIMEOUT_MS = 4_000;
@@ -254,7 +256,10 @@ export async function diagnoseAcpAgentHealth(
   const probeRunner = options.runProbe ?? defaultAcpProbeRunner;
   const timeoutMs = options.probeTimeoutMs ?? DEFAULT_DIAGNOSTIC_PROBE_TIMEOUT_MS;
   const probeEnv: NodeJS.ProcessEnv = {
-    ...sanitizeBridgeChildEnv(options.env ?? process.env),
+    ...sanitizeBridgeChildEnv(options.env ?? process.env, {
+      preserveElectronRunAsNode: options.preserveElectronRunAsNode === true
+    }),
+    ...(options.preserveElectronRunAsNode === true ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
     ...CODEX_NON_INTERACTIVE_ENV
   };
 

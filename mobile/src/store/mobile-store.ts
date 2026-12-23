@@ -1,10 +1,11 @@
 import type { DerivedE2eeKeyMaterial } from '@fugue/client-core';
 import type {
-  AcpAgentDescriptor, AgentCreateRpcParams, AgentInstanceSummary, CloudAuthProvider,
+  AgentCreateRpcParams, AgentInstanceSummary, CloudAuthProvider,
   CloudAuthSession, CloudDeviceSummary, CloudRelayFrame, CloudSyncConversationEventType,
   CloudSyncDomain, CloudSyncItemKind, EventEnvelope, ReasoningEffortLevel,
   SwarmSessionSnapshot, SyncedConversationMetaPayload, UserChoiceRequest, WorkspaceGitDiffRpcResult
 } from '@fugue/protocol';
+import type * as ProtocolAcp from '@fugue/protocol';
 import { BUILTIN_DIRECT_MODELS, DirectProviderClient } from '../core/direct';
 import {
   DEFAULT_CLOUD_SERVER_URL, MAX_DIAGNOSTIC_LOG_ENTRIES, MOBILE_APP_VERSION, POCKET_DIRECT_NODE_ID,
@@ -18,7 +19,8 @@ import { clearMarkdownAstCaches } from '../utils/markdown-ast';
 import { applyAuthSession, checkStoreAndroidAppUpdate, connectStoreRelayWithFreshToken, deleteStoreAccount, loginStoreWithEmail, loginStoreWithOAuth, logoutStore, pairStoreWithDesktopQr, refreshStoreAccountDevices, refreshStoreRelayTokenIfExpiring, revokeStoreAccountDevice } from './auth-slice';
 import { clearStoreNonActiveDocumentCache, getStoreDocumentCacheStats, type DocumentStorageStats } from './document-lru';
 import { handleStoreEncryptedEventError, handleStoreHostE2eeState, maybeAutoRefreshSelectedCloudHost, resetInFlightRefreshesForDisconnect, runDedupedHostRefresh } from './host-refresh-guard';
-import { buildCombinedHostDevicesList, connectStoreLanHost, createStoreRemoteAgentOnHost, getStoreHostWorkspaceGitDiff, handleStorePresenceUpdate, listStoreHostAcpAgents, reconnectStoreLanHost, refreshStoreHostWorkspace, removeStoreLanHost, selectStoreNode, selectStoreRemoteAgent, stopStoreAllSwarmOnHost } from './hosts-slice';
+import * as AcpLifecycle from './host-acp-lifecycle';
+import { buildCombinedHostDevicesList, connectStoreLanHost, createStoreRemoteAgentOnHost, getStoreHostWorkspaceGitDiff, handleStorePresenceUpdate, reconnectStoreLanHost, refreshStoreHostWorkspace, removeStoreLanHost, selectStoreNode, selectStoreRemoteAgent, stopStoreAllSwarmOnHost } from './hosts-slice';
 import { switchStoreThreadToHostEngine } from './host-thread-bridge';
 import { appendStoreDiagnosticLog, applyStorePreferences, createRedactedDiagnosticEntry, exportStoreDiagnosticsReport, resolveMobileWorkspaceRootState, updateStoreServerUrl } from './preferences-slice';
 import { clearStoreDirectCredential, fetchStoreModelsForProvider, setStoreDirectCredential, testStoreProviderConnection, toggleStoreDirectModelEnabled, toggleStoreGlobalSkill, updateStoreGlobalMemory, upsertStoreDirectModel, upsertStoreGlobalSkill } from './providers-slice';
@@ -288,7 +290,15 @@ export class MobileStore implements MobileStoreInternals {
   }
   reconnectLanHost(deviceId: string): Promise<LanHostRecord> { return reconnectStoreLanHost(this, deviceId); }
   removeLanHost(deviceId: string): void { removeStoreLanHost(this, deviceId); }
-  listHostAcpAgents(deviceId: string): Promise<AcpAgentDescriptor[]> { return listStoreHostAcpAgents(this, deviceId); }
+  listHostAcpAgents(d: string): Promise<ProtocolAcp.AcpAgentDescriptor[]> { return AcpLifecycle.listStoreHostAcpAgents(this, d); }
+  ensureHostLifecycleEventStream(d: string): void { AcpLifecycle.ensureStoreHostLifecycleEventStream(this, d); }
+  installHostAcpAgent(d: string, p: ProtocolAcp.AcpInstallAgentRpcParams): Promise<ProtocolAcp.AcpInstallAgentRpcResult> { return AcpLifecycle.installStoreHostAcpAgent(this, d, p); }
+  updateHostAcpAgent(d: string, p: ProtocolAcp.AcpUpdateAgentRpcParams): Promise<ProtocolAcp.AcpUpdateAgentRpcResult> { return AcpLifecycle.updateStoreHostAcpAgent(this, d, p); }
+  uninstallHostAcpAgent(d: string, p: ProtocolAcp.AcpUninstallAgentRpcParams): Promise<ProtocolAcp.AcpUninstallAgentRpcResult> { return AcpLifecycle.uninstallStoreHostAcpAgent(this, d, p); }
+  cancelHostAcpTask(d: string, p: ProtocolAcp.AcpCancelAgentTaskRpcParams): Promise<ProtocolAcp.AcpCancelAgentTaskRpcResult> { return AcpLifecycle.cancelStoreHostAcpTask(this, d, p); }
+  checkHostAcpUpdates(d: string, p?: ProtocolAcp.AcpCheckAgentUpdatesRpcParams): Promise<ProtocolAcp.AcpCheckAgentUpdatesRpcResult> { return AcpLifecycle.checkStoreHostAcpUpdates(this, d, p); }
+  setHostAcpRegistryMirror(d: string, p: ProtocolAcp.AcpSetRegistryMirrorRpcParams): Promise<ProtocolAcp.AcpSetRegistryMirrorRpcResult> { return AcpLifecycle.setStoreHostAcpRegistryMirror(this, d, p); }
+  toggleHostAcpAgentEnabled(d: string, p: ProtocolAcp.AcpConfigureAgentRpcParams): Promise<ProtocolAcp.AcpConfigureAgentRpcResult> { return AcpLifecycle.toggleStoreHostAcpAgentEnabled(this, d, p); }
   stopAllSwarmOnHost(deviceId?: string, params?: { projectId?: string; coordinatorAgentId?: string }): Promise<SwarmSessionSnapshot | null> {
     return stopStoreAllSwarmOnHost(this, deviceId, params);
   }

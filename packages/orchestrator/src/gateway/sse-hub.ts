@@ -350,4 +350,22 @@ export class GatewaySseHub {
       }
     }
   }
+
+  /**
+   * Broadcasts a transient global system/lifecycle event (such as `acp.lifecycle.progress`)
+   * to every open SSE client without mutating per-project SQLite replay cursors.
+   */
+  broadcastGlobalEvent(envelope: EventEnvelope): void {
+    for (const client of this.sseClients) {
+      if (client.closed || client.res.writableEnded || client.res.destroyed) {
+        this.removeSseClient(client);
+        continue;
+      }
+      try {
+        client.res.write(formatSseFrame(envelope));
+      } catch {
+        this.removeSseClient(client, true);
+      }
+    }
+  }
 }

@@ -147,6 +147,15 @@ export function formatErrorMessage(err: unknown): string {
 
 const SENSITIVE_BRIDGE_ENV_PREFIX_RE = /^(?:FUGUE_|ELECTRON_)/i;
 
+export interface SanitizeBridgeChildEnvOptions {
+  /**
+   * Strictly opt-in: preserves ONLY `ELECTRON_RUN_AS_NODE=1` when spawning the Electron/Node
+   * host binary directly for a Fugue-managed JS entrypoint. All `FUGUE_*` and all other
+   * `ELECTRON_*` variables remain unconditionally scrubbed (`SEC-01`).
+   */
+  preserveElectronRunAsNode?: boolean;
+}
+
 /**
  * Strips Fugue-internal and Electron runtime secrets (`FUGUE_*`, `ELECTRON_*`,
  * including `FUGUE_VAULT_KEY`, `FUGUE_DAEMON_TOKEN`, `ELECTRON_RUN_AS_NODE`)
@@ -154,7 +163,8 @@ const SENSITIVE_BRIDGE_ENV_PREFIX_RE = /^(?:FUGUE_|ELECTRON_)/i;
  * standard developer environment variables.
  */
 export function sanitizeBridgeChildEnv(
-  baseEnv: NodeJS.ProcessEnv = process.env
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  options: SanitizeBridgeChildEnvOptions = {}
 ): NodeJS.ProcessEnv {
   const sanitized: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
@@ -162,6 +172,13 @@ export function sanitizeBridgeChildEnv(
       continue;
     }
     if (SENSITIVE_BRIDGE_ENV_PREFIX_RE.test(key)) {
+      if (
+        options.preserveElectronRunAsNode === true &&
+        key.toUpperCase() === 'ELECTRON_RUN_AS_NODE' &&
+        value === '1'
+      ) {
+        sanitized.ELECTRON_RUN_AS_NODE = '1';
+      }
       continue;
     }
     sanitized[key] = value;

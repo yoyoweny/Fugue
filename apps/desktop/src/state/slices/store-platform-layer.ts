@@ -1,8 +1,18 @@
 import type {
   AcpAgentDescriptor,
+  AcpCancelAgentTaskRpcResult,
+  AcpCheckAgentUpdatesRpcParams,
+  AcpCheckAgentUpdatesRpcResult,
   AcpConfigureAgentRpcParams,
+  AcpInstallAgentRpcParams,
+  AcpInstallAgentRpcResult,
   AcpListAgentsRpcParams,
   AcpProbeAgentsRpcParams,
+  AcpRegistryMirrorId,
+  AcpUninstallAgentRpcParams,
+  AcpUninstallAgentRpcResult,
+  AcpUpdateAgentRpcParams,
+  AcpUpdateAgentRpcResult,
   AgentInstanceSummary,
   BridgeConfigureRpcParams,
   BridgeStatusSummary,
@@ -70,6 +80,7 @@ import type {
   KnowledgeDocumentExcerpt,
   WorkbenchTabId
 } from '../workbench-types';
+import * as acpLifecycleOps from './acp-lifecycle-ops';
 import * as acpScanOps from './acp-scan-ops';
 import * as acpSlice from './acp-slice';
 import * as cloudSlice from './cloud-sync-slice';
@@ -218,6 +229,26 @@ export class WorkbenchStorePlatformLayer extends WorkbenchStoreWorkspaceLayer {
   }
   getAcpAgentHealth(idOrEngineType: string): AcpPresetHealthView | undefined {
     return acpSlice.getAcpAgentHealth(this.ctx, idOrEngineType);
+  }
+  installAcpAgent(params: AcpInstallAgentRpcParams): Promise<AcpInstallAgentRpcResult> {
+    return acpLifecycleOps.installAcpAgent(this.ctx, params);
+  }
+  updateAcpAgent(params: AcpUpdateAgentRpcParams): Promise<AcpUpdateAgentRpcResult> {
+    return acpLifecycleOps.updateAcpAgent(this.ctx, params);
+  }
+  uninstallAcpAgent(params: AcpUninstallAgentRpcParams): Promise<AcpUninstallAgentRpcResult> {
+    return acpLifecycleOps.uninstallAcpAgent(this.ctx, params);
+  }
+  cancelAcpAgentTask(id: string): Promise<AcpCancelAgentTaskRpcResult> {
+    return acpLifecycleOps.cancelAcpAgentTask(this.ctx, id);
+  }
+  checkAcpAgentUpdates(
+    params?: AcpCheckAgentUpdatesRpcParams
+  ): Promise<AcpCheckAgentUpdatesRpcResult> {
+    return acpLifecycleOps.checkAcpAgentUpdates(this.ctx, params);
+  }
+  setAcpRegistryMirror(mirror: AcpRegistryMirrorId): Promise<AcpRegistryMirrorId> {
+    return acpLifecycleOps.setAcpRegistryMirror(this.ctx, mirror);
   }
 
   toggleSwarmMode(agentId?: string, enabled?: boolean): void {

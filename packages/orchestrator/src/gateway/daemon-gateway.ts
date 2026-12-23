@@ -1,11 +1,12 @@
 import { randomBytes } from 'node:crypto';
-import type { CloudLanPairingInfo, EventEnvelope } from '@fugue/protocol';
+import type { AgentEventPayload, CloudLanPairingInfo, EventEnvelope } from '@fugue/protocol';
 import { fetchProviderModels } from '@fugue/providers';
 import {
   handleMcpMemoryHttpRequest,
   MCP_MEMORY_HTTP_PATH
 } from '../mcp-memory/protocol-handler.js';
 import {
+  GENERAL_WORKSPACE_PROJECT_ID,
   OrchestratorValidationError,
   StallWatchdog,
   type LocalWorkspaceOrchestrator
@@ -195,6 +196,24 @@ export class LocalDaemonGateway {
    */
   broadcastExternalRelayEvent(envelope: EventEnvelope): void {
     this.sseHub.broadcastExternalRelayEvent(envelope);
+  }
+
+  /**
+   * Emits a transient global event (e.g., `acp.lifecycle.progress`) to all open SSE subscribers
+   * without mutating SQLite event log sequences.
+   */
+  broadcastGlobalEvent(
+    payload: AgentEventPayload,
+    meta?: { agentId?: string; runId?: string }
+  ): void {
+    this.sseHub.broadcastGlobalEvent({
+      seq: 0,
+      projectId: GENERAL_WORKSPACE_PROJECT_ID,
+      agentId: meta?.agentId ?? 'system',
+      runId: meta?.runId ?? 'system_lifecycle',
+      timestamp: Date.now(),
+      payload
+    });
   }
 
   private registerBuiltinMethods(options: LocalDaemonGatewayOptions): void {

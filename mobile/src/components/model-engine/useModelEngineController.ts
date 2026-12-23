@@ -141,17 +141,31 @@ export function useModelEngineController({
   }, [orderedVendorSlots, snapshot.directCredentials, snapshot.directModels]);
 
   const acpTargetHostOnline = Boolean(acpTargetHost && store.isHostReachable(acpTargetHost.deviceId));
+  const cachedHostWorkspace = acpTargetHost
+    ? snapshot.hostWorkspaces[acpTargetHost.deviceId]
+    : undefined;
+  const effectiveAcpAgents =
+    cachedHostWorkspace?.acpAgents ?? probedAcpAgents;
   const acpEngineItems = useMemo(() => {
-    if (!acpTargetHost && probedAcpAgents.length === 0) return [];
+    if (!acpTargetHost && effectiveAcpAgents.length === 0) return [];
     return buildMobileAcpEngineItems({
-      acpAgents: probedAcpAgents,
+      acpAgents: effectiveAcpAgents,
       hostCapabilities: acpTargetHost?.engines,
+      progressByAgentId: cachedHostWorkspace?.acpProgressByAgentId,
       activeEngineType: activeRemoteAgent?.engineType,
       activeModelId: activeRemoteAgent?.modelId,
       hostOnline: acpTargetHostOnline,
       locale: effectiveLocale
     });
-  }, [acpTargetHost, acpTargetHostOnline, activeRemoteAgent?.engineType, activeRemoteAgent?.modelId, effectiveLocale, probedAcpAgents]);
+  }, [
+    acpTargetHost,
+    acpTargetHostOnline,
+    activeRemoteAgent?.engineType,
+    activeRemoteAgent?.modelId,
+    cachedHostWorkspace?.acpProgressByAgentId,
+    effectiveAcpAgents,
+    effectiveLocale
+  ]);
 
   const normalizedFilter = filterText.trim().toLowerCase();
   const filteredHosts = useMemo(() => {

@@ -35,6 +35,7 @@ import {
   type RuntimeSettingsStore,
   type StoredBridgeEngineType
 } from '../runtime-config.js';
+import { registerAcpLifecycleRpcMethods } from './acp-lifecycle-rpc.js';
 import type {
   GatewayAcpController,
   GatewayMcpController,
@@ -289,6 +290,8 @@ export function registerBridgeAcpMcpRpcMethods(ctx: BridgeAcpMcpRpcContext): voi
         return acpController.removeCustomAgent(id);
       }
     );
+
+    registerAcpLifecycleRpcMethods(registerMethod, acpController);
   }
 
   registerMethod('mcp.listServers', (): McpListServersRpcResult => ({

@@ -1,4 +1,4 @@
-import { Plus } from '@phosphor-icons/react';
+import { CircleNotch, Plus } from '@phosphor-icons/react';
 import type {
   AcpAgentDescriptor,
   BridgeStatusSummary,
@@ -115,7 +115,26 @@ export function ProviderListSidebar({
                 descriptor
               });
               const badge = getAcpHealthBadgeMeta(health, locale);
+              const installState = descriptor?.installState;
+              const isTaskBusy =
+                installState === 'installing' ||
+                installState === 'updating' ||
+                installState === 'uninstalling';
+              const busyLabel =
+                installState === 'installing'
+                  ? zh
+                    ? '安装中'
+                    : 'Installing'
+                  : installState === 'updating'
+                    ? zh
+                      ? '更新中'
+                      : 'Updating'
+                    : zh
+                      ? '卸载中'
+                      : 'Uninstalling';
               const showStatus =
+                isTaskBusy ||
+                installState !== undefined ||
                 health.status !== 'disabled' ||
                 Boolean(
                   (acpHealthById && Object.hasOwn(acpHealthById, preset.id) && acpHealthById[preset.id]) ||
@@ -124,6 +143,92 @@ export function ProviderListSidebar({
               const modelHint =
                 descriptor?.discoveredModels?.[0]?.name ||
                 (descriptor?.defaultModel ? formatCompactModelLabel(descriptor.defaultModel) : '');
+              const updateTooltip = descriptor?.latestVersion
+                ? zh
+                  ? `可更新至 v${descriptor.latestVersion}`
+                  : `Update available: v${descriptor.latestVersion}`
+                : zh
+                  ? '有可用更新'
+                  : 'Update available';
+
+              const renderStatusSlot = () => {
+                if (!showStatus) return null;
+                if (isTaskBusy) {
+                  return (
+                    <span
+                      data-testid={`acp-sidebar-status-${preset.id}`}
+                      className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-[var(--accent-ink)]"
+                    >
+                      <CircleNotch size={12} weight="bold" className="animate-spin" aria-hidden="true" />
+                      <span>{busyLabel}</span>
+                    </span>
+                  );
+                }
+                if (health.status === 'available' && !health.quotaExhausted) {
+                  return (
+                    <span
+                      data-testid={`acp-sidebar-status-${preset.id}`}
+                      className="inline-flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)]"
+                    >
+                      <span
+                        className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--tone-emerald)]"
+                        aria-hidden="true"
+                      />
+                      <span>{badge.compactLabel}</span>
+                      {descriptor?.updateAvailable && (
+                        <span
+                          data-testid={`acp-update-dot-${preset.id}`}
+                          title={updateTooltip}
+                          aria-label={updateTooltip}
+                          className="inline-block h-[5px] w-[5px] rounded-full bg-[var(--accent-ink)]"
+                        />
+                      )}
+                    </span>
+                  );
+                }
+                if (health.status === 'auth_required') {
+                  return (
+                    <span
+                      data-testid={`acp-sidebar-status-${preset.id}`}
+                      className="inline-flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--tone-amber)]"
+                    >
+                      <span
+                        className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--tone-amber)]"
+                        aria-hidden="true"
+                      />
+                      <span>{badge.compactLabel}</span>
+                    </span>
+                  );
+                }
+                if (installState === 'not_installed' || health.status === 'missing_binary') {
+                  return (
+                    <span
+                      data-testid={`acp-sidebar-status-${preset.id}`}
+                      className="shrink-0 text-[11.5px] font-medium text-[var(--ink-muted)]"
+                    >
+                      {zh ? '未安装' : 'Not installed'}
+                    </span>
+                  );
+                }
+                if (installState === 'installed_external' && !descriptor?.enabled) {
+                  return (
+                    <span
+                      data-testid={`acp-sidebar-status-${preset.id}`}
+                      className="shrink-0 text-[11.5px] font-medium text-[var(--ink-muted)]"
+                    >
+                      {zh ? '未启用' : 'Not enabled'}
+                    </span>
+                  );
+                }
+                return (
+                  <span
+                    data-testid={`acp-sidebar-status-${preset.id}`}
+                    className={`shrink-0 text-[11.5px] font-medium ${badge.textClass}`}
+                  >
+                    {badge.compactLabel}
+                  </span>
+                );
+              };
 
               return (
                 <button
@@ -132,8 +237,9 @@ export function ProviderListSidebar({
                   aria-selected={selected}
                   data-acp-id={preset.id}
                   data-acp-health={health.status}
+                  data-acp-install-state={installState ?? ''}
                   onClick={() => onSelectProvider(preset.engineType)}
-                  className={`flex w-full items-center justify-between gap-2 rounded-[12px] px-2.5 py-2 text-left transition-all duration-150 cursor-pointer ${
+                  className={`flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[12px] px-2.5 py-2 text-left transition-all duration-150 cursor-pointer ${
                     selected
                       ? 'bg-[var(--surface-elevated)] text-[var(--ink-primary)] ring-1 ring-inset ring-[var(--edge-whisper)] shadow-[0_1px_3px_var(--shadow-composer-key)]'
                       : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
@@ -149,26 +255,14 @@ export function ProviderListSidebar({
                       <span className={`truncate text-[13px] leading-snug ${selected ? 'font-semibold' : 'font-medium'}`}>
                         {displayLabel}
                       </span>
-                      {modelHint && (
+                      {modelHint && descriptor?.enabled && (
                         <span className="truncate text-[11px] leading-tight text-[var(--ink-muted)]">
                           {modelHint}
                         </span>
                       )}
                     </span>
                   </span>
-                  {showStatus && (
-                    health.status === 'available' && !health.quotaExhausted ? (
-                      <span
-                        title={badge.label}
-                        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--tone-emerald)]"
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <span className={`shrink-0 text-[11px] font-medium ${badge.textClass}`}>
-                        {badge.compactLabel}
-                      </span>
-                    )
-                  )}
+                  {renderStatusSlot()}
                 </button>
               );
             })}

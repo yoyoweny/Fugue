@@ -13,6 +13,7 @@ import type {
   ResolvedUserChoice,
   RightPanelTabId
 } from '../workbench-types';
+import { applyAcpLifecycleProgressEvent } from './acp-lifecycle-ops';
 import type { WorkbenchStoreContext } from './context';
 
 export function handleInteractionAndAuxEnvelope(
@@ -291,6 +292,10 @@ export function handleInteractionAndAuxEnvelope(
         ...prev,
         activePlanByAgent: withOwnRecordValue(prev.activePlanByAgent, envelope.agentId, payload.plan)
       }));
+      return true;
+    }
+    case 'acp.lifecycle.progress': {
+      applyAcpLifecycleProgressEvent(ctx, payload.progress);
       return true;
     }
     default:

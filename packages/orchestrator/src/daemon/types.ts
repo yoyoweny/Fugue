@@ -1,4 +1,4 @@
-import type { diagnoseAcpAgentHealth } from '@fugue/bridges';
+import type { diagnoseAcpAgentHealth, SpawnLike } from '@fugue/bridges';
 import type {
   EmbeddingProvider,
   FetchLike,
@@ -7,6 +7,7 @@ import type {
   SqliteTemporalKnowledgeEngine
 } from '@fugue/knowledge';
 import type {
+  AcpRegistryMirrorId,
   EventEnvelope,
   KbEmbeddingActiveStatus,
   ModelProviderAdapter
@@ -47,7 +48,7 @@ import type { SkillsManager } from '../skills-manager.js';
 import type { OrchestratorStore } from '../store.js';
 import type { SwarmEngine } from '../swarm-engine.js';
 
-export const DEFAULT_DAEMON_APP_VERSION = '0.9.2';
+export const DEFAULT_DAEMON_APP_VERSION = '0.10.0';
 
 export type DaemonEnv = Readonly<Record<string, string | undefined>>;
 
@@ -73,6 +74,13 @@ export interface StartLocalDaemonOverrides {
   acpBridgeFactory?: DaemonAcpBridgeFactory;
   /** Optional diagnostic probe override for deterministic offline `acp.probeAgents` tests. */
   acpDiagnoseHealthImpl?: typeof diagnoseAcpAgentHealth;
+  /** Optional managed ACP lifecycle overrides for deterministic offline install/update/uninstall tests (`v0.10.0`). */
+  acpManagerFetchImpl?: typeof fetch;
+  acpManagerResolveRegistryUrl?: (mirror: AcpRegistryMirrorId) => string;
+  acpManagerForceManagedRuntime?: boolean;
+  acpManagerSpawnImpl?: SpawnLike;
+  acpManagerHomeDir?: string;
+  acpManagerEnv?: NodeJS.ProcessEnv;
   /** Optional default Fugue Cloud base URL override for `CloudConnector` (`v0.7.0`). */
   cloudServerUrl?: string;
   /** Optional HTTP fetch implementation override for offline `cloud.*` unit/E2E tests. */

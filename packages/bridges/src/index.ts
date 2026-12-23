@@ -57,7 +57,8 @@ export {
 export {
   classifyBridgeFailureReason,
   formatBridgeErrorWithFallbackTag,
-  sanitizeBridgeChildEnv
+  sanitizeBridgeChildEnv,
+  type SanitizeBridgeChildEnvOptions
 } from './bridge-utils.js';
 export {
   OPENCODE_BRIDGE_CAPABILITIES,

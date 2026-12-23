@@ -129,6 +129,32 @@ export class RuntimeSettingsStore {
     });
   }
 
+  async resetStoredAcpAgent(idOrEngineType: string): Promise<void> {
+    const trimmed = idOrEngineType.trim();
+    if (!trimmed) return;
+    await this.mutate((draft) => {
+      draft.acpAgents = draft.acpAgents ?? {};
+      const current = listMergedAcpAgents(draft.acpAgents).find(
+        (i) => i.id === trimmed || i.engineType === trimmed
+      );
+      if (!current) return;
+      if (current.presetId !== 'custom') {
+        delete draft.acpAgents[current.id];
+        return;
+      }
+      const next: StoredAcpAgentConfig = {
+        ...cloneAcpAgentConfig(current),
+        enabled: false
+      };
+      delete next.lastKnownStatus;
+      delete next.lastKnownDetail;
+      delete next.discoveredModels;
+      delete next.discoveredConfigOptions;
+      delete next.defaultModel;
+      draft.acpAgents[current.id] = next;
+    });
+  }
+
   async removeCustomAcpAgent(idOrEngineType: string): Promise<{ removed: boolean; id: string; engineType?: Exclude<AgentEngineType, 'native'> }> {
     const trimmed = idOrEngineType.trim();
     if (!trimmed) throw new OrchestratorValidationError('ACP agent "id" must be non-empty.');

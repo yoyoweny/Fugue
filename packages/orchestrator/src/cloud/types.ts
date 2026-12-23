@@ -85,6 +85,13 @@ export const BLOCKED_RELAY_RPC_METHODS = new Set<string>([
   'provider.setCredential',
   'provider.clearCredential'
 ]);
+export const E2EE_REQUIRED_RELAY_METHODS = new Set<string>([
+  'acp.installAgent',
+  'acp.updateAgent',
+  'acp.uninstallAgent',
+  'acp.cancelAgentTask',
+  'acp.setRegistryMirror'
+]);
 
 export interface LwwVersionStamp {
   calibratedTsMs: number;

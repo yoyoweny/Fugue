@@ -2,6 +2,10 @@ import type {
   AcpAgentDescriptor,
   AcpConfigureAgentRpcParams,
   AcpConfigureAgentRpcResult,
+  AcpInstallAgentRpcParams,
+  AcpRegistryMirrorId,
+  AcpUninstallAgentRpcParams,
+  AcpUpdateAgentRpcParams,
   BridgeConfigureRpcParams,
   BridgeStatusSummary,
   GeneralUserPreferences,
@@ -66,6 +70,12 @@ export interface ProvidersSettingsPanelProps {
     params: AcpConfigureAgentRpcParams
   ) => Promise<AcpAgentDescriptor | AcpConfigureAgentRpcResult | void>;
   onRemoveCustomAcpAgent?: (id: string) => Promise<boolean | void>;
+  onInstallAcpAgent?: (params: AcpInstallAgentRpcParams) => Promise<unknown>;
+  onUpdateAcpAgent?: (params: AcpUpdateAgentRpcParams) => Promise<unknown>;
+  onUninstallAcpAgent?: (params: AcpUninstallAgentRpcParams) => Promise<unknown>;
+  onCancelAcpAgentTask?: (id: string) => Promise<unknown>;
+  onCheckAcpAgentUpdates?: () => Promise<unknown>;
+  onSetAcpRegistryMirror?: (mirror: AcpRegistryMirrorId) => Promise<unknown>;
   onEditModel: (model: ProviderModelConfigItem) => void;
   onModelRemoved: (modelId: string) => void;
   onError: (message: string | null) => void;

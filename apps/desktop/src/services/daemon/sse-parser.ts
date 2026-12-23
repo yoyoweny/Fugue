@@ -135,7 +135,10 @@ export function processSseChunk(
         ? envelope.seq
         : headerSeq;
 
-    if (envelopeSeq !== undefined) {
+    const isTransientLifecycleEvent =
+      envelopeSeq === 0 && envelope.payload?.type === 'acp.lifecycle.progress';
+
+    if (envelopeSeq !== undefined && !isTransientLifecycleEvent) {
       if (state.useGlobalScope) {
         const projKey = envelope.projectId;
         const prevProjSeq = state.cursorByProject.get(projKey) ?? 0;

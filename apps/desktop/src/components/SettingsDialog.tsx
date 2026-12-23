@@ -42,7 +42,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
     configuredModels,
     onClose,
     onUpdateModelConfig,
-    onConfigureAcpAgent
+    onConfigureAcpAgent,
+    onCheckAcpAgentUpdates
   } = props;
 
   const m = getMessages(locale);
@@ -70,6 +71,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const [error, setError] = useState<string | null>(null);
   const [resetNonce, setResetNonce] = useState(0);
   const wasOpenRef = useRef(false);
+  const checkedAcpUpdatesForOpenRef = useRef(false);
+  const onCheckAcpAgentUpdatesRef = useRef(onCheckAcpAgentUpdates);
+  onCheckAcpAgentUpdatesRef.current = onCheckAcpAgentUpdates;
   const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -106,6 +110,21 @@ export function SettingsDialog(props: SettingsDialogProps) {
     acpAgents,
     onConfigureAcpAgent
   ]);
+
+  useEffect(() => {
+    if (!open) {
+      checkedAcpUpdatesForOpenRef.current = false;
+      return;
+    }
+    if (
+      section === 'models' &&
+      !checkedAcpUpdatesForOpenRef.current &&
+      onCheckAcpAgentUpdatesRef.current
+    ) {
+      checkedAcpUpdatesForOpenRef.current = true;
+      void Promise.resolve(onCheckAcpAgentUpdatesRef.current()).catch(() => undefined);
+    }
+  }, [open, section]);
 
   useSettingsDialogFocus({
     open,

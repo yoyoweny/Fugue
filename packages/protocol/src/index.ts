@@ -3,6 +3,7 @@ export * from './messages.js';
 export * from './parts.js';
 export * from './context.js';
 export * from './collaboration.js';
+export * from './acp-lifecycle.js';
 export * from './acp.js';
 export * from './cloud.js';
 export * from './knowledge.js';

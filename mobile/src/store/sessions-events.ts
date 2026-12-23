@@ -1,4 +1,5 @@
 import type {
+  AcpAgentInstallProgress,
   AgentInstanceSummary,
   EventEnvelope,
   PersistedToolStep,
@@ -20,6 +21,7 @@ import {
   clearHostRetryBinding,
   getHostRetryBinding
 } from './host-retry-registry';
+import { applyHostAcpLifecycleProgressEvent } from './host-acp-lifecycle';
 import { mirrorHostAgentToUnifiedThread } from './host-thread-bridge';
 import { enqueueRemoteMessageDelta, flushRemoteDeltasForAgent } from './remote-delta-batcher';
 import { createEmptyHostCache } from './selectors';
@@ -62,6 +64,14 @@ export function ingestStoreRemoteEvent(
   const { projectId, agentId, runId, payload, timestamp } = envelope;
   if (payload.type === 'message.delta') {
     enqueueRemoteMessageDelta(store, sourceDeviceId, envelope);
+    return;
+  }
+  const acpPayload = payload as unknown as {
+    type?: string;
+    progress?: AcpAgentInstallProgress;
+  };
+  if (acpPayload?.type === 'acp.lifecycle.progress' && acpPayload.progress?.agentId) {
+    applyHostAcpLifecycleProgressEvent(store, sourceDeviceId, acpPayload.progress);
     return;
   }
   flushRemoteDeltasForAgent(store, sourceDeviceId, agentId);

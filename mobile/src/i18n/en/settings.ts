@@ -163,5 +163,56 @@ export const EN_US_SETTINGS: MobileSettingsStrings = {
   storageCacheClearedToast: (count, sizeLabel) =>
     count > 0 ? `Cleared ${count} cached threads (${sizeLabel})` : 'Cache is already clean',
   storageCacheFootnote:
-    'Keeps up to 50 recent conversation transcripts on device. Clearing cache removes older offline transcripts only and keeps all chats, keys, and memory intact.'
+    'Keeps up to 50 recent conversation transcripts on device. Clearing cache removes older offline transcripts only and keeps all chats, keys, and memory intact.',
+
+  localAgentsHostHeader: (hostName) => `Computer Local Agents · ${hostName}`,
+  localAgentNotInstalledSub: 'Not installed · Tap to install',
+  localAgentNotInstalledExternalSub: 'Not installed · External setup',
+  localAgentExternalSub: (version, enabled) =>
+    `${version ? `v${version} · ` : ''}Existing · ${enabled ? 'Enabled' : 'Off'}`,
+  localAgentManagedSub: (version, enabled) =>
+    `${version ? `v${version} · ` : ''}Managed · ${enabled ? 'Ready' : 'Off'}`,
+  localAgentUpdateTag: (latestVersion) => `Update v${latestVersion}`,
+  localAgentAuthNeededTag: 'Sign in needed',
+  localAgentInstallPill: 'Install',
+  localAgentExternalTag: 'External',
+  localAgentOfflineBanner: 'Computer is offline. Connect to install or manage.',
+  localAgentMirrorOfficial: 'Official',
+  localAgentMirrorCn: 'China Mirror',
+  localAgentInstallOnHostCta: (hostName) => `One-Click Install on ${hostName}`,
+  localAgentExternalInstallNote:
+    'This agent requires installation on your computer. Fugue detects it automatically once installed.',
+  localAgentEnableInFugue: 'Enable in Fugue',
+  localAgentExternalHonestNote:
+    'Already installed on this computer. Fugue invokes it on demand and will never modify or remove your existing installation.',
+  localAgentUpdateToCta: (latestVersion) => `Update to v${latestVersion}`,
+  localAgentCheckUpdatesCta: 'Check for Updates',
+  localAgentCheckingUpdates: 'Checking…',
+  localAgentUninstallAction: (name) => `Uninstall ${name}`,
+  localAgentViewLogsToggle: (expanded) => (expanded ? 'Hide Details' : 'View Details'),
+  localAgentCancelTask: 'Cancel',
+  localAgentPhaseLabel: (operation, phase, percent) => {
+    const pct = typeof percent === 'number' ? ` ${Math.round(percent)}%` : '';
+    if (phase === 'bootstrapping_runtime') return 'Preparing runtime…';
+    if (phase === 'downloading') return `Downloading${pct}…`;
+    if (phase === 'installing') return `Installing${pct}…`;
+    if (phase === 'verifying') return 'Verifying…';
+    if (phase === 'stopping') return 'Stopping…';
+    if (phase === 'cleaning') return 'Cleaning up…';
+    if (operation === 'update') return `Updating${pct}…`;
+    if (operation === 'uninstall') return 'Uninstalling…';
+    return `Installing${pct}…`;
+  },
+  localAgentUninstallTitle: (name) => `Uninstall ${name}`,
+  localAgentUninstallBullets: (sizeLabel) => [
+    'Removes the Fugue-managed agent runtime cleanly',
+    sizeLabel
+      ? `Frees about ${sizeLabel} on your computer`
+      : 'Reclaims local disk space on your computer',
+    'Keeps all conversations, memory, and settings intact'
+  ],
+  localAgentPurgeConfigLabel: 'Also remove official login state and local config folders',
+  localAgentConfirmUninstallCta: 'Confirm Uninstall',
+  localAgentManagedTag: 'Managed',
+  localAgentExistingTag: 'Existing'
 };

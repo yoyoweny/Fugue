@@ -1,4 +1,4 @@
-import { Suspense, lazy, useState } from 'react';
+import { Suspense, lazy, useCallback, useState } from 'react';
 import type { ProjectWorkspace, UpdateChannel } from '@fugue/protocol';
 import type { SettingsSection } from '../components/SettingsDialog';
 import type { EffectiveLocale } from '../i18n';
@@ -64,6 +64,10 @@ export function SettingsDialogHost({
   onClose
 }: SettingsDialogHostProps) {
   const [skillsLoading, setSkillsLoading] = useState(false);
+  const handleCheckAcpAgentUpdates = useCallback(
+    () => store.checkAcpAgentUpdates(),
+    [store]
+  );
 
   const s = useWorkbenchSelector(
     store,
@@ -225,6 +229,12 @@ export function SettingsDialogHost({
         onConfigureBridge={(params) => store.configureBridge(params)}
         onConfigureAcpAgent={(params) => store.configureAcpAgent(params)}
         onRemoveCustomAcpAgent={(id) => store.removeCustomAcpAgent(id)}
+        onInstallAcpAgent={(params) => store.installAcpAgent(params)}
+        onUpdateAcpAgent={(params) => store.updateAcpAgent(params)}
+        onUninstallAcpAgent={(params) => store.uninstallAcpAgent(params)}
+        onCancelAcpAgentTask={(id) => store.cancelAcpAgentTask(id)}
+        onCheckAcpAgentUpdates={handleCheckAcpAgentUpdates}
+        onSetAcpRegistryMirror={(mirror) => store.setAcpRegistryMirror(mirror)}
         onInspectDocument={onInspectDocument}
         onCreateKbCollection={async (input) => {
           await store.createKbCollection(input);

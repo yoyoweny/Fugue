@@ -95,6 +95,10 @@ export function defaultAcpAgentDescriptors(): AcpAgentDescriptor[] {
       command: 'claude',
       args: ['--acp'],
       defaultModel: 'claude-sonnet-4-5',
+      installState: 'not_installed',
+      installable: true,
+      updateAvailable: false,
+      registryMirror: 'official',
       capabilities: { ...defaultCaps }
     },
     {
@@ -108,6 +112,10 @@ export function defaultAcpAgentDescriptors(): AcpAgentDescriptor[] {
       command: 'codex',
       args: ['--acp'],
       defaultModel: 'gpt-5.3-codex',
+      installState: 'not_installed',
+      installable: true,
+      updateAvailable: false,
+      registryMirror: 'official',
       capabilities: { ...defaultCaps }
     },
     {
@@ -121,6 +129,10 @@ export function defaultAcpAgentDescriptors(): AcpAgentDescriptor[] {
       command: 'gemini',
       args: ['--experimental-acp'],
       defaultModel: 'gemini-2.5-pro',
+      installState: 'not_installed',
+      installable: true,
+      updateAvailable: false,
+      registryMirror: 'official',
       capabilities: { ...defaultCaps }
     },
     {
@@ -134,6 +146,10 @@ export function defaultAcpAgentDescriptors(): AcpAgentDescriptor[] {
       command: 'dsh',
       args: ['--profile', 'acp'],
       defaultModel: 'deepseek-reasoner',
+      installState: 'not_installed',
+      installable: false,
+      updateAvailable: false,
+      registryMirror: 'official',
       capabilities: { ...defaultCaps }
     },
     {
@@ -147,6 +163,10 @@ export function defaultAcpAgentDescriptors(): AcpAgentDescriptor[] {
       command: 'opencode',
       args: ['acp'],
       defaultModel: 'gpt-4.1',
+      installState: 'not_installed',
+      installable: true,
+      updateAvailable: false,
+      registryMirror: 'official',
       capabilities: { ...defaultCaps }
     }
   ];
