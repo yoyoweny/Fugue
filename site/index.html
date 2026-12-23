@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN" data-lang="zh"
-  data-title-zh="Fugue（赋格）— 本地优先的跨智能体工作台"
-  data-title-en="Fugue — Local-First Multi-Agent Workbench">
+  data-title-zh="Fugue（赋格）— 跨引擎统一记忆与跨厂商协作工作台"
+  data-title-en="Fugue — Unified Memory & Cross-Vendor Multi-Agent Workbench">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -21,8 +21,8 @@
       } catch {}
     })();
   </script>
-  <title>Fugue（赋格）— 本地优先的跨智能体工作台</title>
-  <meta name="description" content="Fugue unifies DSH, Claude Code, Codex, Gemini, and OpenCode with lossless cross-agent memory, optional E2EE four-platform sync, and Apache-2.0 transparency.">
+  <title>Fugue（赋格）— 跨引擎统一记忆与跨厂商协作工作台</title>
+  <meta name="description" content="Fugue unifies DSH, Claude Code, Codex, Gemini, and OpenCode in one continuous memory with cross-vendor collaboration, local-first residency, and 5-platform E2EE sync.">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="canonical" href="https://fugue.ravokitor.com/">
   <link rel="stylesheet" href="./styles.css">
@@ -46,6 +46,7 @@
       <div class="header-right">
         <nav aria-label="Primary">
           <ul class="site-nav">
+            <li><a href="#showcase"><span class="l-zh">预览</span><span class="l-en">Tour</span></a></li>
             <li><a href="#download" aria-current="page"><span class="l-zh">下载</span><span class="l-en">Download</span></a></li>
             <li><a href="./privacy.html"><span class="l-zh">隐私</span><span class="l-en">Privacy</span></a></li>
             <li><a href="./terms.html"><span class="l-zh">条款</span><span class="l-en">Terms</span></a></li>
@@ -56,16 +57,8 @@
         <div class="header-controls">
           <button class="ctrl-btn" type="button" data-lang-toggle aria-label="Switch language to English">EN</button>
           <button class="ctrl-btn ctrl-btn-icon" type="button" data-theme-toggle aria-label="切换主题">
-            <span class="icon-sun" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-                <circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/>
-              </svg>
-            </span>
-            <span class="icon-moon" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M20.2 14.5A8.2 8.2 0 1 1 9.5 3.8a6.5 6.5 0 0 0 10.7 10.7Z"/>
-              </svg>
-            </span>
+            <span class="icon-sun" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></svg></span>
+            <span class="icon-moon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.2 14.5A8.2 8.2 0 1 1 9.5 3.8a6.5 6.5 0 0 0 10.7 10.7Z"/></svg></span>
           </button>
         </div>
       </div>
@@ -90,8 +83,8 @@
           </h1>
 
           <p class="hero-lead">
-            <span class="l-zh">Fugue（赋格）把你电脑上的 DSH、Claude Code、Codex、Gemini 与 OpenCode 收束进一座克制的跨端工作台——同一会话无损切换引擎，代码留在本地，可选端到端加密四端同步。</span>
-            <span class="l-en">Fugue unifies DSH, Claude Code, Codex, Gemini, and OpenCode inside one calm cross-platform workbench—lossless handoffs in the same thread, code on your disk, and optional end-to-end encrypted sync.</span>
+            <span class="l-zh">把你电脑上的 DSH、Claude Code、Codex、Gemini 与 OpenCode 收束进同一座安静工作台——对话中自由切换引擎、拖入同伴跨厂商协作、代码留在本地，五端端到端加密同步。</span>
+            <span class="l-en">Unify DSH, Claude Code, Codex, Gemini, and OpenCode inside one calm workbench—switch engines mid-thread with zero context loss, drag peers to collaborate across vendors, keep code local, and sync E2EE across five platforms.</span>
           </p>
 
           <div class="cta-row">
@@ -108,42 +101,39 @@
           <div class="stage-top">
             <span class="stage-dots" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="stage-title">
-              <span class="l-zh">零黑盒跨引擎工作台</span>
-              <span class="l-en">Zero-Black-Box Workbench</span>
+              <span class="l-zh">跨引擎协作与无损记忆</span>
+              <span class="l-en">Cross-Engine Memory &amp; Collaboration</span>
             </span>
             <span class="stage-pill">E2EE · Local</span>
           </div>
 
           <div class="stage-body">
             <div class="msg-user">
-              <span class="l-zh">先由 Claude Code 梳理鉴权边界，再交给 Codex 补齐单测。</span>
-              <span class="l-en">Audit the auth boundary with Claude Code, then hand off to Codex for tests.</span>
+              <span class="l-zh">先由 Claude Code 梳理鉴权边界，再拖入 Codex 补齐边界单测。</span>
+              <span class="l-en">Audit the auth boundary with Claude Code, then hand off to Codex for edge tests.</span>
             </div>
 
             <div class="handoff-rule">
-              <span class="l-zh">已切换至 Codex · 无损接续前 2 轮记忆</span>
-              <span class="l-en">Switched to Codex · 2 turns carried forward</span>
+              <span class="l-zh">已切换至 Codex · 无损接续前 12 轮记忆</span>
+              <span class="l-en">Switched to Codex · 12 turns carried forward</span>
             </div>
 
             <div class="msg-agent-head">
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M12 3.2C15.2 3.2 17.8 5.2 18.6 8.1C20.4 9.5 21 12.1 19.8 14.3C19.5 17.4 16.9 19.9 13.7 20.1C11.9 21.3 9.3 21.1 7.6 19.5C4.7 18.9 2.9 16.1 3.4 13.1C2.6 10.9 3.6 8.4 5.7 7.3C6.8 4.8 9.3 3.2 12 3.2Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round" fill="none"/>
-                <path d="M12 7.5L15.9 9.75V14.25L12 16.5L8.1 14.25V9.75L12 7.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" fill="none"/>
-              </svg>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2C15.2 3.2 17.8 5.2 18.6 8.1C20.4 9.5 21 12.1 19.8 14.3C19.5 17.4 16.9 19.9 13.7 20.1C11.9 21.3 9.3 21.1 7.6 19.5C4.7 18.9 2.9 16.1 3.4 13.1C2.6 10.9 3.6 8.4 5.7 7.3C6.8 4.8 9.3 3.2 12 3.2Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round" fill="none"/><path d="M12 7.5L15.9 9.75V14.25L12 16.5L8.1 14.25V9.75L12 7.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" fill="none"/></svg>
               <span>Codex · GPT-5.3 Codex</span>
             </div>
 
-            <pre class="msg-code"><code><span class="syn-c">// Local workspace stays on disk; sync envelope is E2EE</span>
+            <pre class="msg-code"><code><span class="syn-c">// Code stays local; handoffs stay transparent</span>
 <span class="syn-k">export const</span> <span class="syn-t">handoff</span> = <span class="syn-f">carrySessionMemory</span>({
   from: <span class="syn-s">'claude-code'</span>,
   to: <span class="syn-s">'codex'</span>,
-  residency: <span class="syn-s">'local-first'</span>,
+  collab: <span class="syn-s">'bidirectional'</span>,
 });</code></pre>
 
             <div class="stage-composer" aria-hidden="true">
               <span>
-                <span class="l-zh">随时切换智能体或继续对话…</span>
-                <span class="l-en">Switch agent or continue thread…</span>
+                <span class="l-zh">随时切换智能体或拖入同伴协作…</span>
+                <span class="l-en">Switch agent or drop a peer to collaborate…</span>
               </span>
               <span class="stage-send">↑</span>
             </div>
@@ -160,66 +150,100 @@
         </span>
         <ul class="agents-list" role="list">
           <li class="agent-item">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M12 2.5L20.5 7.4V16.6L12 21.5L3.5 16.6V7.4L12 2.5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" fill="none"/>
-              <path d="M12 7.2L16.2 9.6V14.4L12 16.8L7.8 14.4V9.6L12 7.2Z" fill="currentColor" opacity="0.22"/>
-              <path d="M12 7.2L16.2 12L12 16.8L7.8 12L12 7.2Z" fill="currentColor"/>
-            </svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5L20.5 7.4V16.6L12 21.5L3.5 16.6V7.4L12 2.5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" fill="none"/><path d="M12 7.2L16.2 9.6V14.4L12 16.8L7.8 14.4V9.6L12 7.2Z" fill="currentColor" opacity="0.22"/><path d="M12 7.2L16.2 12L12 16.8L7.8 12L12 7.2Z" fill="currentColor"/></svg>
             <span>DSH</span>
           </li>
           <li class="agent-item">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <g stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-                <line x1="12" y1="3" x2="12" y2="8.2"/><line x1="12" y1="15.8" x2="12" y2="21"/>
-                <line x1="3" y1="12" x2="8.2" y2="12"/><line x1="15.8" y1="12" x2="21" y2="12"/>
-                <line x1="5.6" y1="5.6" x2="9.3" y2="9.3"/><line x1="14.7" y1="14.7" x2="18.4" y2="18.4"/>
-                <line x1="18.4" y1="5.6" x2="14.7" y2="9.3"/><line x1="9.3" y1="14.7" x2="5.6" y2="18.4"/>
-              </g>
-              <circle cx="12" cy="12" r="2" fill="currentColor"/>
-            </svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><g stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="12" y1="3" x2="12" y2="8.2"/><line x1="12" y1="15.8" x2="12" y2="21"/><line x1="3" y1="12" x2="8.2" y2="12"/><line x1="15.8" y1="12" x2="21" y2="12"/><line x1="5.6" y1="5.6" x2="9.3" y2="9.3"/><line x1="14.7" y1="14.7" x2="18.4" y2="18.4"/><line x1="18.4" y1="5.6" x2="14.7" y2="9.3"/><line x1="9.3" y1="14.7" x2="5.6" y2="18.4"/></g><circle cx="12" cy="12" r="2" fill="currentColor"/></svg>
             <span>Claude Code</span>
           </li>
           <li class="agent-item">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M12 3.2C15.2 3.2 17.8 5.2 18.6 8.1C20.4 9.5 21 12.1 19.8 14.3C19.5 17.4 16.9 19.9 13.7 20.1C11.9 21.3 9.3 21.1 7.6 19.5C4.7 18.9 2.9 16.1 3.4 13.1C2.6 10.9 3.6 8.4 5.7 7.3C6.8 4.8 9.3 3.2 12 3.2Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round" fill="none"/>
-              <path d="M12 7.5L15.9 9.75V14.25L12 16.5L8.1 14.25V9.75L12 7.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" fill="none"/>
-            </svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2C15.2 3.2 17.8 5.2 18.6 8.1C20.4 9.5 21 12.1 19.8 14.3C19.5 17.4 16.9 19.9 13.7 20.1C11.9 21.3 9.3 21.1 7.6 19.5C4.7 18.9 2.9 16.1 3.4 13.1C2.6 10.9 3.6 8.4 5.7 7.3C6.8 4.8 9.3 3.2 12 3.2Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round" fill="none"/><path d="M12 7.5L15.9 9.75V14.25L12 16.5L8.1 14.25V9.75L12 7.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" fill="none"/></svg>
             <span>Codex</span>
           </li>
           <li class="agent-item">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M12 2.5C13.1 8.1 15.9 10.9 21.5 12C15.9 13.1 13.1 15.9 12 21.5C10.9 15.9 8.1 13.1 2.5 12C8.1 10.9 10.9 8.1 12 2.5Z" fill="currentColor"/>
-            </svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5C13.1 8.1 15.9 10.9 21.5 12C15.9 13.1 13.1 15.9 12 21.5C10.9 15.9 8.1 13.1 2.5 12C8.1 10.9 10.9 8.1 12 2.5Z" fill="currentColor"/></svg>
             <span>Gemini</span>
           </li>
           <li class="agent-item">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M8.5 6.5L3.8 12L8.5 17.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-              <path d="M15.5 6.5L20.2 12L15.5 17.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-              <circle cx="12" cy="12" r="2.3" fill="currentColor"/>
-            </svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 6.5L3.8 12L8.5 17.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M15.5 6.5L20.2 12L15.5 17.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="12" cy="12" r="2.3" fill="currentColor"/></svg>
             <span>OpenCode</span>
           </li>
           <li class="agent-item">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <circle cx="12" cy="12" r="7.5" stroke="currentColor" stroke-width="1.55" fill="none"/>
-              <path d="M8.5 12C8.5 10.1 10.1 8.5 12 8.5C13.9 8.5 15.5 10.1 15.5 12C15.5 13.9 13.9 15.5 12 15.5" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" fill="none"/>
-              <circle cx="12" cy="12" r="1.4" fill="currentColor"/>
-            </svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5" stroke="currentColor" stroke-width="1.55" fill="none"/><path d="M8.5 12C8.5 10.1 10.1 8.5 12 8.5C13.9 8.5 15.5 10.1 15.5 12C15.5 13.9 13.9 15.5 12 15.5" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" fill="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/></svg>
             <span class="l-zh">直连 API</span><span class="l-en">Direct API</span>
           </li>
         </ul>
       </div>
     </section>
 
+    <section class="section" id="showcase">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 class="section-title">
+            <span class="l-zh">一处记忆，五端如一</span>
+            <span class="l-en">One memory, five calm surfaces</span>
+          </h2>
+          <div class="showcase-tabs" role="tablist" aria-label="Device showcase">
+            <button class="showcase-tab" type="button" role="tab" id="tab-desktop" aria-controls="panel-desktop" aria-selected="true" tabindex="0" data-showcase-tab="desktop">
+              <span class="l-zh">桌面端</span><span class="l-en">Desktop</span>
+            </button>
+            <button class="showcase-tab" type="button" role="tab" id="tab-ipad" aria-controls="panel-ipad" aria-selected="false" tabindex="-1" data-showcase-tab="ipad">
+              <span class="l-zh">iPad 三栏</span><span class="l-en">iPad Workbench</span>
+            </button>
+            <button class="showcase-tab" type="button" role="tab" id="tab-iphone" aria-controls="panel-iphone" aria-selected="false" tabindex="-1" data-showcase-tab="iphone">
+              <span>iPhone</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="showcase-frame">
+          <div id="panel-desktop" role="tabpanel" aria-labelledby="tab-desktop" data-showcase-panel="desktop">
+            <img class="showcase-shot shot-dark" src="./assets/desktop-stage-dark.png" width="1440" height="900" alt="Fugue Desktop dark workbench showing DSH to Codex cross-engine memory handoff">
+            <img class="showcase-shot shot-light" src="./assets/desktop-stage-light.png" width="1440" height="900" alt="Fugue Desktop light workbench showing DSH to Codex cross-engine memory handoff">
+            <p class="showcase-caption">
+              <span class="l-zh">桌面端（macOS / Windows）：同一会话内从 DSH 无损切换至 Codex，完整接续前 12 轮记忆与文件上下文，随时拖拽同伴跨厂商协作。</span>
+              <span class="l-en">Desktop (macOS &amp; Windows): Switch from DSH to Codex inside the same thread with 12 turns carried forward, or drag a peer from the sidebar to collaborate.</span>
+            </p>
+          </div>
+
+          <div id="panel-ipad" role="tabpanel" aria-labelledby="tab-ipad" data-showcase-panel="ipad" hidden>
+            <img class="showcase-shot shot-dark" src="./assets/ipad-workbench-dark.png" width="1440" height="1080" loading="lazy" alt="Fugue Go iPad Pro 13-inch 3-column workbench in dark mode with inline diff review">
+            <img class="showcase-shot shot-light" src="./assets/ipad-workbench-light.png" width="1440" height="1080" loading="lazy" alt="Fugue Go iPad Pro 13-inch 3-column workbench in light mode with inline diff review">
+            <p class="showcase-caption">
+              <span class="l-zh">iPad Pro 13" 桌面级三栏工作台：可折叠左侧栏 + 688pt 黄金阅读列 + 右侧实时 Changes / Canvas / Activity 检视面板。</span>
+              <span class="l-en">iPad Pro 13" 3-column workbench: collapsible sidebar, 688pt reading column, wide velvet composer, and live Changes, Canvas, and Activity tabs.</span>
+            </p>
+          </div>
+
+          <div id="panel-iphone" role="tabpanel" aria-labelledby="tab-iphone" data-showcase-panel="iphone" hidden>
+            <div class="showcase-phone-grid">
+              <div>
+                <img class="showcase-phone-shot shot-dark" src="./assets/iphone-chat-dark.png" width="580" height="1261" loading="lazy" alt="Fugue Go iPhone dark chat view connected to MacBook Pro">
+                <img class="showcase-phone-shot shot-light" src="./assets/iphone-chat-light.png" width="580" height="1261" loading="lazy" alt="Fugue Go iPhone light chat view connected to MacBook Pro">
+              </div>
+              <div class="showcase-phone-copy">
+                <h3>
+                  <span class="l-zh">离开工位，工作流依然在线</span>
+                  <span class="l-en">Step away from your desk without breaking flow</span>
+                </h3>
+                <p>
+                  <span class="l-zh">Fugue Go（iOS / Android）通过端到端加密中继直连你的电脑：随时审阅块级 Diff、预览生成画布、一键批准工具执行；电脑休眠离线时自动切随身直连，重连后无缝收敛。</span>
+                  <span class="l-en">Fugue Go (iOS &amp; Android) pairs with your computer over an end-to-end encrypted relay—review block-level diffs, preview canvases, and approve tool calls on the move, with automatic direct fallback when your desktop sleeps.</span>
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="section" id="download">
       <div class="wrap">
         <div class="section-head">
-          <div>
-            <h2 class="section-title">
-              <span class="l-zh">获取最新版本</span><span class="l-en">Get the latest release</span>
-            </h2>
-          </div>
+          <h2 class="section-title">
+            <span class="l-zh">获取最新版本</span><span class="l-en">Get the latest release</span>
+          </h2>
           <div class="release-meta">
             <span class="eyebrow-ver" data-release-version>GitHub Releases</span>
             <span data-release-date hidden></span>
@@ -232,13 +256,10 @@
         <div class="dl-grid">
           <article class="dl-cell">
             <div>
-              <div class="dl-plat">
-                <h3>macOS</h3>
-                <span class="dl-badge">.dmg</span>
-              </div>
+              <div class="dl-plat"><h3>macOS</h3><span class="dl-badge">.dmg</span></div>
               <p class="dl-desc">
-                <span class="l-zh">Apple Silicon（M1–M4）原生客户端，内置运行时，无需额外安装 Node.js。</span>
-                <span class="l-en">Native Apple Silicon (M1–M4) desktop app with bundled runtime—zero external Node.js needed.</span>
+                <span class="l-zh">Apple Silicon（M1–M4）签名公证客户端，内置运行时，无需额外安装 Node.js。</span>
+                <span class="l-en">Signed &amp; notarized Apple Silicon (M1–M4) app with bundled runtime—zero external Node.js needed.</span>
               </p>
             </div>
             <div>
@@ -254,13 +275,10 @@
 
           <article class="dl-cell">
             <div>
-              <div class="dl-plat">
-                <h3>Windows</h3>
-                <span class="dl-badge">.exe</span>
-              </div>
+              <div class="dl-plat"><h3>Windows</h3><span class="dl-badge">.exe</span></div>
               <p class="dl-desc">
-                <span class="l-zh">Windows 10 / 11 x64 安装包，原生终端与代码评审工作台开箱即用。</span>
-                <span class="l-en">Windows 10 / 11 x64 installer with native terminal and diff review workbench built in.</span>
+                <span class="l-zh">Windows 10 / 11 x64 安装包，原生终端、浏览器批注与代码评审开箱即用。</span>
+                <span class="l-en">Windows 10 / 11 x64 installer with native terminal, browser annotation, and diff review built in.</span>
               </p>
             </div>
             <div>
@@ -273,13 +291,10 @@
 
           <article class="dl-cell">
             <div>
-              <div class="dl-plat">
-                <h3>Android</h3>
-                <span class="dl-badge">.apk</span>
-              </div>
+              <div class="dl-plat"><h3>Android</h3><span class="dl-badge">.apk</span></div>
               <p class="dl-desc">
-                <span class="l-zh">Fugue Go 移动伴侣端，随时随地端到端加密接续桌面会话。</span>
-                <span class="l-en">Fugue Go mobile companion—continue desktop sessions anywhere with E2EE relay.</span>
+                <span class="l-zh">Fugue Go 移动伴侣端，随时随地端到端加密接续桌面会话与审阅 Diff。</span>
+                <span class="l-en">Fugue Go mobile companion—continue desktop sessions and review diffs anywhere with E2EE relay.</span>
               </p>
             </div>
             <div>
@@ -293,92 +308,81 @@
           <article class="dl-cell">
             <div>
               <div class="dl-plat">
-                <h3>iOS</h3>
-                <span class="dl-badge dl-badge-soon">
-                  <span class="l-zh">即将开放</span><span class="l-en">Coming Soon</span>
-                </span>
+                <h3>iPhone &amp; iPad</h3>
+                <span class="dl-badge dl-badge-soon"><span class="l-zh">审核中</span><span class="l-en">In Review</span></span>
               </div>
               <p class="dl-desc">
-                <span class="l-zh">Fugue Go iOS 正在准备 TestFlight 公测通道，开放后将同步更新下载入口。</span>
-                <span class="l-en">Fugue Go for iOS is preparing for TestFlight public beta. Check releases for launch updates.</span>
+                <span class="l-zh">Fugue Go（含 iPad 三栏工作台）App Store 审核中，支持 TestFlight 抢先体验，过审后即刻开放商店直链。</span>
+                <span class="l-en">Fugue Go (with iPad 3-column workbench) is in App Store review. TestFlight preview available now; App Store link opens upon approval.</span>
               </p>
             </div>
             <div>
-              <a class="dl-action" href="https://github.com/yoyoweny/Fugue/releases" rel="noopener noreferrer" target="_blank">
-                <span class="l-zh">TestFlight 即将开放</span><span class="l-en">TestFlight Opening Soon</span>
+              <a class="dl-action" data-appstore-link href="https://github.com/yoyoweny/Fugue/releases" rel="noopener noreferrer" target="_blank">
+                <span class="l-zh">TestFlight 抢先体验</span><span class="l-en">TestFlight Preview</span>
               </a>
             </div>
           </article>
         </div>
+
+        <p class="dl-footnote">
+          <span class="l-zh">Linux 桌面源码构建与自托管云同步（<code>services/cloud</code>）请见 <a href="https://github.com/yoyoweny/Fugue/blob/main/docs/CONTRIBUTING.zh-CN.md" rel="noopener noreferrer" target="_blank">贡献与部署指南 ↗</a></span>
+          <span class="l-en">For Linux source builds and self-hosted cloud sync (<code>services/cloud</code>), see the <a href="https://github.com/yoyoweny/Fugue/blob/main/docs/CONTRIBUTING.md" rel="noopener noreferrer" target="_blank">Contributing &amp; Self-Hosting Guide ↗</a></span>
+        </p>
       </div>
     </section>
 
     <section class="section">
       <div class="wrap">
         <div class="section-head">
-          <div>
-            <h2 class="section-title">
-              <span class="l-zh">克制、透明、完全由你掌控</span>
-              <span class="l-en">Calm, transparent, and entirely yours</span>
-            </h2>
-          </div>
+          <h2 class="section-title">
+            <span class="l-zh">克制、透明、完全由你掌控</span>
+            <span class="l-en">Calm, transparent, and entirely yours</span>
+          </h2>
         </div>
 
         <div class="pillars-grid">
           <article class="pillar">
             <div class="pillar-num">01</div>
             <h3>
-              <span class="l-zh">本地优先，跨智能体无损统一记忆</span>
-              <span class="l-en">Local-First, Lossless Cross-Agent Memory</span>
+              <span class="l-zh">同一会话，跨引擎无损统一记忆</span>
+              <span class="l-en">Lossless Cross-Engine Memory in One Thread</span>
             </h3>
             <p>
-              <span class="l-zh">在同一段对话里自由切换 DSH、Claude Code、Codex、Gemini、OpenCode 与直连模型，由结构化状态卡与只读本机会话记忆无损接续上下文；项目源码与文件始终留在你的磁盘。</span>
-              <span class="l-en">Switch freely between DSH, Claude Code, Codex, Gemini, OpenCode, and direct models in one thread. Structured handoff cards preserve full context while your files stay strictly on disk.</span>
+              <span class="l-zh">在一条对话中随时切换 DSH、Claude Code、Codex、Gemini、OpenCode 与直连模型，由结构化状态卡与只读本机会话记忆自动承接上下文，彻底告别反复复制背景。</span>
+              <span class="l-en">Switch freely between DSH, Claude Code, Codex, Gemini, OpenCode, and direct models inside one thread. Structured session memory carries full context automatically.</span>
             </p>
           </article>
 
           <article class="pillar">
             <div class="pillar-num">02</div>
             <h3>
-              <span class="l-zh">端到端加密四端同步</span>
-              <span class="l-en">End-to-End Encrypted 4-Platform Sync</span>
+              <span class="l-zh">跨厂商 Agent 协作，拖拽即连、全透明</span>
+              <span class="l-en">Drag-to-Connect Cross-Vendor Collaboration</span>
             </h3>
             <p>
-              <span class="l-zh">原生贯通 macOS、Windows、Android 与 iOS（Fugue Go）。开启可选云端同步后，密钥与会话载荷在离开设备前完成端到端加密，服务器仅托管密文信封，离线直连与重连自动收敛。</span>
-              <span class="l-en">Works natively across macOS, Windows, Android, and iOS (Fugue Go). Optional cloud sync encrypts keys and conversation envelopes client-side before transit—zero-knowledge relay with seamless offline continuity.</span>
+              <span class="l-zh">把侧栏里的同伴 Agent 直接拖进聊天框（或 `@` 提及），不同厂商引擎即可分工往返；过程以单层可展开卡片清晰可见，跨项目通信受显式审批保护，无黑盒代理。</span>
+              <span class="l-en">Drag a peer agent from the sidebar into the composer (or mention `@`) to collaborate across vendors. Every round trip stays inspectable with explicit cross-project approvals.</span>
             </p>
           </article>
 
           <article class="pillar">
             <div class="pillar-num">03</div>
             <h3>
-              <span class="l-zh">Apache-2.0 开源透明</span>
-              <span class="l-en">Apache-2.0 Open &amp; Transparent</span>
+              <span class="l-zh">代码留本机 + 五端 E2EE 加密同步</span>
+              <span class="l-en">Local-First Code &amp; 5-Platform E2EE Sync</span>
             </h3>
             <p>
-              <span class="l-zh">从第一性原理构建原生 Harness，拒绝黑盒代理框架，拒绝启动弹窗骚扰系统钥匙串，零广告追踪。你可以完整审计源码、自托管同步节点，或永远纯本地离线运行。</span>
-              <span class="l-en">Engineered from first principles as a native harness—no black-box agent wrappers, no intrusive keychain prompts, and zero ad tracking. Audit every line, self-host sync, or run 100% offline forever.</span>
+              <span class="l-zh">Apache-2.0 完全开源，源码与工作区始终留在本地磁盘，零钥匙串骚扰与广告追踪。可选端到端加密云同步贯通 macOS、Windows、iPad、iPhone 与 Android。</span>
+              <span class="l-en">Apache-2.0 open source with zero ad tracking or keychain nagging. Workspaces remain on your disk while optional E2EE sync bridges macOS, Windows, iPad, iPhone, and Android.</span>
             </p>
           </article>
         </div>
 
         <dl class="ledger">
-          <div>
-            <dt><span class="l-zh">开源协议</span><span class="l-en">License</span></dt>
-            <dd>Apache-2.0</dd>
-          </div>
-          <div>
-            <dt><span class="l-zh">工作区代码驻留</span><span class="l-en">Workspace Code</span></dt>
-            <dd><span class="l-zh">100% 本地磁盘</span><span class="l-en">100% On-Device</span></dd>
-          </div>
-          <div>
-            <dt><span class="l-zh">云端同步加密</span><span class="l-en">Optional Sync</span></dt>
-            <dd><span class="l-zh">端到端加密（E2EE）</span><span class="l-en">End-to-End Encrypted</span></dd>
-          </div>
-          <div>
-            <dt><span class="l-zh">联系与合规支持</span><span class="l-en">Support</span></dt>
-            <dd><a href="mailto:support@ravokitor.com">support@ravokitor.com</a></dd>
-          </div>
+          <div><dt><span class="l-zh">开源协议</span><span class="l-en">License</span></dt><dd>Apache-2.0</dd></div>
+          <div><dt><span class="l-zh">工作区代码驻留</span><span class="l-en">Workspace Code</span></dt><dd><span class="l-zh">100% 本地磁盘</span><span class="l-en">100% On-Device</span></dd></div>
+          <div><dt><span class="l-zh">五端云同步</span><span class="l-en">5-Platform Sync</span></dt><dd><span class="l-zh">可选 · 端到端加密（E2EE）</span><span class="l-en">Optional · End-to-End Encrypted</span></dd></div>
+          <div><dt><span class="l-zh">联系与合规支持</span><span class="l-en">Support</span></dt><dd><a href="mailto:support@ravokitor.com">support@ravokitor.com</a></dd></div>
         </dl>
       </div>
     </section>

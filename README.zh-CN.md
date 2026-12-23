@@ -2,44 +2,77 @@
 
 # Fugue（赋格）
 
-**零黑盒框架、全链路可透视的 AI Agent Harness 核心运行时、跨端协同工作台（`桌面端 · 移动端 · 端到端加密云中继`）与多项目多智能体编排引擎（`v0.8.4`）。**
+**把你电脑上的所有 AI 引擎放进同一段连续记忆，跨厂商协同工作，代码留在本地，五端端到端加密同步。**
 
-[官网与下载](https://fugue.ravokitor.com) · [隐私政策](https://fugue.ravokitor.com/privacy.html) · [服务条款](https://fugue.ravokitor.com/terms.html) · [Apache-2.0 开源协议](./LICENSE)
+[官网与下载](https://fugue.ravokitor.com) · [最新版本](https://github.com/yoyoweny/Fugue/releases/latest) · [隐私政策](https://fugue.ravokitor.com/privacy.html) · [服务条款](https://fugue.ravokitor.com/terms.html) · [Apache-2.0 开源协议](./LICENSE)
 
-Fugue（赋格）从第一性原理正向构建（拒绝引入重度黑盒 Agent 框架），将国内外异构大模型接口（OpenAI、Anthropic、Google Gemini、DeepSeek、千问 Qwen、MiniMax、智谱 GLM 及自定义 OpenAI 兼容端点）与 5 款本地 ACP CLI 引擎（`Claude Code`、`Codex`、`Gemini CLI`、`DSH CLI`、`OpenCode`）统一收纳进桌面端、移动端（`Fugue Go`）与可选端到端加密云同步体系中。
-
----
-
-## 核心特性
-
-* **跨智能体统一记忆与内置只读 `fugue-session-memory` MCP**：同一会话内可随时在 `DSH` / `Claude Code` / `Codex` / `Gemini CLI` / `OpenCode` 与直连大模型之间自由切换而不断记忆——由零 LLM 确定性 `AnchoredStateCard` 交接引擎、内存分档常驻 `AcpProcessPool` 三态调度（`reuse_warm` / `delta_catchup` / `full_projection`）以及内置最小权限 Loopback 只读 `fugue-session-memory` MCP（5 个只读工具、单会话短时 SHA-256 令牌、宿主机钉死归档白名单）驱动。
-* **零前置依赖 Electron 45 桌面工作台（`apps/desktop`）**：内置 Chromium 156 与 Node.js 24（`ELECTRON_RUN_AS_NODE=1` Sidecar，用户无需额外安装 Node.js），提供基于统一 `MessagePart[]` 的 60fps 虚拟化对话流、常驻 4 主标签右侧工作台（`变更 · 文件 · 终端 · 浏览器`）、单块 Diff `保留 / 回滚`（`4s` 撤销）与行内批注直传、零黑屏冻结帧与矩形框选批注多标签 `WebContentsView` 浏览器、切页/收起不断连的 `@lydell/node-pty` + `xterm.js` 终端（支持 `Cmd/Ctrl+Click` 定位 `path:line`）、系统钥匙串（`safeStorage`）AES-256-GCM 凭证保险箱与左下角静默自动更新。
-* **跨端共享内核、S1/S2 整卡 E2EE 同步与 `Fugue Go` 移动伴侣（`packages/client-core`、`mobile/`、`services/cloud/`）**：Markdown AST/语法高亮、统一 Diff 状态机、跨引擎交接投影、端到端加密信封、SSE/RPC 传输与 ACP 健康态派生均沉淀在 `@fugue/client-core`，统一驱动桌面端与 `Fugue Go`（iOS/Android）。可选端到端加密云同步与宿主节点中继（`services/cloud`）采用 S1 整卡（`card:<convId>`）LWW 同步与 S2 永久 `deletedConversationIds` 不可复活墓碑；`Fugue Go` 支持跨端统一线程，电脑离线时无缝切换随身直连并在恢复联机后自动回流同步。
-* **原生 `Plan → Build` 规划执行与目录级会话授权**：支持只读 `Plan` 模式生成结构化计划并在显式确认后切换 `Build` 执行；审批卡标配三档操作（`允许一次` / `本次会话放行该目录` / `拒绝`），等待审批或流式输出期间绝不锁死输入框，随时插话纠偏。
-* **无限长程连续会话 + 四层防漂移上下文引擎**：无人工轮次上限，按模型配置有效上下文甜品区（`effectiveContextLimit`），结合 **Tier-0 三锚点磁盘状态库**、**Tier-1 零推理滑动负载归档**、**Tier-2 七段式状态卡增量合并**与 **Tier-3 溢出自愈**，配合前缀缓存对齐与按需开启的**运行详情**面板（`设置 → 高级与实验室`）。
-* **多项目硬隔离、按需协同与原生 Swarm**：不同 `Project Workspace` 之间实现文件系统、SQLite（`WAL`）与记忆硬隔离；本地通道采用 `POST /rpc` + 单连接多路复用 SSE（`GET /events?scope=all`），支持 `File Lease` 乐观锁、脏检查保护的 `Git Worktree` 分支隔离与按需触发的原生 `/swarm` 协同。
-* **时态混合知识库引擎（`packages/knowledge`）**：支持全局与项目级双层挂载、密级访问控制、纯 Node `.pdf` / `.docx` / `.html` / `.md` / `.txt` 本地导入（`kb.ingestFile`）、可热切换的 Embedding 配置（`auto` / `openai-compat` / `gemini` / `hash`）、确定性时态版本族谱，以及基于 `SQLite FTS5 + InProcessBlobVectorIndex` 与 `SharedArrayBuffer` `node:worker_threads` 线程隔离（`KnnWorkerPool`）的混合检索。
-* **全仓零结构债务与自动化验证闭环**：所有生产源码通过 `scripts/check-structure.mjs` 强制满足 `≤ 450L` 门禁（`0` 条豁免债务）与三层边界校验，配合 `scripts/check-hygiene.sh` 隐私扫描与独立离线基准套件 `packages/evals`（`pnpm evals`）。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/desktop-stage-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/desktop-stage-light.png">
+  <img alt="Fugue 桌面端 Warm Atelier 工作台实拍：同一会话内从 DSH 无损切换至 Codex" src="./docs/assets/desktop-stage-dark.png" width="100%">
+</picture>
 
 ---
 
-## 文档导航
+## 为什么选择 Fugue
 
-| 文档主题 | English (Default) | 简体中文 |
+市面上大多数 AI 编程工具会把对话锁死在单一厂商，或塞进不透明的云端黑盒代理。**Fugue（赋格）** 基于 **Apache-2.0** 协议从第一性原理正向构建，把你本机已有的智能体（**DSH**、**Claude Code**、**Codex**、**Gemini**、**OpenCode**）与直连大模型接口（OpenAI、Anthropic、Google、DeepSeek、千问 Qwen、MiniMax、智谱 GLM 及自定义 OpenAI 兼容端点）收束进同一座安静、透明的跨端工作台。
+
+### 1. 同一会话，无缝切换多引擎 / 多模型，记忆零丢失
+前半段用 **Claude Code** 梳理架构，中段直接切 **Codex** 写代码，最后交给 **DeepSeek** 或 **Gemini** 交叉审校——全部发生在**同一条对话流**中。Fugue 自动传递结构化会话记忆与只读历史检索，再也不用反复复制背景提示词。
+
+### 2. 跨厂商 Agent 智能协作，拖拽即连、过程全透明
+直接把侧边栏里的同伴 Agent 拖进聊天框（或输入 `@` 提及），让不同厂商的智能体分工协作。每一次交办与回复都在对话流中以平铺可展开的往返卡片透明呈现；跨项目通信受显式审批保护，对不支持双向工具的引擎也会自动降级为只读上下文注入并诚实提示。
+
+### 3. 代码留本机 + 五端端到端加密同步与远程遥控
+你的代码仓库、Git 工作区、本地终端与系统凭证始终保留在你的电脑上。开启可选的**端到端加密（E2EE）**云同步与远程中继后，出门在外打开 **iPad**、**iPhone** 或 **Android（Fugue Go）** 即可随时审阅块级 Diff、预览 HTML/SVG/Mermaid 画布、审批敏感操作或断网直连续聊，恢复联机后自动收敛同步。
+
+---
+
+## 一致的五端体验：桌面端 · iPad 三栏 · 手机随行
+
+| iPad Pro 13" · 桌面级三栏工作台 | iPhone（Fugue Go）· 口袋随行 |
+| :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/assets/ipad-workbench-dark.png"><source media="(prefers-color-scheme: light)" srcset="./docs/assets/ipad-workbench-light.png"><img alt="Fugue Go iPad 三栏工作台与实时 Diff 审阅" src="./docs/assets/ipad-workbench-dark.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/assets/iphone-chat-dark.png"><source media="(prefers-color-scheme: light)" srcset="./docs/assets/iphone-chat-light.png"><img alt="Fugue Go iPhone 对话界面" src="./docs/assets/iphone-chat-dark.png" width="230"></picture> |
+
+<details>
+<summary>展开预览：桌面端本机智能体与直连模型级联切换器</summary>
+<br>
+<img alt="Fugue 级联引擎切换器：DSH、Claude Code、Codex、Gemini、OpenCode 与直连模型" src="./docs/assets/desktop-switcher-dark.png" width="100%">
+</details>
+
+---
+
+## 30 秒快速上手与下载
+
+| 平台 | 安装形态 | 获取方式 |
 | :--- | :--- | :--- |
-| **系统技术架构规范** | [ARCHITECTURE.md](./ARCHITECTURE.md) | [ARCHITECTURE.zh-CN.md](./ARCHITECTURE.zh-CN.md) |
-| **分阶段研发演进路线图** | [ROADMAP.md](./ROADMAP.md) | [ROADMAP.zh-CN.md](./ROADMAP.zh-CN.md) |
-| **桌面端设计系统规范** | [docs/DESIGN.md](./docs/DESIGN.md) | [docs/DESIGN.zh-CN.md](./docs/DESIGN.zh-CN.md) |
-| **桌面端 v1.1 交互与视觉红线** | [docs/design/desktop-v1-spec.md](./docs/design/desktop-v1-spec.md) | [docs/design/desktop-v1-spec.zh-CN.md](./docs/design/desktop-v1-spec.zh-CN.md) |
-| **移动端 v1.1 交互与视觉红线** | [docs/design/mobile-v1-spec.md](./docs/design/mobile-v1-spec.md) | [docs/design/mobile-v1-spec.zh-CN.md](./docs/design/mobile-v1-spec.zh-CN.md) |
-| **工程待办清单** | [docs/BACKLOG.md](./docs/BACKLOG.md) | [docs/BACKLOG.zh-CN.md](./docs/BACKLOG.zh-CN.md) |
-| **研发协作与开源安全规范** | [AGENTS.md](./AGENTS.md) | [AGENTS.zh-CN.md](./AGENTS.zh-CN.md) |
-| **远程构建与发布细则** | [docs/CONTRIBUTING.md](./docs/CONTRIBUTING.md) | [docs/CONTRIBUTING.zh-CN.md](./docs/CONTRIBUTING.zh-CN.md) |
+| **macOS** | Apple Silicon & Intel（`.dmg`） | [前往官网下载](https://fugue.ravokitor.com/#download) · [GitHub Releases](https://github.com/yoyoweny/Fugue/releases/latest)（已签名公证，内置运行时免装 Node.js） |
+| **Windows** | Windows 10 / 11 x64（`.exe`） | [前往官网下载](https://fugue.ravokitor.com/#download) · [GitHub Releases](https://github.com/yoyoweny/Fugue/releases/latest) |
+| **Android** | `Fugue Go`（`.apk`） | [前往官网下载](https://fugue.ravokitor.com/#download) · [GitHub Releases](https://github.com/yoyoweny/Fugue/releases/latest) |
+| **iPhone & iPad** | `Fugue Go`（含 Apple Silicon Mac 运行） | App Store 审核中 · [TestFlight 与发布动态](https://fugue.ravokitor.com/#download) |
+| **Linux** | 源码构建与自托管同步服务 | 从源码编译或独立部署 `services/cloud`，详见 [CONTRIBUTING.zh-CN.md](./docs/CONTRIBUTING.zh-CN.md) |
+
+**首次使用**：打开 Fugue → 一键扫描本机智能体（`DSH`、`Claude Code`、`Codex`、`Gemini`、`OpenCode`）或填入自有 API 密钥即可开始对话。100% 纯本地运行无需登录账号。
 
 ---
 
-## 官网、下载与开源协议
+## 架构与设计文档
 
-* **官网与安装包下载**：[https://fugue.ravokitor.com](https://fugue.ravokitor.com)
-* **隐私与条款**：[隐私政策](https://fugue.ravokitor.com/privacy.html) · [服务条款](https://fugue.ravokitor.com/terms.html)
-* **开源协议**：本项目基于 **Apache-2.0** 协议开源，详见 [LICENSE](./LICENSE)。
+Fugue 采用透明的三层原生架构（`桌面端 / 移动端 → 编排核心与本地回环 MCP → 跨端共享内核与可选 E2EE 云中继`），拒绝黑盒封装，全仓生产源码严守 `≤ 450L` 模块化门禁与自动化隐私扫描。
+
+| 文档主题 | 简体中文 | English |
+| :--- | :--- | :--- |
+| **系统技术架构** | [ARCHITECTURE.zh-CN.md](./ARCHITECTURE.zh-CN.md) | [ARCHITECTURE.md](./ARCHITECTURE.md) |
+| **分阶段演进路线图** | [ROADMAP.zh-CN.md](./ROADMAP.zh-CN.md) | [ROADMAP.md](./ROADMAP.md) |
+| **Warm Atelier 2026 视觉语言** | [docs/design/warm-atelier-2026.zh-CN.md](./docs/design/warm-atelier-2026.zh-CN.md) | [docs/design/warm-atelier-2026.md](./docs/design/warm-atelier-2026.md) |
+| **iPad & Mac 桌面级工作台规范** | [docs/design/ipad-desktop-workbench.zh-CN.md](./docs/design/ipad-desktop-workbench.zh-CN.md) | [docs/design/ipad-desktop-workbench.md](./docs/design/ipad-desktop-workbench.md) |
+| **Quiet Power 高杠杆微交互规范** | [docs/design/quiet-power-interactions.zh-CN.md](./docs/design/quiet-power-interactions.zh-CN.md) | [docs/design/quiet-power-interactions.md](./docs/design/quiet-power-interactions.md) |
+| **桌面端与移动端 v1.1 基线** | [桌面端](./docs/design/desktop-v1-spec.zh-CN.md) · [移动端](./docs/design/mobile-v1-spec.zh-CN.md) | [Desktop](./docs/design/desktop-v1-spec.md) · [Mobile](./docs/design/mobile-v1-spec.md) |
+| **开发构建与协作红线** | [CONTRIBUTING.zh-CN.md](./docs/CONTRIBUTING.zh-CN.md) · [AGENTS.zh-CN.md](./AGENTS.zh-CN.md) | [CONTRIBUTING.md](./docs/CONTRIBUTING.md) · [AGENTS.md](./AGENTS.md) |
+
+---
+
+## 开源协议
+
+本项目依据 **Apache License, Version 2.0** 协议开源，详见 [LICENSE](./LICENSE) 与 [NOTICE](./NOTICE)。
