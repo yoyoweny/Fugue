@@ -25,6 +25,7 @@ import {
 import { triggerSelectionHaptic } from '../../utils/native-bridge';
 import { AssistantFooterBar } from './AssistantFooterBar';
 import { DeliverableCards } from './DeliverableCards';
+import { PeerHandoffCard } from './PeerHandoffCard';
 import { ToolBatchCard } from './ToolBatchCard';
 import {
   formatCompactTokens,
@@ -63,6 +64,8 @@ export interface MessagePartViewProps {
   onForkFromMessage?: () => void;
   onRetryWithEngine?: () => void;
   onSelectVersion?: (versionIndex: number) => void;
+  onOpenPeerAgent?: (peerAgentId: string, projectId?: string) => void;
+  defaultExpandPeerHandoff?: boolean;
 }
 
 /**
@@ -101,7 +104,9 @@ export function MessagePartView({
   onQuoteMessage,
   onForkFromMessage,
   onRetryWithEngine,
-  onSelectVersion
+  onSelectVersion,
+  onOpenPeerAgent,
+  defaultExpandPeerHandoff = false
 }: MessagePartViewProps) {
   const [thinkingManuallyOpen, setThinkingManuallyOpen] = useState(false);
   const [copiedState, setCopiedState] = useState<'turn' | 'error_code' | null>(null);
@@ -114,6 +119,8 @@ export function MessagePartView({
   }, []);
 
   const toolSteps = item.toolSteps ?? [];
+  const peerHandoffSteps = toolSteps.filter((s) => Boolean(s.peerHandoff));
+  const regularToolSteps = toolSteps.filter((s) => !s.peerHandoff);
   const hasProseOrToolsOrDone = Boolean(item.text) || toolSteps.length > 0 || !item.streaming;
   const isLiveThinkingOnly = Boolean(item.thinking && !hasProseOrToolsOrDone);
   const hasRunningTool = toolSteps.some((s) => s.status === 'running');
@@ -217,16 +224,51 @@ export function MessagePartView({
         )
       ) : null}
 
-      {/* 2. Isomorphic Auto-Collapsing Tool Batch Timeline */}
-      {toolSteps.length > 0 ? (
+      {/* 2. Isomorphic Auto-Collapsing Tool Batch Timeline & Flat Peer Handoffs */}
+      {regularToolSteps.length > 0 ? (
         <ToolBatchCard
           messageId={item.id}
-          steps={toolSteps}
+          steps={regularToolSteps}
           palette={palette}
           t={t}
           locale={locale}
           hapticsEnabled={hapticsEnabled}
           onSelectStep={onSelectToolStep}
+        />
+      ) : null}
+
+      {peerHandoffSteps.map((step) =>
+        step.peerHandoff ? (
+          <PeerHandoffCard
+            key={`handoff-${step.callId}`}
+            handoff={step.peerHandoff}
+            sentText={
+              typeof step.args?.message === 'string'
+                ? step.args.message
+                : typeof step.args?.prompt === 'string'
+                  ? step.args.prompt
+                  : step.peerHandoff.summary
+            }
+            replyText={step.outputPreview}
+            defaultExpanded={defaultExpandPeerHandoff}
+            palette={palette}
+            typography={typography}
+            t={t}
+            hapticsEnabled={hapticsEnabled}
+            onOpenPeerAgent={onOpenPeerAgent}
+          />
+        ) : null
+      )}
+
+      {item.peerHandoff && peerHandoffSteps.length === 0 ? (
+        <PeerHandoffCard
+          handoff={item.peerHandoff}
+          defaultExpanded={defaultExpandPeerHandoff}
+          palette={palette}
+          typography={typography}
+          t={t}
+          hapticsEnabled={hapticsEnabled}
+          onOpenPeerAgent={onOpenPeerAgent}
         />
       ) : null}
 

@@ -1,4 +1,7 @@
+import type { PastedTextSnippet } from '../components/composer/paste-snippet-model';
+import type { ReferencedPeerChip } from '../components/composer/peer-mention-model';
 import { POCKET_DIRECT_NODE_ID } from './mobile-types';
+import { buildQuietPowerCollabShowcase } from './snapshot-collab-fixtures';
 import {
   buildRichWorkbenchFixtures,
   buildSnapshotHostSummary,
@@ -13,15 +16,21 @@ export type SnapshotScenarioId =
   | 'active_workbench'
   | 'dialog_engine'
   | 'tier2_overlay'
-  | 'portrait_collapsed';
+  | 'portrait_collapsed'
+  | 'quiet_power_collab'
+  | 'command_palette';
 export type SnapshotWorkbenchTabId = 'changes' | 'canvas' | 'activity';
 
 export interface SnapshotScenarioUiResult {
   openModelSheet: boolean;
+  openCommandPalette?: boolean;
   forceWorkbenchOpen: boolean;
   initialLeftSidebarOpen?: boolean;
   initialWorkbenchPref?: 'auto' | 'open' | 'closed';
   initialWorkbenchTab?: SnapshotWorkbenchTabId;
+  initialPeerChips?: ReferencedPeerChip[];
+  initialPastedSnippets?: PastedTextSnippet[];
+  defaultExpandPeerHandoff?: boolean;
 }
 
 const VALID_SCENARIOS: ReadonlySet<SnapshotScenarioId> = new Set([
@@ -29,7 +38,9 @@ const VALID_SCENARIOS: ReadonlySet<SnapshotScenarioId> = new Set([
   'active_workbench',
   'dialog_engine',
   'tier2_overlay',
-  'portrait_collapsed'
+  'portrait_collapsed',
+  'quiet_power_collab',
+  'command_palette'
 ]);
 
 // Direct literal reads required so `babel-preset-expo` statically inlines `EXPO_PUBLIC_*` into bundles.
@@ -80,6 +91,35 @@ export function applySnapshotScenarioToStore(
   const now = store.nowFn();
   const themeOverride = resolveSnapshotThemeOverride(env);
   const host = buildSnapshotHostSummary(now);
+  if (scenario === 'quiet_power_collab') {
+    const showcase = buildQuietPowerCollabShowcase(now);
+    store.updateSnapshot(
+      {
+        onboardingDismissed: true,
+        relayState: 'connected',
+        allowPeerAgentCollaboration: true,
+        selectedNodeId: SNAPSHOT_HOST_ID,
+        hostDevices: [host],
+        accountDevices: [host],
+        ...(themeOverride ? { themePreference: themeOverride } : {}),
+        standaloneSessions: showcase.standaloneSessions,
+        activeStandaloneSessionId: 'snap-standalone-1',
+        hostWorkspaces: showcase.hostWorkspaces
+      },
+      false
+    );
+    return {
+      openModelSheet: false,
+      forceWorkbenchOpen: false,
+      initialLeftSidebarOpen: true,
+      initialWorkbenchPref: 'auto',
+      initialWorkbenchTab: 'changes',
+      initialPeerChips: showcase.initialPeerChips,
+      initialPastedSnippets: showcase.initialPastedSnippets,
+      defaultExpandPeerHandoff: true
+    };
+  }
+
   const isEmpty = scenario === 'empty';
   const fixtures = isEmpty ? null : buildRichWorkbenchFixtures(now);
 
@@ -165,6 +205,7 @@ export function applySnapshotScenarioToStore(
 
   return {
     openModelSheet: scenario === 'dialog_engine',
+    openCommandPalette: scenario === 'command_palette',
     forceWorkbenchOpen: scenario === 'tier2_overlay',
     initialLeftSidebarOpen: scenario === 'portrait_collapsed' ? false : undefined,
     initialWorkbenchPref:

@@ -26,6 +26,9 @@ export function enqueueStorePrompt(
       : {}),
     ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
     ...(options?.swarmMode ? { swarmMode: options.swarmMode } : {}),
+    ...(options?.referencedPeerAgentIds && options.referencedPeerAgentIds.length > 0
+      ? { referencedPeerAgentIds: [...options.referencedPeerAgentIds] }
+      : {}),
     createdAt: store.nowFn()
   };
 
@@ -104,6 +107,7 @@ export async function sendStoreQueuedPromptNow(
     fileAttachments: removed.fileAttachments,
     reasoningEffort: removed.reasoningEffort,
     swarmMode: removed.swarmMode,
+    referencedPeerAgentIds: removed.referencedPeerAgentIds,
     forceImmediate: true
   });
 }
@@ -122,6 +126,7 @@ export async function convertStoreQueuedToSteer(
     fileAttachments: removed.fileAttachments,
     reasoningEffort: removed.reasoningEffort,
     swarmMode: removed.swarmMode,
+    referencedPeerAgentIds: removed.referencedPeerAgentIds,
     steerLive: true
   });
 }
@@ -139,6 +144,7 @@ export function tryStoreAutoDequeueForTarget(
     fileAttachments: popped.fileAttachments,
     reasoningEffort: popped.reasoningEffort,
     swarmMode: popped.swarmMode,
+    referencedPeerAgentIds: popped.referencedPeerAgentIds,
     forceImmediate: true
   }).catch(() => undefined);
 }

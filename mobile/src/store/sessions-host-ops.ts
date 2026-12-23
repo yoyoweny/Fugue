@@ -87,7 +87,10 @@ export async function sendStoreHostRelayPrompt(
     ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
     ...(isSwarm ? { swarmMode: true } : {}),
     ...(options?.attachments ? { attachments: options.attachments } : {}),
-    ...(options?.fileAttachments ? { fileAttachments: options.fileAttachments } : {})
+    ...(options?.fileAttachments ? { fileAttachments: options.fileAttachments } : {}),
+    ...(options?.referencedPeerAgentIds && options.referencedPeerAgentIds.length > 0
+      ? { referencedPeerAgentIds: options.referencedPeerAgentIds }
+      : {})
   };
 
   try {

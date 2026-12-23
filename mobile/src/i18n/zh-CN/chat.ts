@@ -205,5 +205,20 @@ export const ZH_CN_CHAT: MobileChatStrings = {
   queueEditAction: '撤回',
   queueOverflowChip: (extra) => `+${extra} 条排队`,
   liveRelayRunningText: (device, task) => `${device} 正在执行：${task} · 接管`,
-  liveRelayApprovalText: (device) => `${device} 等待审批 · 查看`
+  liveRelayApprovalText: (device) => `${device} 等待审批 · 查看`,
+
+  peerMentionReferenceAction: '引用同伴智能体',
+  peerMentionReadOnlySuffix: '只读引用',
+  peerMentionReadOnlyNotice:
+    '当前引擎仅支持读取同伴进展；发送时自动注入摘要，切至支持协作的引擎即可双向对话',
+  peerMentionStripTitle: '引用同伴',
+  peerMentionEmpty: '当前电脑暂无其他可引用智能体',
+  peerHandoffDelegatedTo: (name, engine) => `→ 已交办给 ${name} (${engine})`,
+  peerHandoffStatusPending: '处理中',
+  peerHandoffStatusReplied: '已回复',
+  peerHandoffStatusFailed: '协作失败',
+  peerHandoffOpenLink: '↗ 查看对话',
+  peerHandoffSentHeading: '发出委托',
+  peerHandoffReplyHeading: '同伴回复',
+  peerOriginFrom: (name, engine) => `← 来自 ${name} (${engine})`
 };

@@ -98,7 +98,8 @@ const GENERAL_PREF_KEYS = new Set<string>([
   'updateChannel',
   'anonymousDiagnosticsEnabled',
   'autoProbeLocalAcpOnBoot',
-  'shareCrossEngineMemory'
+  'shareCrossEngineMemory',
+  'allowPeerAgentCollaboration'
 ]);
 
 function isValidGeneralPrefField(key: string, value: unknown): boolean {
@@ -110,6 +111,7 @@ function isValidGeneralPrefField(key: string, value: unknown): boolean {
     case 'anonymousDiagnosticsEnabled':
     case 'autoProbeLocalAcpOnBoot':
     case 'shareCrossEngineMemory':
+    case 'allowPeerAgentCollaboration':
       return typeof value === 'boolean';
     case 'swarmMaxWorkers':
       return typeof value === 'number' && Number.isInteger(value) && value >= 3 && value <= 8;

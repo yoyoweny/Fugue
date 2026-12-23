@@ -65,6 +65,7 @@ export interface PersistedSyncMetaDoc {
   pushNotifications?: MobileNotificationPreferences;
   anonymousDiagnosticsEnabled?: boolean;
   shareCrossEngineMemory?: boolean;
+  allowPeerAgentCollaboration?: boolean;
   syncedGeneralPreferences?: Partial<GeneralUserPreferences>;
   serverUrl?: string;
   directModels?: MobileDirectModelSpec[];
@@ -245,6 +246,9 @@ export async function migrateLegacyStateBlob(
     ...(typeof parsed.shareCrossEngineMemory === 'boolean'
       ? { shareCrossEngineMemory: parsed.shareCrossEngineMemory }
       : {}),
+    ...(typeof parsed.allowPeerAgentCollaboration === 'boolean'
+      ? { allowPeerAgentCollaboration: parsed.allowPeerAgentCollaboration }
+      : {}),
     ...(parsed.syncedGeneralPreferences ? { syncedGeneralPreferences: parsed.syncedGeneralPreferences } : {}),
     ...(parsed.serverUrl ? { serverUrl: parsed.serverUrl } : {}),
     ...(parsed.directModels ? { directModels: parsed.directModels } : {}),
@@ -344,6 +348,7 @@ export function buildMetaDocFromSnapshot(
     pushNotifications: s.pushNotifications,
     anonymousDiagnosticsEnabled: s.anonymousDiagnosticsEnabled,
     shareCrossEngineMemory: s.shareCrossEngineMemory,
+    allowPeerAgentCollaboration: s.allowPeerAgentCollaboration,
     syncedGeneralPreferences: s.syncedGeneralPreferences,
     serverUrl: s.serverUrl,
     directModels: s.directModels,

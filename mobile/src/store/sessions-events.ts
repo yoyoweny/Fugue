@@ -145,6 +145,7 @@ export function ingestStoreRemoteEvent(
         text: payload.text,
         ...(payload.attachments ? { attachments: [...payload.attachments] } : {}),
         ...(payload.fileAttachments ? { fileAttachments: [...payload.fileAttachments] } : {}),
+        ...(payload.peerOrigin ? { peerOrigin: payload.peerOrigin } : {}),
         createdAt: timestamp
       };
       if (optimisticIdx >= 0) {
@@ -160,6 +161,7 @@ export function ingestStoreRemoteEvent(
         toolName: payload.toolName,
         args: payload.args,
         status: 'running',
+        ...(payload.peerHandoff ? { peerHandoff: payload.peerHandoff } : {}),
         startedAt: timestamp
       };
       const lastAssistantIdx = findOrCreateStreamingAssistantMessage(
@@ -190,6 +192,11 @@ export function ingestStoreRemoteEvent(
         durationMs: payload.durationMs,
         ...(payload.filePath ? { filePath: payload.filePath } : {}),
         ...(payload.diffPreview ? { diffPreview: payload.diffPreview } : {}),
+        ...(payload.peerHandoff
+          ? { peerHandoff: payload.peerHandoff }
+          : existingStep?.peerHandoff
+            ? { peerHandoff: existingStep.peerHandoff }
+            : {}),
         startedAt: existingStep?.startedAt ?? timestamp - payload.durationMs,
         finishedAt: timestamp
       };

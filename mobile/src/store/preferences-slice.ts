@@ -156,10 +156,18 @@ export function applyStorePreferences(
   if (nextPush) enqueuePref('pushNotifications', nextPush);
 
   let nextSyncedGeneral = store.snapshot.syncedGeneralPreferences;
-  if (typeof patch.shareCrossEngineMemory === 'boolean') {
+  const hasGeneralPatch =
+    typeof patch.shareCrossEngineMemory === 'boolean' ||
+    typeof patch.allowPeerAgentCollaboration === 'boolean';
+  if (hasGeneralPatch) {
     nextSyncedGeneral = {
       ...nextSyncedGeneral,
-      shareCrossEngineMemory: patch.shareCrossEngineMemory
+      ...(typeof patch.shareCrossEngineMemory === 'boolean'
+        ? { shareCrossEngineMemory: patch.shareCrossEngineMemory }
+        : {}),
+      ...(typeof patch.allowPeerAgentCollaboration === 'boolean'
+        ? { allowPeerAgentCollaboration: patch.allowPeerAgentCollaboration }
+        : {})
     };
     store.recordLocalLwwAndEnqueue({
       itemKind: 'preference',
@@ -191,11 +199,12 @@ export function applyStorePreferences(
       ? { anonymousDiagnosticsEnabled: patch.anonymousDiagnosticsEnabled }
       : {}),
     ...(typeof patch.shareCrossEngineMemory === 'boolean'
-      ? {
-          shareCrossEngineMemory: patch.shareCrossEngineMemory,
-          syncedGeneralPreferences: nextSyncedGeneral
-        }
-      : {})
+      ? { shareCrossEngineMemory: patch.shareCrossEngineMemory }
+      : {}),
+    ...(typeof patch.allowPeerAgentCollaboration === 'boolean'
+      ? { allowPeerAgentCollaboration: patch.allowPeerAgentCollaboration }
+      : {}),
+    ...(hasGeneralPatch ? { syncedGeneralPreferences: nextSyncedGeneral } : {})
   });
 }
 

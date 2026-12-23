@@ -155,6 +155,9 @@ export const ZH_CN_SETTINGS: MobileSettingsStrings = {
   settingsLocalAgentUnavailable: '需电脑在线',
   settingsShareCrossEngineMemory: '跨引擎共享对话记忆',
   settingsShareCrossEngineMemorySub: '切换智能体或随身直连时自动延续关键进度与近期对话',
+  settingsAllowPeerCollaboration: '允许 Agent 之间互相协作',
+  settingsAllowPeerCollaborationSub:
+    '开启后，支持协作的引擎可主动向其他同伴分派任务并回传结果',
   aboutLegalSection: '隐私与条款',
   aboutPrivacyPolicy: '《隐私政策》',
   aboutTermsOfService: '《服务条款》',

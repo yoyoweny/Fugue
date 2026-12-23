@@ -1,14 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
-  Image,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   Pressable,
   Text,
   View
 } from 'react-native';
-import { ChevronDownIcon, FileDocIcon } from '../../components/MobileIcons';
+import { ChevronDownIcon } from '../../components/MobileIcons';
 import type {
   ChatImageAttachment,
   MessageOriginEngineType,
@@ -25,7 +24,7 @@ import {
   type StudioPalette,
   type StudioTypographyScale
 } from '../../theme/monochrome-studio';
-import { triggerLightImpactHaptic, triggerSelectionHaptic } from '../../utils/native-bridge';
+import { triggerSelectionHaptic } from '../../utils/native-bridge';
 import { computeMobileHandoffDisplay } from './handoff-display';
 import { messageListStyles as styles } from './message-list-styles';
 import {
@@ -34,6 +33,7 @@ import {
   sliceVisibleMessageWindow
 } from './message-windowing';
 import { MessagePartView } from './MessagePartView';
+import { UserTurnView } from './UserTurnView';
 
 export interface MessageListProps {
   listRef: React.RefObject<FlatList<MobileChatMessage>>;
@@ -73,6 +73,8 @@ export interface MessageListProps {
   onForkFromMessage?: (message: MobileChatMessage) => void;
   onRetryWithEngine?: (message: MobileChatMessage, precedingPromptIndex: number) => void;
   onSelectVersion?: (messageId: string, versionIndex: number) => void;
+  onOpenPeerAgent?: (peerAgentId: string, projectId?: string) => void;
+  defaultExpandPeerHandoff?: boolean;
   errorNode?: React.ReactNode;
 }
 
@@ -114,6 +116,8 @@ export function MessageList({
   onForkFromMessage,
   onRetryWithEngine,
   onSelectVersion,
+  onOpenPeerAgent,
+  defaultExpandPeerHandoff = false,
   errorNode
 }: MessageListProps) {
   const lastMeasuredHeightRef = useRef(0);
@@ -189,68 +193,18 @@ export function MessageList({
     }
 
     if (item.role === 'user') {
-      const imageAttachments = item.attachments ?? [];
-      const docAttachments = item.fileAttachments ?? [];
       return (
         <View style={[styles.readingColumn, readingColOverride, { marginTop: topGap }]}>
           {renderDivider}
-          <View style={styles.userTurnRow}>
-            <View style={[styles.userBubble, { backgroundColor: palette.userBubble }]}>
-              {imageAttachments.length > 0 ? (
-                <View style={styles.userImageGrid}>
-                  {imageAttachments.map((att, imgIdx) => (
-                    <Pressable
-                      key={att.id ?? `uimg-${imgIdx}`}
-                      onPress={() => {
-                        triggerLightImpactHaptic(hapticsEnabled);
-                        onPreviewImage(att);
-                      }}
-                      accessibilityRole="imagebutton"
-                      accessibilityLabel={att.fileName ?? 'Image attachment'}
-                    >
-                      <Image
-                        source={{ uri: `data:${att.mimeType};base64,${att.dataBase64}` }}
-                        style={styles.userThumbnail}
-                        resizeMode="cover"
-                      />
-                    </Pressable>
-                  ))}
-                </View>
-              ) : null}
-
-              {docAttachments.length > 0 ? (
-                <View style={styles.userDocRow}>
-                  {docAttachments.map((doc) => (
-                    <View
-                      key={doc.id}
-                      style={[styles.userDocChip, { backgroundColor: palette.field }]}
-                    >
-                      <FileDocIcon size={13} color={palette.inkSecondary} />
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.userDocName, { color: palette.inkPrimary }]}
-                      >
-                        {doc.fileName}
-                      </Text>
-                    </View>
-                  ))}
-                </View>
-              ) : null}
-
-              {item.text ? (
-                <Text
-                  selectable
-                  style={{
-                    color: palette.inkPrimary,
-                    fontSize: typography.bodySize,
-                    lineHeight: typography.userBodyLineHeight
-                  }}
-                >
-                  {item.text}
-                </Text>
-              ) : null}
-            </View>
-          </View>
+          <UserTurnView
+            item={item}
+            palette={palette}
+            typography={typography}
+            t={t}
+            hapticsEnabled={hapticsEnabled}
+            onPreviewImage={onPreviewImage}
+            onOpenPeerAgent={onOpenPeerAgent}
+          />
         </View>
       );
     }
@@ -299,6 +253,8 @@ export function MessageList({
           onSelectVersion={
             onSelectVersion ? (vIdx) => onSelectVersion(item.id, vIdx) : undefined
           }
+          onOpenPeerAgent={onOpenPeerAgent}
+          defaultExpandPeerHandoff={defaultExpandPeerHandoff}
         />
       </View>
     );

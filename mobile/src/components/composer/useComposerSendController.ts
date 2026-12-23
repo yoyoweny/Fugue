@@ -29,11 +29,22 @@ export interface UseComposerSendControllerParams {
     outImgs: ChatImageAttachment[];
     outFiles: ChatFileAttachment[];
     outSnippets: PastedTextSnippet[];
+    outPeerIds?: string[];
   };
   onChangeDraft: (text: string) => void;
   onClearQuote?: () => void;
-  onSend: (text: string, attachments: ChatImageAttachment[], fileAttachments: ChatFileAttachment[]) => void;
-  onSteerSend?: (text: string, attachments: ChatImageAttachment[], fileAttachments: ChatFileAttachment[]) => void;
+  onSend: (
+    text: string,
+    attachments: ChatImageAttachment[],
+    fileAttachments: ChatFileAttachment[],
+    referencedPeerAgentIds?: string[]
+  ) => void;
+  onSteerSend?: (
+    text: string,
+    attachments: ChatImageAttachment[],
+    fileAttachments: ChatFileAttachment[],
+    referencedPeerAgentIds?: string[]
+  ) => void;
   onSubmitChoiceCustomAnswer?: (choice: UserChoiceRequest, customText: string) => void;
   onStop: () => void;
   onConvertQueuedToSteer: (queueId: string) => void;
@@ -65,11 +76,12 @@ export function useComposerSendController({
   const dispatchComposedPrompt = useCallback(
     (asSteer = false) => {
       triggerLightImpactHaptic(effectiveHaptics);
-      const { outImgs, outFiles, outSnippets } = consumeAttachments();
+      const { outImgs, outFiles, outSnippets, outPeerIds } = consumeAttachments();
       const assembled = assemblePromptWithSnippetsAndQuote(draftText, outSnippets, activeQuote);
+      const peerIds = outPeerIds && outPeerIds.length > 0 ? outPeerIds : undefined;
       onClearQuote?.();
-      if (asSteer && onSteerSend) onSteerSend(assembled, outImgs, outFiles);
-      else onSend(assembled, outImgs, outFiles);
+      if (asSteer && onSteerSend) onSteerSend(assembled, outImgs, outFiles, peerIds);
+      else onSend(assembled, outImgs, outFiles, peerIds);
     },
     [activeQuote, consumeAttachments, draftText, effectiveHaptics, onClearQuote, onSend, onSteerSend]
   );

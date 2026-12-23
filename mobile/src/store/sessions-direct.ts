@@ -39,6 +39,28 @@ function buildPocketSystemInstruction(
   return parts.join('\n\n');
 }
 
+function buildReferencedPeersFallbackDirective(
+  store: MobileStoreInternals,
+  referencedPeerAgentIds?: readonly string[]
+): string | undefined {
+  if (!referencedPeerAgentIds || referencedPeerAgentIds.length === 0) return undefined;
+  const lines: string[] = [];
+  for (const agentId of referencedPeerAgentIds) {
+    for (const host of store.snapshot.hostDevices) {
+      const cache = store.snapshot.hostWorkspaces[host.deviceId];
+      if (!cache) continue;
+      for (const proj of cache.projects) {
+        const match = (cache.agentsByProject[proj.projectId] ?? []).find((a) => a.agentId === agentId);
+        if (match) {
+          lines.push(`- @${match.displayName} (${match.engineType} · ${proj.name} on ${host.name}): ${match.lifecycleState}`);
+        }
+      }
+    }
+  }
+  if (lines.length === 0) return undefined;
+  return `<referenced_peer_agents_readonly>\nUser referenced peer agents (read-only context):\n${lines.join('\n')}\n</referenced_peer_agents_readonly>`;
+}
+
 export async function sendStorePocketDirectPrompt(
   store: MobileStoreInternals,
   prompt: string,
@@ -220,9 +242,18 @@ export async function sendStorePocketDirectPrompt(
     fileAttachments: m.fileAttachments
   }));
 
-  const planDirective = isPlanSlash
-    ? 'The user invoked /plan. First present a clear, structured step-by-step plan with concise trade-offs before implementation.'
-    : undefined;
+  const peerContextBlock = buildReferencedPeersFallbackDirective(
+    store,
+    options?.referencedPeerAgentIds
+  );
+  const planDirective = [
+    isPlanSlash
+      ? 'The user invoked /plan. First present a clear, structured step-by-step plan with concise trade-offs before implementation.'
+      : '',
+    peerContextBlock ?? ''
+  ]
+    .filter(Boolean)
+    .join('\n\n') || undefined;
 
   let completedNaturally = false;
 

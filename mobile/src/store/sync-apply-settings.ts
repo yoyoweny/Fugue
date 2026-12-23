@@ -111,6 +111,9 @@ export function applyProviderModelSkillMemoryPrefLwwItem(
         syncedGeneralPreferences: nextGeneral,
         ...(typeof generalPatch.shareCrossEngineMemory === 'boolean'
           ? { shareCrossEngineMemory: generalPatch.shareCrossEngineMemory }
+          : {}),
+        ...(typeof generalPatch.allowPeerAgentCollaboration === 'boolean'
+          ? { allowPeerAgentCollaboration: generalPatch.allowPeerAgentCollaboration }
           : {})
       },
       false

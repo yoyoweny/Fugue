@@ -197,6 +197,7 @@ export interface MobileStoreSnapshot {
   pushNotifications: MobileNotificationPreferences;
   anonymousDiagnosticsEnabled: boolean;
   shareCrossEngineMemory: boolean;
+  allowPeerAgentCollaboration: boolean;
   syncedGeneralPreferences: Partial<GeneralUserPreferences>;
   deletedConversationIds: string[];
 
@@ -263,6 +264,7 @@ export interface SendPromptOptions {
   fileAttachments?: readonly ChatFileAttachment[];
   reasoningEffort?: ReasoningEffortLevel;
   swarmMode?: boolean;
+  referencedPeerAgentIds?: string[];
   forceImmediate?: boolean;
   steerLive?: boolean;
 }
@@ -306,6 +308,7 @@ export interface MobilePreferencesPatch {
   pushNotifications?: Partial<MobileNotificationPreferences>;
   anonymousDiagnosticsEnabled?: boolean;
   shareCrossEngineMemory?: boolean;
+  allowPeerAgentCollaboration?: boolean;
 }
 
 export interface MobileStoreInternals {

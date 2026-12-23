@@ -219,7 +219,8 @@ export function ComposerPlusSheet({
   onCaptureCamera,
   onPickPhoto,
   onPickFile,
-  onInsertSlash
+  onInsertSlash,
+  onPickPeerAgent
 }: {
   visible: boolean;
   bottomInset: number;
@@ -230,6 +231,7 @@ export function ComposerPlusSheet({
   onPickPhoto: () => void;
   onPickFile: () => void;
   onInsertSlash: (cmd: string) => void;
+  onPickPeerAgent?: () => void;
 }) {
   return (
     <AdaptiveSheetModal
@@ -247,6 +249,7 @@ export function ComposerPlusSheet({
         onPickPhoto={onPickPhoto}
         onPickFile={onPickFile}
         onInsertSlash={onInsertSlash}
+        onPickPeerAgent={onPickPeerAgent}
       />
     </AdaptiveSheetModal>
   );
@@ -259,7 +262,8 @@ function ComposerPlusInner({
   onCaptureCamera,
   onPickPhoto,
   onPickFile,
-  onInsertSlash
+  onInsertSlash,
+  onPickPeerAgent
 }: {
   bottomInset: number;
   palette: StudioPalette;
@@ -268,6 +272,7 @@ function ComposerPlusInner({
   onPickPhoto: () => void;
   onPickFile: () => void;
   onInsertSlash: (cmd: string) => void;
+  onPickPeerAgent?: () => void;
 }) {
   const maxMult = STUDIO_METRICS.maxChromeFontMultiplier;
   const isCentered = useIsCenteredDialog();
@@ -335,6 +340,23 @@ function ComposerPlusInner({
       <View style={[styles.sheetHairline, { backgroundColor: palette.hairline }]} />
 
       <View style={styles.slashList}>
+        {onPickPeerAgent ? (
+          <HoverablePressable
+            onPress={onPickPeerAgent}
+            hoverColor={palette.elevated}
+            pressedColor={palette.elevated}
+            style={styles.slashRow}
+          >
+            <SwarmNodesIcon size={17} color={palette.accentTint} />
+            <Text
+              maxFontSizeMultiplier={maxMult}
+              style={[styles.slashRowText, { color: palette.inkPrimary }]}
+            >
+              {t.peerMentionReferenceAction}
+            </Text>
+          </HoverablePressable>
+        ) : null}
+
         <HoverablePressable
           onPress={() => onInsertSlash('/plan')}
           hoverColor={palette.elevated}

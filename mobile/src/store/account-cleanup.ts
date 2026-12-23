@@ -71,6 +71,7 @@ export function wipeStoreAccountStateInMemory(
     pendingOutboxCount: 0,
     lastSyncedAt: undefined,
     shareCrossEngineMemory: true,
+    allowPeerAgentCollaboration: true,
     syncedGeneralPreferences: {},
     hostDevices: nextHosts,
     selectedNodeId: nextSelected,

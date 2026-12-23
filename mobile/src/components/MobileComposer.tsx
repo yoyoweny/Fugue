@@ -1,3 +1,4 @@
+import type { PeerCollabCapability } from '@fugue/protocol';
 import React from 'react';
 import { Pressable, Text, View } from 'react-native';
 import type {
@@ -30,7 +31,9 @@ import { ComposerContextChip } from './composer/ComposerCapsuleParts';
 import { ComposerNoticeStrips } from './composer/ComposerNoticeStrips';
 import { ComposerSnippetQuoteStrip } from './composer/ComposerSnippetQuoteStrip';
 import { PastedSnippetPreviewModal } from './composer/PastedSnippetPreviewModal';
-import type { QuotedMessageContext } from './composer/paste-snippet-model';
+import { PeerMentionTray } from './composer/PeerMentionTray';
+import type { PastedTextSnippet, QuotedMessageContext } from './composer/paste-snippet-model';
+import type { PeerReferenceCandidate, ReferencedPeerChip } from './composer/peer-mention-model';
 import { useComposerSendController } from './composer/useComposerSendController';
 import { composerStyles as styles } from './composer/composer-styles';
 import { PhoneComposerCapsule } from './composer/PhoneComposerCapsule';
@@ -64,6 +67,10 @@ export interface MobileComposerProps {
   sendCommandSeq?: number;
   steerCommandSeq?: number;
   activeQuote?: QuotedMessageContext | null;
+  peerCandidates?: readonly PeerReferenceCandidate[];
+  activePeerCapability?: PeerCollabCapability;
+  initialPeerChips?: readonly ReferencedPeerChip[];
+  initialPastedSnippets?: readonly PastedTextSnippet[];
   onClearQuote?: () => void;
   contextPillLabel?: string;
   contextPillOnlineDot?: boolean;
@@ -78,8 +85,18 @@ export interface MobileComposerProps {
   onOpenModelSheetSegment?: (segment: 'models' | 'computers') => void;
   onSelectReasoningEffort?: (effort: ReasoningEffortLevel) => void;
   onOpenAddModel?: () => void;
-  onSend: (text: string, attachments: ChatImageAttachment[], fileAttachments: ChatFileAttachment[]) => void;
-  onSteerSend?: (text: string, attachments: ChatImageAttachment[], fileAttachments: ChatFileAttachment[]) => void;
+  onSend: (
+    text: string,
+    attachments: ChatImageAttachment[],
+    fileAttachments: ChatFileAttachment[],
+    referencedPeerAgentIds?: string[]
+  ) => void;
+  onSteerSend?: (
+    text: string,
+    attachments: ChatImageAttachment[],
+    fileAttachments: ChatFileAttachment[],
+    referencedPeerAgentIds?: string[]
+  ) => void;
   onSubmitChoiceCustomAnswer?: (choice: UserChoiceRequest, customText: string) => void;
   onStop: () => void;
   onSendQueuedNow: (queueId: string) => void;
@@ -120,6 +137,10 @@ export function MobileComposer({
   sendCommandSeq = 0,
   steerCommandSeq = 0,
   activeQuote,
+  peerCandidates = [],
+  activePeerCapability = 'bidirectional',
+  initialPeerChips,
+  initialPastedSnippets,
   onClearQuote,
   contextPillLabel,
   contextPillOnlineDot,
@@ -166,12 +187,16 @@ export function MobileComposer({
     activeSwarm,
     draftText,
     effectiveHaptics,
+    peerCandidates,
+    activePeerCapability,
+    initialPeerChips,
+    initialPastedSnippets,
     t,
     onChangeDraft
   });
 
   const hasAttachments = ui.images.length > 0 || ui.files.length > 0;
-  const hasCollapsedSnippets = ui.pastedSnippets.length > 0;
+  const hasCollapsedSnippets = ui.pastedSnippets.length > 0 || ui.peerChips.length > 0;
   const hasSendableContent =
     draftText.trim().length > 0 || hasAttachments || hasCollapsedSnippets || Boolean(activeQuote);
   const isChoiceCustomState = Boolean(pendingChoice);
@@ -213,17 +238,33 @@ export function MobileComposer({
     <ComposerSnippetQuoteStrip
       pastedSnippets={ui.pastedSnippets}
       activeQuote={activeQuote}
+      peerChips={ui.peerChips}
+      highlightedPeerId={ui.highlightedPeerId}
+      readOnlyNoticeVisible={ui.readOnlyNoticeVisible}
       palette={palette}
       t={t}
       hapticsEnabled={effectiveHaptics}
       onPressSnippet={(s) => ui.setPreviewingSnippet(s)}
       onRemoveSnippet={ui.handleRemoveSnippet}
       onClearQuote={onClearQuote}
+      onPressPeerChip={ui.handlePressPeerChip}
+      onRemovePeerChip={ui.handleRemovePeerChip}
+      onDismissReadOnlyNotice={() => ui.setReadOnlyNoticeVisible(false)}
     />
   );
 
   return (
     <View style={[styles.dockOuter, { backgroundColor: palette.canvas, paddingBottom: resolvedBottomPadding }]}>
+      <PeerMentionTray
+        visible={ui.peerTrayVisible}
+        candidates={ui.filteredPeerCandidates}
+        activeCapability={activePeerCapability}
+        palette={palette}
+        t={t}
+        hapticsEnabled={effectiveHaptics}
+        onSelectCandidate={ui.handleSelectPeerCandidate}
+        onClose={ui.handleClosePeerTray}
+      />
       <QueuedPromptStrip
         queuedPrompts={queuedPrompts}
         isPocketMode={isPocketMode}
@@ -398,6 +439,7 @@ export function MobileComposer({
         onPickPhoto={() => void ui.handlePickPhoto()}
         onPickFile={() => void ui.handlePickFile()}
         onInsertSlash={ui.handleInsertSlash}
+        onPickPeerAgent={peerCandidates.length > 0 ? ui.handleOpenPeerPickerFromPlus : undefined}
       />
     </View>
   );

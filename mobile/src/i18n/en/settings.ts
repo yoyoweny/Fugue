@@ -151,6 +151,9 @@ export const EN_US_SETTINGS: MobileSettingsStrings = {
   settingsLocalAgentUnavailable: 'Computer offline',
   settingsShareCrossEngineMemory: 'Share conversation memory across engines',
   settingsShareCrossEngineMemorySub: 'Carry key decisions and recent turns across engines and Pocket Direct',
+  settingsAllowPeerCollaboration: 'Allow peer agents to collaborate',
+  settingsAllowPeerCollaborationSub:
+    'Let collaborative engines delegate tasks and exchange results with other agents',
   aboutLegalSection: 'Legal & Privacy',
   aboutPrivacyPolicy: 'Privacy Policy',
   aboutTermsOfService: 'Terms of Service',

@@ -145,6 +145,8 @@ export interface MobileSettingsStrings {
   settingsLocalAgentUnavailable: string;
   settingsShareCrossEngineMemory: string;
   settingsShareCrossEngineMemorySub: string;
+  settingsAllowPeerCollaboration: string;
+  settingsAllowPeerCollaborationSub: string;
   aboutLegalSection: string;
   aboutPrivacyPolicy: string;
   aboutTermsOfService: string;

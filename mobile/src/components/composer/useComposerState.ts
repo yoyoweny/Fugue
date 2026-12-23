@@ -8,6 +8,7 @@ import {
   withSequence,
   withTiming
 } from 'react-native-reanimated';
+import type { PeerCollabCapability } from '@fugue/protocol';
 import type {
   ChatFileAttachment,
   ChatImageAttachment,
@@ -26,6 +27,15 @@ import {
   detectLargePasteChange,
   type PastedTextSnippet
 } from './paste-snippet-model';
+import {
+  buildPeerChipFromCandidate,
+  detectAtMentionTrigger,
+  filterPeerMentionCandidates,
+  stripTrailingMentionToken,
+  upsertPeerChipDeduplicated,
+  type PeerReferenceCandidate,
+  type ReferencedPeerChip
+} from './peer-mention-model';
 
 export interface UseComposerStateParams {
   isRunning: boolean;
@@ -34,6 +44,10 @@ export interface UseComposerStateParams {
   activeSwarm?: SwarmSessionSnapshot | null;
   draftText: string;
   effectiveHaptics: boolean;
+  peerCandidates?: readonly PeerReferenceCandidate[];
+  activePeerCapability?: PeerCollabCapability;
+  initialPeerChips?: readonly ReferencedPeerChip[];
+  initialPastedSnippets?: readonly PastedTextSnippet[];
   t: MobileStrings;
   onChangeDraft: (text: string) => void;
 }
@@ -48,14 +62,27 @@ export function useComposerState({
   activeSwarm,
   draftText,
   effectiveHaptics,
+  peerCandidates = [],
+  activePeerCapability = 'bidirectional',
+  initialPeerChips,
+  initialPastedSnippets,
   t,
   onChangeDraft
 }: UseComposerStateParams) {
   const [plusSheetOpen, setPlusSheetOpen] = useState(false);
   const [images, setImages] = useState<ChatImageAttachment[]>([]);
   const [files, setFiles] = useState<ChatFileAttachment[]>([]);
-  const [pastedSnippets, setPastedSnippets] = useState<PastedTextSnippet[]>([]);
+  const [pastedSnippets, setPastedSnippets] = useState<PastedTextSnippet[]>(() =>
+    initialPastedSnippets ? [...initialPastedSnippets] : []
+  );
   const [previewingSnippet, setPreviewingSnippet] = useState<PastedTextSnippet | null>(null);
+  const [peerChips, setPeerChips] = useState<ReferencedPeerChip[]>(() =>
+    initialPeerChips ? [...initialPeerChips] : []
+  );
+  const [manualPeerTrayOpen, setManualPeerTrayOpen] = useState(false);
+  const [dismissedAtPos, setDismissedAtPos] = useState<number | null>(null);
+  const [highlightedPeerId, setHighlightedPeerId] = useState<string | null>(null);
+  const [readOnlyNoticeVisible, setReadOnlyNoticeVisible] = useState(false);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const fallbackRunStartRef = useRef<number>(Date.now());
@@ -125,11 +152,64 @@ export function useComposerState({
     const outImgs = [...images];
     const outFiles = [...files];
     const outSnippets = [...pastedSnippets];
+    const outPeerIds = peerChips.map((c) => c.agentId);
     setImages([]);
     setFiles([]);
     setPastedSnippets([]);
+    setPeerChips([]);
     setPreviewingSnippet(null);
-    return { outImgs, outFiles, outSnippets };
+    setReadOnlyNoticeVisible(false);
+    setManualPeerTrayOpen(false);
+    return { outImgs, outFiles, outSnippets, outPeerIds };
+  };
+
+  const atMatch = useMemo(() => detectAtMentionTrigger(draftText), [draftText]);
+  const isAtTriggered = atMatch !== null && dismissedAtPos !== atMatch.triggerStart;
+  const peerTrayVisible = !isVoiceActive && (manualPeerTrayOpen || isAtTriggered);
+  const filteredPeerCandidates = useMemo(
+    () =>
+      filterPeerMentionCandidates(
+        peerCandidates,
+        isAtTriggered && atMatch ? atMatch.query : ''
+      ),
+    [atMatch, isAtTriggered, peerCandidates]
+  );
+
+  const handleSelectPeerCandidate = (candidate: PeerReferenceCandidate) => {
+    const nextChip = buildPeerChipFromCandidate(candidate, activePeerCapability);
+    const { next, duplicateId } = upsertPeerChipDeduplicated(peerChips, nextChip);
+    setPeerChips(next);
+    if (duplicateId) {
+      setHighlightedPeerId(duplicateId);
+      setTimeout(() => setHighlightedPeerId((cur) => (cur === duplicateId ? null : cur)), 180);
+    }
+    if (isAtTriggered && atMatch) {
+      onChangeDraft(stripTrailingMentionToken(draftText, atMatch.triggerStart));
+    }
+    setManualPeerTrayOpen(false);
+    setDismissedAtPos(null);
+  };
+
+  const handleRemovePeerChip = (agentId: string) => {
+    setPeerChips((prev) => prev.filter((c) => c.agentId !== agentId));
+    setReadOnlyNoticeVisible(false);
+  };
+
+  const handlePressPeerChip = (chip: ReferencedPeerChip) => {
+    if (chip.readOnly) {
+      setReadOnlyNoticeVisible((v) => !v);
+    }
+  };
+
+  const handleClosePeerTray = () => {
+    setManualPeerTrayOpen(false);
+    if (atMatch) setDismissedAtPos(atMatch.triggerStart);
+  };
+
+  const handleOpenPeerPickerFromPlus = () => {
+    triggerSelectionHaptic(effectiveHaptics);
+    setPlusSheetOpen(false);
+    setManualPeerTrayOpen(true);
   };
 
   const handleDraftTextChange = (nextText: string) => {
@@ -192,6 +272,12 @@ export function useComposerState({
     pastedSnippets,
     previewingSnippet,
     setPreviewingSnippet,
+    peerChips,
+    highlightedPeerId,
+    readOnlyNoticeVisible,
+    setReadOnlyNoticeVisible,
+    peerTrayVisible,
+    filteredPeerCandidates,
     keyboardVisible,
     nowTick,
     pulseDotStyle,
@@ -199,6 +285,11 @@ export function useComposerState({
     liveLabel,
     liveStartTs: latestRunningAssistant?.startedAt ?? latestRunningAssistant?.createdAt ?? fallbackRunStartRef.current,
     consumeAttachments,
+    handleSelectPeerCandidate,
+    handleRemovePeerChip,
+    handlePressPeerChip,
+    handleClosePeerTray,
+    handleOpenPeerPickerFromPlus,
     handleDraftTextChange,
     handleRemoveSnippet,
     handleExpandSnippetInline,

@@ -204,4 +204,19 @@ export interface MobileChatStrings {
   queueOverflowChip: (extraCount: number) => string;
   liveRelayRunningText: (deviceName: string, taskTitle: string) => string;
   liveRelayApprovalText: (deviceName: string) => string;
+
+  // Phase 2 Cross-Vendor ACP Peer Collaboration (§1.2 & §2)
+  peerMentionReferenceAction: string;
+  peerMentionReadOnlySuffix: string;
+  peerMentionReadOnlyNotice: string;
+  peerMentionStripTitle: string;
+  peerMentionEmpty: string;
+  peerHandoffDelegatedTo: (name: string, engine: string) => string;
+  peerHandoffStatusPending: string;
+  peerHandoffStatusReplied: string;
+  peerHandoffStatusFailed: string;
+  peerHandoffOpenLink: string;
+  peerHandoffSentHeading: string;
+  peerHandoffReplyHeading: string;
+  peerOriginFrom: (name: string, engine: string) => string;
 }

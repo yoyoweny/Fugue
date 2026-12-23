@@ -168,6 +168,29 @@ export function ProvidersSettingsScreen({
               thumbColor="#FFFFFF"
             />
           </View>
+          <SettingsHairline palette={palette} insetLeft={16} />
+          <View style={styles.switchRow}>
+            <View style={styles.switchTextCol}>
+              <Text
+                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                style={[styles.switchTitle, { color: palette.inkPrimary }]}
+              >
+                {t.settingsAllowPeerCollaboration}
+              </Text>
+              <Text style={[styles.switchSub, { color: palette.inkMuted }]}>
+                {t.settingsAllowPeerCollaborationSub}
+              </Text>
+            </View>
+            <Switch
+              value={snapshot.allowPeerAgentCollaboration}
+              onValueChange={(next) => {
+                triggerSelectionHaptic(snapshot.hapticsEnabled);
+                store.setPreferences({ allowPeerAgentCollaboration: next });
+              }}
+              trackColor={{ false: palette.settingsCard, true: palette.accentTint }}
+              thumbColor="#FFFFFF"
+            />
+          </View>
           {onOpenSkillsMemory ? (
             <>
               <SettingsHairline palette={palette} insetLeft={52} />

@@ -53,6 +53,10 @@ import {
   createQuotedMessageContext,
   type QuotedMessageContext
 } from './src/components/composer/paste-snippet-model';
+import {
+  collectSelectablePeerAgents,
+  resolveActiveEnginePeerCapability
+} from './src/components/composer/peer-mention-model';
 import { resolveWideComposerToolbarModel } from './src/components/composer/wide-composer-model';
 import { ModelEngineSheet } from './src/components/ModelEngineSheet';
 import { QuickProviderSheet } from './src/components/QuickProviderSheet';
@@ -199,7 +203,9 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
   const [scrollToBottomSeq, setScrollToBottomSeq] = useState(0);
   const [sendCommandSeq, setSendCommandSeq] = useState(0);
   const [steerCommandSeq, setSteerCommandSeq] = useState(0);
-  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(() =>
+    Boolean(initialScenarioUi?.openCommandPalette)
+  );
   const [activeQuote, setActiveQuote] = useState<QuotedMessageContext | null>(null);
   const [swarmSheetRequest, setSwarmSheetRequest] = useState<{
     seq: number;
@@ -846,6 +852,7 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
             onOpenQuickProvider={() => setQuickProviderOpen(true)}
             onOpenSettings={openSettings}
             onQuoteMessage={(msg) => setActiveQuote(createQuotedMessageContext(msg.id, msg.text))}
+            defaultExpandPeerHandoff={Boolean(initialScenarioUi?.defaultExpandPeerHandoff)}
           />
         </View>
 
@@ -884,6 +891,10 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
             sendCommandSeq={sendCommandSeq}
             steerCommandSeq={steerCommandSeq}
             activeQuote={activeQuote}
+            peerCandidates={collectSelectablePeerAgents(snapshot)}
+            activePeerCapability={resolveActiveEnginePeerCapability(snapshot)}
+            initialPeerChips={initialScenarioUi?.initialPeerChips}
+            initialPastedSnippets={initialScenarioUi?.initialPastedSnippets}
             onClearQuote={() => setActiveQuote(null)}
             contextPillLabel={composerContextLabel}
             contextPillOnlineDot={composerContextOnlineDot}
@@ -916,22 +927,28 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
               />
             }
             onChangeDraft={(text) => store.setDraftForActiveTarget(text)}
-            onSend={(text, attachments, fileAttachments) => {
+            onSend={(text, attachments, fileAttachments, referencedPeerAgentIds) => {
               void store
                 .sendPrompt(text, {
                   ...(attachments.length > 0 ? { attachments } : {}),
-                  ...(fileAttachments.length > 0 ? { fileAttachments } : {})
+                  ...(fileAttachments.length > 0 ? { fileAttachments } : {}),
+                  ...(referencedPeerAgentIds && referencedPeerAgentIds.length > 0
+                    ? { referencedPeerAgentIds }
+                    : {})
                 })
                 .then(() => {
                   setScrollToBottomSeq((s) => s + 1);
                 })
                 .catch(() => undefined);
             }}
-            onSteerSend={(text, attachments, fileAttachments) => {
+            onSteerSend={(text, attachments, fileAttachments, referencedPeerAgentIds) => {
               void store
                 .sendPrompt(text, {
                   ...(attachments.length > 0 ? { attachments } : {}),
                   ...(fileAttachments.length > 0 ? { fileAttachments } : {}),
+                  ...(referencedPeerAgentIds && referencedPeerAgentIds.length > 0
+                    ? { referencedPeerAgentIds }
+                    : {}),
                   steerLive: true
                 })
                 .then(() => {

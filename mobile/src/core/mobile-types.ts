@@ -177,6 +177,7 @@ export interface QueuedMobilePrompt {
   fileAttachments?: ChatFileAttachment[];
   reasoningEffort?: ReasoningEffortLevel;
   swarmMode?: boolean;
+  referencedPeerAgentIds?: string[];
   createdAt: number;
 }
 

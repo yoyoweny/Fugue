@@ -206,5 +206,20 @@ export const EN_US_CHAT: MobileChatStrings = {
   queueEditAction: 'Edit',
   queueOverflowChip: (extra) => `+${extra} queued`,
   liveRelayRunningText: (device, task) => `${device} running: ${task} · Take over`,
-  liveRelayApprovalText: (device) => `${device} awaiting approval · View`
+  liveRelayApprovalText: (device) => `${device} awaiting approval · View`,
+
+  peerMentionReferenceAction: 'Reference Peer Agent',
+  peerMentionReadOnlySuffix: 'Read-only',
+  peerMentionReadOnlyNotice:
+    'Current engine can only read peer progress; a summary is injected on send. Switch to a collaborative engine for two-way dialogue.',
+  peerMentionStripTitle: 'Reference Peer',
+  peerMentionEmpty: 'No other active agents on this computer',
+  peerHandoffDelegatedTo: (name, engine) => `→ Delegated to ${name} (${engine})`,
+  peerHandoffStatusPending: 'Working',
+  peerHandoffStatusReplied: 'Replied',
+  peerHandoffStatusFailed: 'Failed',
+  peerHandoffOpenLink: '↗ Open',
+  peerHandoffSentHeading: 'Sent',
+  peerHandoffReplyHeading: 'Reply',
+  peerOriginFrom: (name, engine) => `← From ${name} (${engine})`
 };

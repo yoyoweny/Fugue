@@ -9,7 +9,17 @@ import {
   detectLargePasteChange,
   shouldCollapsePastedText
 } from '../components/composer/paste-snippet-model';
+import {
+  collectSelectablePeerAgents,
+  detectAtMentionTrigger,
+  filterPeerMentionCandidates,
+  findPeerAgentLocation,
+  resolveActiveEnginePeerCapability,
+  stripTrailingMentionToken,
+  upsertPeerChipDeduplicated
+} from '../components/composer/peer-mention-model';
 import { selectCrossDeviceLiveRelayItem } from '../components/left-drawer/live-relay-model';
+import { applySnapshotScenarioToStore, resolveSnapshotScenario } from './snapshot-scenarios';
 import { dispatchHardwareShortcutAction } from '../hooks/hardware-shortcut-model';
 import { sliceVisibleMessageWindow } from '../screens/chat/message-windowing';
 import { selectLruEvictedConversationIds } from '../store/document-lru';
@@ -463,5 +473,150 @@ describe('v0.9.0 Quiet Power Mobile Deliverables (Module A & Module B)', () => {
 
     const suppressed = selectCrossDeviceLiveRelayItem(store.getSnapshot(), { [item!.key]: true });
     expect(suppressed).toBeNull();
+  });
+
+  it('Phase 2 Collab (1/2): @peer mention detection, dedup, context_only fallback, and referencedPeerAgentIds RPC passthrough', async () => {
+    const store = new MobileStore({ deviceId: 'mob-collab' });
+    const cache = createEmptyHostCache('lan_collab');
+    cache.projects = [{ projectId: 'p1', name: 'Repo', workspaceRoot: '/ws', createdAt: 1 }];
+    cache.agentsByProject = {
+      p1: [
+        {
+          agentId: 'agt-claude',
+          projectId: 'p1',
+          displayName: 'Architect',
+          engineType: 'acp:claude-code',
+          peerCollabCapability: 'bidirectional',
+          modelId: 'claude-sonnet',
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WAITING',
+          createdAt: 1
+        },
+        {
+          agentId: 'agt-codex',
+          projectId: 'p1',
+          displayName: 'Codex',
+          engineType: 'acp:codex',
+          peerCollabCapability: 'bidirectional',
+          modelId: 'gpt-5-codex',
+          isolationMode: 'shared_tree',
+          lifecycleState: 'WORKING',
+          createdAt: 2
+        }
+      ]
+    };
+    cache.selectedProjectId = 'p1';
+    cache.selectedAgentId = 'agt-claude';
+    store.updateSnapshot({
+      selectedNodeId: 'lan_collab',
+      hostDevices: [{ deviceId: 'lan_collab', name: 'Mac', platform: 'macos', isHostNode: true, online: true, lastSeenAt: 1, activeRunCount: 1, engines: [] }],
+      lanHosts: [{ deviceId: 'lan_collab', name: 'Mac', platform: 'macos', host: '127.0.0.1', port: 4321, token: 'tok', online: true, lastSeenAt: 1, activeRunCount: 1, engines: [] }],
+      hostWorkspaces: { lan_collab: cache }
+    }, false);
+
+    expect(resolveActiveEnginePeerCapability(store.getSnapshot())).toBe('bidirectional');
+    const cands = collectSelectablePeerAgents(store.getSnapshot());
+    expect(cands.map((c) => c.agentId)).toEqual(['agt-codex']);
+
+    const trigger = detectAtMentionTrigger('Please ask @cod');
+    expect(trigger).toEqual({ query: 'cod', triggerStart: 11 });
+    expect(filterPeerMentionCandidates(cands, trigger!.query)).toHaveLength(1);
+    expect(stripTrailingMentionToken('Please ask @cod', trigger!.triggerStart)).toBe('Please ask');
+
+    const chip = {
+      agentId: 'agt-codex',
+      displayName: 'Codex',
+      engineType: 'acp:codex' as const,
+      projectId: 'p1',
+      projectName: 'Repo',
+      readOnly: false
+    };
+    const ins1 = upsertPeerChipDeduplicated([], chip);
+    expect(ins1.duplicateId).toBeNull();
+    const ins2 = upsertPeerChipDeduplicated(ins1.next, chip);
+    expect(ins2.duplicateId).toBe('agt-codex');
+    expect(ins2.next).toHaveLength(1);
+
+    // Turning off allowPeerAgentCollaboration degrades active capability cleanly to context_only
+    store.setPreferences({ allowPeerAgentCollaboration: false });
+    expect(store.getSnapshot().allowPeerAgentCollaboration).toBe(false);
+    expect(store.getSnapshot().syncedGeneralPreferences.allowPeerAgentCollaboration).toBe(false);
+    expect(resolveActiveEnginePeerCapability(store.getSnapshot())).toBe('context_only');
+
+    // Spy on LAN sendPrompt to verify referencedPeerAgentIds forwards cleanly
+    const rpcSpy = vi.spyOn(store.getLanClient(), 'sendPrompt').mockResolvedValue({
+      projectId: 'p1',
+      agentId: 'agt-claude',
+      runId: 'run-ref',
+      accepted: true,
+      queued: false
+    });
+    await store.sendPrompt('Check auth tests', { referencedPeerAgentIds: ['agt-codex'] });
+    expect(rpcSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ host: '127.0.0.1' }),
+      expect.objectContaining({ referencedPeerAgentIds: ['agt-codex'] })
+    );
+
+    // Event ingestion preserves peerOrigin & peerHandoff metadata
+    store.ingestRemoteEvent('lan_collab', {
+      projectId: 'p1',
+      agentId: 'agt-claude',
+      runId: 'r-peer',
+      seq: 1,
+      timestamp: 500,
+      payload: {
+        type: 'message.user',
+        turn: 1,
+        messageId: 'm-origin',
+        text: 'From peer request',
+        peerOrigin: {
+          senderAgentId: 'agt-codex',
+          senderDisplayName: 'Codex',
+          senderEngineType: 'acp:codex',
+          senderProjectId: 'p1'
+        }
+      }
+    });
+    store.ingestRemoteEvent('lan_collab', {
+      projectId: 'p1',
+      agentId: 'agt-claude',
+      runId: 'r-peer',
+      seq: 2,
+      timestamp: 600,
+      payload: {
+        type: 'tool.started',
+        callId: 'call-peer',
+        toolName: 'send_to_peer_agent',
+        args: { message: 'Run smoke tests' },
+        peerHandoff: {
+          direction: 'outgoing',
+          peerAgentId: 'agt-codex',
+          peerDisplayName: 'Codex',
+          peerEngineType: 'acp:codex',
+          status: 'pending'
+        }
+      }
+    });
+    const msgs = store.getSnapshot().hostWorkspaces.lan_collab?.messagesByAgent['agt-claude'] ?? [];
+    expect(msgs.find((m) => m.id === 'm-origin')?.peerOrigin?.senderAgentId).toBe('agt-codex');
+    expect(msgs.find((m) => m.toolSteps?.some((s) => s.peerHandoff?.peerAgentId === 'agt-codex'))).toBeDefined();
+    expect(findPeerAgentLocation(store.getSnapshot(), 'agt-codex')?.type).toBe('host_agent');
+  });
+
+  it('Phase 2 Collab (3): seeds quiet_power_collab and command_palette Stage 3 snapshot scenarios', () => {
+    expect(resolveSnapshotScenario({ EXPO_PUBLIC_FUGUE_SNAPSHOT_SCENARIO: 'quiet_power_collab' })).toBe('quiet_power_collab');
+    expect(resolveSnapshotScenario({ EXPO_PUBLIC_FUGUE_SNAPSHOT_SCENARIO: 'command_palette' })).toBe('command_palette');
+
+    const collabStore = new MobileStore({ deviceId: 'mob-snap-1' });
+    const collabUi = applySnapshotScenarioToStore(collabStore, 'quiet_power_collab');
+    expect(collabUi.defaultExpandPeerHandoff).toBe(true);
+    expect(collabUi.initialPeerChips).toHaveLength(2);
+    expect(collabUi.initialPeerChips?.[1]?.readOnly).toBe(true);
+    expect(collabUi.initialPastedSnippets?.[0]?.lineCount).toBe(42);
+    expect(selectCrossDeviceLiveRelayItem(collabStore.getSnapshot())?.kind).toBe('running');
+
+    const cmdStore = new MobileStore({ deviceId: 'mob-snap-2' });
+    const cmdUi = applySnapshotScenarioToStore(cmdStore, 'command_palette');
+    expect(cmdUi.openCommandPalette).toBe(true);
   });
 });

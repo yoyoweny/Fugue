@@ -3,35 +3,137 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import type { MobileStrings } from '../../i18n/mobile-i18n';
 import { STUDIO_METRICS, STUDIO_SPACING, type StudioPalette } from '../../theme/monochrome-studio';
 import { triggerSelectionHaptic } from '../../utils/native-bridge';
-import { CloseIcon, FileDocIcon } from '../MobileIcons';
+import { CloseIcon, EngineBrandIcon, FileDocIcon } from '../MobileIcons';
 import type { PastedTextSnippet, QuotedMessageContext } from './paste-snippet-model';
+import type { ReferencedPeerChip } from './peer-mention-model';
 
 export interface ComposerSnippetQuoteStripProps {
   pastedSnippets: readonly PastedTextSnippet[];
   activeQuote?: QuotedMessageContext | null;
+  peerChips?: readonly ReferencedPeerChip[];
+  highlightedPeerId?: string | null;
+  readOnlyNoticeVisible?: boolean;
   palette: StudioPalette;
   t: MobileStrings;
   hapticsEnabled: boolean;
   onPressSnippet: (snippet: PastedTextSnippet) => void;
   onRemoveSnippet: (snippetId: string) => void;
   onClearQuote?: () => void;
+  onPressPeerChip?: (chip: ReferencedPeerChip) => void;
+  onRemovePeerChip?: (agentId: string) => void;
+  onDismissReadOnlyNotice?: () => void;
 }
 
 export function ComposerSnippetQuoteStrip({
   pastedSnippets,
   activeQuote,
+  peerChips = [],
+  highlightedPeerId,
+  readOnlyNoticeVisible = false,
   palette,
   t,
   hapticsEnabled,
   onPressSnippet,
   onRemoveSnippet,
-  onClearQuote
+  onClearQuote,
+  onPressPeerChip,
+  onRemovePeerChip,
+  onDismissReadOnlyNotice
 }: ComposerSnippetQuoteStripProps) {
-  if (pastedSnippets.length === 0 && !activeQuote) return null;
+  if (pastedSnippets.length === 0 && !activeQuote && peerChips.length === 0) return null;
   const maxMult = STUDIO_METRICS.maxChromeFontMultiplier;
 
   return (
     <View style={styles.wrap}>
+      {peerChips.length > 0 ? (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={styles.snippetRow}
+        >
+          {peerChips.map((chip) => {
+            const isHighlighted = highlightedPeerId === chip.agentId;
+            return (
+              <View
+                key={chip.agentId}
+                style={[
+                  styles.peerChip,
+                  {
+                    backgroundColor: chip.readOnly ? palette.field : palette.accentSoft,
+                    borderColor: isHighlighted
+                      ? palette.accentTint
+                      : chip.readOnly
+                        ? palette.hairline
+                        : palette.accentTint
+                  }
+                ]}
+              >
+                <Pressable
+                  onPress={() => {
+                    triggerSelectionHaptic(hapticsEnabled);
+                    onPressPeerChip?.(chip);
+                  }}
+                  hitSlop={4}
+                  accessibilityRole="button"
+                  style={styles.snippetMainBtn}
+                >
+                  <EngineBrandIcon
+                    engineType={chip.engineType}
+                    size={13}
+                    color={chip.readOnly ? palette.inkSecondary : palette.accentTint}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    maxFontSizeMultiplier={maxMult}
+                    style={[
+                      styles.snippetText,
+                      { color: chip.readOnly ? palette.inkPrimary : palette.accentTint }
+                    ]}
+                  >
+                    @{chip.displayName}
+                  </Text>
+                  {chip.readOnly ? (
+                    <Text
+                      numberOfLines={1}
+                      maxFontSizeMultiplier={maxMult}
+                      style={[styles.readOnlySuffix, { color: palette.inkMuted }]}
+                    >
+                      {t.peerMentionReadOnlySuffix}
+                    </Text>
+                  ) : null}
+                </Pressable>
+                {onRemovePeerChip ? (
+                  <Pressable
+                    onPress={() => {
+                      triggerSelectionHaptic(hapticsEnabled);
+                      onRemovePeerChip(chip.agentId);
+                    }}
+                    hitSlop={6}
+                    accessibilityRole="button"
+                  >
+                    <CloseIcon size={12} color={palette.inkMuted} />
+                  </Pressable>
+                ) : null}
+              </View>
+            );
+          })}
+        </ScrollView>
+      ) : null}
+
+      {readOnlyNoticeVisible ? (
+        <Pressable
+          onPress={() => {
+            triggerSelectionHaptic(hapticsEnabled);
+            onDismissReadOnlyNotice?.();
+          }}
+          style={[styles.readOnlyNotice, { backgroundColor: palette.field, borderColor: palette.hairline }]}
+        >
+          <Text maxFontSizeMultiplier={maxMult} style={[styles.readOnlyNoticeText, { color: palette.inkSecondary }]}>
+            {t.peerMentionReadOnlyNotice}
+          </Text>
+        </Pressable>
+      ) : null}
       {activeQuote ? (
         <View
           style={[
@@ -168,5 +270,29 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '500',
     flexShrink: 1
+  },
+  peerChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: 28,
+    borderRadius: 999,
+    borderWidth: STUDIO_METRICS.hairlineWidth,
+    paddingHorizontal: STUDIO_SPACING.sm + 2,
+    gap: 6,
+    maxWidth: 260
+  },
+  readOnlySuffix: {
+    fontSize: 10.5,
+    fontWeight: '500'
+  },
+  readOnlyNotice: {
+    borderRadius: 8,
+    borderWidth: STUDIO_METRICS.hairlineWidth,
+    paddingHorizontal: STUDIO_SPACING.sm,
+    paddingVertical: 6
+  },
+  readOnlyNoticeText: {
+    fontSize: 11.5,
+    lineHeight: 16
   }
 });

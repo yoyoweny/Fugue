@@ -10,6 +10,7 @@ import {
   type MobileStore,
   type MobileStoreSnapshot
 } from '../core';
+import { findPeerAgentLocation } from '../components/composer/peer-mention-model';
 import type { MobileStrings, ResolvedMobileLocale } from '../i18n/mobile-i18n';
 import {
   STUDIO_METRICS,
@@ -59,6 +60,7 @@ export interface MobileChatScreenProps {
   onOpenSettings: (route?: SettingsRouteId, providerSlot?: DirectVendorSlotId) => void;
   onOpenQuickProvider?: () => void;
   onQuoteMessage?: (message: MobileChatMessage) => void;
+  defaultExpandPeerHandoff?: boolean;
 }
 
 /**
@@ -82,7 +84,8 @@ export function MobileChatScreen({
   onOpenModelSheet,
   onOpenSettings,
   onOpenQuickProvider,
-  onQuoteMessage
+  onQuoteMessage,
+  defaultExpandPeerHandoff = false
 }: MobileChatScreenProps) {
   const [retryTargetMessage, setRetryTargetMessage] = useState<MobileChatMessage | null>(null);
   const ctrl = useChatStageController({
@@ -305,6 +308,17 @@ export function MobileChatScreen({
           onSelectVersion={(messageId, versionIndex) => {
             store.selectAssistantMessageVersion(messageId, versionIndex);
           }}
+          onOpenPeerAgent={(peerAgentId, projectId) => {
+            triggerLightImpactHaptic(snapshot.hapticsEnabled);
+            const loc = findPeerAgentLocation(snapshot, peerAgentId, projectId);
+            if (!loc) return;
+            if (loc.type === 'host_agent') {
+              void store.selectRemoteAgent(loc.deviceId, loc.projectId, loc.agentId).catch(() => undefined);
+            } else {
+              store.selectStandaloneSession(loc.sessionId);
+            }
+          }}
+          defaultExpandPeerHandoff={defaultExpandPeerHandoff}
           errorNode={errorNode}
         />
       )}

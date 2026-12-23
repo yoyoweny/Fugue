@@ -67,10 +67,16 @@ function applyMetaAndSecretsToPatch(
     if (meta.pushNotifications) patch.pushNotifications = meta.pushNotifications;
     if (typeof meta.anonymousDiagnosticsEnabled === 'boolean') patch.anonymousDiagnosticsEnabled = meta.anonymousDiagnosticsEnabled;
     if (typeof meta.shareCrossEngineMemory === 'boolean') patch.shareCrossEngineMemory = meta.shareCrossEngineMemory;
+    if (typeof meta.allowPeerAgentCollaboration === 'boolean') {
+      patch.allowPeerAgentCollaboration = meta.allowPeerAgentCollaboration;
+    }
     if (meta.syncedGeneralPreferences && typeof meta.syncedGeneralPreferences === 'object') {
       patch.syncedGeneralPreferences = meta.syncedGeneralPreferences;
       if (typeof meta.syncedGeneralPreferences.shareCrossEngineMemory === 'boolean') {
         patch.shareCrossEngineMemory = meta.syncedGeneralPreferences.shareCrossEngineMemory;
+      }
+      if (typeof meta.syncedGeneralPreferences.allowPeerAgentCollaboration === 'boolean') {
+        patch.allowPeerAgentCollaboration = meta.syncedGeneralPreferences.allowPeerAgentCollaboration;
       }
     }
     if (meta.serverUrl) {
