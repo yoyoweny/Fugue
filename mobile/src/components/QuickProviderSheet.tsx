@@ -1,15 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import {
   Keyboard,
-  KeyboardAvoidingView,
   Platform,
-  Pressable,
   StyleSheet,
   Text,
   View
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { AndroidSafeModal } from './AndroidSafeModal';
+import { AdaptiveSheetModal, useIsCenteredDialog } from './AdaptiveSheetModal';
+import { HoverablePressable } from './HoverablePressable';
 import type {
   DirectVendorSlotId,
   MobileStore,
@@ -48,7 +47,7 @@ export interface QuickProviderSheetProps {
   onConfigured?: () => void;
 }
 
-export function QuickProviderSheet({
+function QuickProviderInner({
   visible,
   store,
   snapshot,
@@ -56,21 +55,29 @@ export function QuickProviderSheet({
   t,
   locale,
   onClose,
-  onConfigured
-}: QuickProviderSheetProps) {
+  onConfigured,
+  verifying,
+  setVerifying,
+  onDismissSheet
+}: QuickProviderSheetProps & {
+  verifying: boolean;
+  setVerifying: (v: boolean) => void;
+  onDismissSheet: () => void;
+}) {
   const insets = useSafeAreaInsets();
+  const isCentered = useIsCenteredDialog();
   const [selectedSlot, setSelectedSlot] =
     useState<DirectVendorSlotId>('deepseek');
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [baseUrlInput, setBaseUrlInput] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
-  const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
 
   useEffect(() => {
     if (!visible) {
       setKeyboardVisible(false);
+      setVerifyError(null);
       return;
     }
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
@@ -183,103 +190,98 @@ export function QuickProviderSheet({
   };
 
   return (
-    <AndroidSafeModal
-      visible={visible}
-      transparent
-      statusBarTranslucent={true}
-      animationType="slide"
-      onRequestClose={handleClose}
+    <View
+      style={[
+        styles.quickInner,
+        {
+          paddingTop: isCentered ? STUDIO_SPACING.xl : STUDIO_SPACING.sm,
+          paddingBottom: keyboardVisible
+            ? STUDIO_SPACING.lg
+            : isCentered
+              ? STUDIO_SPACING.xxl
+              : Math.max(STUDIO_SPACING.xxl, insets.bottom + STUDIO_SPACING.lg)
+        }
+      ]}
     >
-      <KeyboardAvoidingView style={styles.sheetModalRoot} behavior="padding">
-        <Pressable
-          style={[styles.sheetScrim, { backgroundColor: palette.scrim }]}
-          onPress={handleClose}
-        />
-        <View
-          style={[
-            styles.quickSheet,
-            {
-              backgroundColor: palette.rail,
-              borderTopColor: palette.hairline,
-              paddingBottom: keyboardVisible
-                ? STUDIO_SPACING.lg
-                : Math.max(STUDIO_SPACING.xxl, insets.bottom + STUDIO_SPACING.lg)
-            }
-          ]}
+      <View style={styles.sheetHeaderRow}>
+        <Text
+          maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+          style={[styles.sheetTitle, { color: palette.inkPrimary }]}
         >
-          <View style={styles.handleRow}>
-            <View
-              style={[
-                styles.dragHandle,
-                { backgroundColor: palette.hairlineStrong }
-              ]}
-            />
-          </View>
+          {t.quickProviderSheetTitle}
+        </Text>
+        <HoverablePressable
+          onPress={onDismissSheet}
+          hitSlop={6}
+          hoverColor={palette.pressed}
+          pressedColor={palette.pressed}
+          accessibilityRole="button"
+          accessibilityLabel={t.close}
+          style={styles.sheetCloseBtn}
+        >
+          <CloseIcon size={18} color={palette.inkSecondary} />
+        </HoverablePressable>
+      </View>
 
-          <View style={styles.sheetHeaderRow}>
-            <Text
-              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-              style={[styles.sheetTitle, { color: palette.inkPrimary }]}
-            >
-              {t.quickProviderSheetTitle}
-            </Text>
-            <Pressable
-              onPress={handleClose}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel={t.close}
-              style={styles.sheetCloseBtn}
-            >
-              <CloseIcon size={18} color={palette.inkSecondary} />
-            </Pressable>
-          </View>
+      <QuickProviderForm
+        vendorOptions={vendorOptions}
+        selectedSlot={selectedSlot}
+        apiKeyInput={apiKeyInput}
+        baseUrlInput={baseUrlInput}
+        showApiKey={showApiKey}
+        verifying={verifying}
+        verifyError={verifyError}
+        palette={palette}
+        t={t}
+        onSelectSlot={(slotId) => {
+          triggerSelectionHaptic(snapshot.hapticsEnabled);
+          setSelectedSlot(slotId);
+          setVerifyError(null);
+        }}
+        onChangeApiKey={(val) => {
+          setApiKeyInput(val);
+          if (verifyError) setVerifyError(null);
+        }}
+        onChangeBaseUrl={setBaseUrlInput}
+        onToggleShowKey={() => {
+          triggerSelectionHaptic(snapshot.hapticsEnabled);
+          setShowApiKey((v) => !v);
+        }}
+        onPasteKey={() => void handlePasteKey()}
+        onSubmit={() => void handleVerifyAndStart()}
+      />
+    </View>
+  );
+}
 
-          <QuickProviderForm
-            vendorOptions={vendorOptions}
-            selectedSlot={selectedSlot}
-            apiKeyInput={apiKeyInput}
-            baseUrlInput={baseUrlInput}
-            showApiKey={showApiKey}
-            verifying={verifying}
-            verifyError={verifyError}
-            palette={palette}
-            t={t}
-            onSelectSlot={(slotId) => {
-              triggerSelectionHaptic(snapshot.hapticsEnabled);
-              setSelectedSlot(slotId);
-              setVerifyError(null);
-            }}
-            onChangeApiKey={(val) => {
-              setApiKeyInput(val);
-              if (verifyError) setVerifyError(null);
-            }}
-            onChangeBaseUrl={setBaseUrlInput}
-            onToggleShowKey={() => {
-              triggerSelectionHaptic(snapshot.hapticsEnabled);
-              setShowApiKey((v) => !v);
-            }}
-            onPasteKey={() => void handlePasteKey()}
-            onSubmit={() => void handleVerifyAndStart()}
-          />
-        </View>
-      </KeyboardAvoidingView>
-    </AndroidSafeModal>
+export function QuickProviderSheet(props: QuickProviderSheetProps) {
+  const [verifying, setVerifying] = useState(false);
+  const handleClose = () => {
+    if (verifying) return;
+    props.onClose();
+  };
+  return (
+    <AdaptiveSheetModal
+      visible={props.visible}
+      onClose={handleClose}
+      palette={props.palette}
+      dialogKind="provider"
+    >
+      <QuickProviderInner
+        {...props}
+        verifying={verifying}
+        setVerifying={setVerifying}
+        onDismissSheet={handleClose}
+      />
+    </AdaptiveSheetModal>
   );
 }
 
 const styles = StyleSheet.create({
-  sheetModalRoot: { flex: 1, justifyContent: 'flex-end' },
-  sheetScrim: { ...StyleSheet.absoluteFillObject },
-  quickSheet: {
-    borderTopLeftRadius: STUDIO_METRICS.radiusLg,
-    borderTopRightRadius: STUDIO_METRICS.radiusLg,
-    borderTopWidth: STUDIO_METRICS.hairlineWidth,
+  quickInner: {
     paddingHorizontal: STUDIO_SPACING.xxl,
-    paddingTop: STUDIO_SPACING.md,
     gap: STUDIO_SPACING.xl
   },
-  handleRow: { alignItems: 'center', paddingVertical: STUDIO_SPACING.xs },
-  dragHandle: { width: 36, height: 4, borderRadius: 2 },
   sheetHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',

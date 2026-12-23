@@ -105,7 +105,7 @@ export function renderInlineSpanNodes(
               }
             ]}
           >
-            {` ${span.text} `}
+            {`\u00A0${span.text}\u00A0`}
           </Text>
         );
 
@@ -145,7 +145,7 @@ export function renderInlineSpanNodes(
               }
             ]}
           >
-            {` ${span.text || prettifyLatexMath(span.expression)} `}
+            {`\u00A0${span.text || prettifyLatexMath(span.expression)}\u00A0`}
           </Text>
         );
       }

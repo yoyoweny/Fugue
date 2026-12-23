@@ -160,4 +160,21 @@ export interface MobileChatStrings {
   agentReadyLabel: string;
   agentSubmodelHeading: string;
   agentThinkingDepthHeading: string;
+
+  // v0.8.5 Adaptive Desktop Workbench & Wide Composer
+  workbenchChangesTab: string;
+  workbenchCanvasTab: string;
+  workbenchActivityTab: string;
+  workbenchToggleLabel: string;
+  workbenchLeftSidebarToggleLabel: string;
+  workbenchEmptyChangesTitle: string;
+  workbenchEmptyChangesBody: string;
+  workbenchEmptyCanvasTitle: string;
+  workbenchEmptyCanvasBody: string;
+  workbenchEmptyActivityTitle: string;
+  workbenchEmptyActivityBody: string;
+  workbenchPlanSectionTitle: string;
+  workbenchToolsSectionTitle: string;
+  workbenchSendShortcutHint: string;
+  workbenchReasoningLabel: string;
 }

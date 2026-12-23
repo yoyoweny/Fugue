@@ -43,6 +43,8 @@ export interface MessageListProps {
   liveNowMs: number;
   frozenThinkingMsMap: Readonly<Record<string, number>>;
   showScrollToBottomPill: boolean;
+  readingMaxWidth?: number;
+  stageHorizontalPadding?: number;
   palette: StudioPalette;
   typography: StudioTypographyScale;
   t: MobileStrings;
@@ -78,6 +80,8 @@ export function MessageList({
   liveNowMs,
   frozenThinkingMsMap,
   showScrollToBottomPill,
+  readingMaxWidth = STUDIO_METRICS.maxReadingWidth,
+  stageHorizontalPadding = STUDIO_SPACING.xl,
   palette,
   typography,
   t,
@@ -137,9 +141,14 @@ export function MessageList({
       </View>
     ) : null;
 
+    const readingColOverride = {
+      maxWidth: readingMaxWidth,
+      paddingHorizontal: stageHorizontalPadding
+    };
+
     if (item.role === 'system') {
       return (
-        <View style={[styles.readingColumn, { marginTop: topGap }]}>
+        <View style={[styles.readingColumn, readingColOverride, { marginTop: topGap }]}>
           <View style={styles.systemRow}>
             <Text style={[styles.systemText, { color: palette.inkMuted }]}>{item.text}</Text>
           </View>
@@ -151,7 +160,7 @@ export function MessageList({
       const imageAttachments = item.attachments ?? [];
       const docAttachments = item.fileAttachments ?? [];
       return (
-        <View style={[styles.readingColumn, { marginTop: topGap }]}>
+        <View style={[styles.readingColumn, readingColOverride, { marginTop: topGap }]}>
           {renderDivider}
           <View style={styles.userTurnRow}>
             <View style={[styles.userBubble, { backgroundColor: palette.userBubble }]}>
@@ -223,7 +232,7 @@ export function MessageList({
       activeSwarm.workers.length > 0;
 
     return (
-      <View style={[styles.readingColumn, { marginTop: topGap }]}>
+      <View style={[styles.readingColumn, readingColOverride, { marginTop: topGap }]}>
         {renderDivider}
         <MessagePartView
           item={item}
@@ -285,7 +294,13 @@ export function MessageList({
         }}
         ListFooterComponent={
           isOtherDeviceGenerating || errorNode ? (
-            <View style={[styles.readingColumn, styles.footerAuxCol]}>
+            <View
+              style={[
+                styles.readingColumn,
+                { maxWidth: readingMaxWidth, paddingHorizontal: stageHorizontalPadding },
+                styles.footerAuxCol
+              ]}
+            >
               {isOtherDeviceGenerating ? (
                 <View style={styles.remoteGenRow}>
                   <View

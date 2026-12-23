@@ -1,13 +1,14 @@
 import React from 'react';
 import {
-  KeyboardAvoidingView,
   Pressable,
   ScrollView,
   Text,
   View
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { AndroidSafeModal } from './AndroidSafeModal';
+import { AdaptiveSheetModal, useIsCenteredDialog } from './AdaptiveSheetModal';
+import { HoverablePressable } from './HoverablePressable';
+import type { ContextSegmentId } from './model-engine/model-engine-styles';
 import type {
   DirectVendorSlotId,
   MobileStore,
@@ -28,6 +29,7 @@ import { useModelEngineController } from './model-engine/useModelEngineControlle
 
 export interface ModelEngineSheetProps {
   visible: boolean;
+  initialSegment?: ContextSegmentId;
   store: MobileStore;
   snapshot: MobileStoreSnapshot;
   palette: StudioPalette;
@@ -40,11 +42,9 @@ export interface ModelEngineSheetProps {
   onOpenSwitchHost?: () => void;
 }
 
-/**
- * Bottom-sheet unified switcher for direct API models, desktop ACP engines, and paired hosts.
- */
-export function ModelEngineSheet({
+function ModelEngineInner({
   visible,
+  initialSegment = 'models',
   store,
   snapshot,
   palette,
@@ -57,8 +57,10 @@ export function ModelEngineSheet({
   onOpenSwitchHost
 }: ModelEngineSheetProps) {
   const insets = useSafeAreaInsets();
+  const isCentered = useIsCenteredDialog();
   const ctrl = useModelEngineController({
     visible,
+    initialSegment,
     store,
     snapshot,
     t,
@@ -69,58 +71,40 @@ export function ModelEngineSheet({
   });
 
   return (
-    <AndroidSafeModal
-      visible={visible}
-      transparent
-      statusBarTranslucent={true}
-      animationType="slide"
-      onRequestClose={onClose}
+    <View
+      style={{
+        flexShrink: 1,
+        paddingTop: isCentered ? STUDIO_SPACING.lg : STUDIO_SPACING.xs,
+        paddingBottom: ctrl.keyboardVisible
+          ? STUDIO_SPACING.lg
+          : isCentered
+            ? STUDIO_SPACING.lg
+            : Math.max(STUDIO_SPACING.xl, insets.bottom + STUDIO_SPACING.md)
+      }}
     >
-      <KeyboardAvoidingView style={styles.modalRoot} behavior="padding">
-        <Pressable
-          style={[styles.scrim, { backgroundColor: palette.scrim }]}
-          onPress={onClose}
-        />
-
-        <View
-          style={[
-            styles.sheet,
-            {
-              backgroundColor: palette.rail,
-              borderTopColor: palette.specularTopEdge,
-              paddingBottom: ctrl.keyboardVisible
-                ? STUDIO_SPACING.lg
-                : Math.max(STUDIO_SPACING.xl, insets.bottom + STUDIO_SPACING.md)
-            }
-          ]}
+      <View style={styles.headerRow}>
+        <Text
+          maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+          style={[styles.sheetTitle, { color: palette.inkPrimary }]}
         >
-          <View style={styles.handleRow}>
-            <View
-              style={[styles.dragHandle, { backgroundColor: palette.hairlineStrong }]}
-            />
-          </View>
-
-          <View style={styles.headerRow}>
-            <Text
-              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-              style={[styles.sheetTitle, { color: palette.inkPrimary }]}
-            >
-              {ctrl.activeSegment === 'computers'
-                ? t.switchHostSheetTitle
-                : ctrl.isPocket
-                  ? t.modelEngineTitleDirect
-                  : t.modelEngineTitleHost}
-            </Text>
-            <Pressable
-              onPress={onClose}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel={t.close}
-              style={styles.closeBtn}
-            >
-              <CloseIcon size={18} color={palette.inkSecondary} />
-            </Pressable>
-          </View>
+          {ctrl.activeSegment === 'computers'
+            ? t.switchHostSheetTitle
+            : ctrl.isPocket
+              ? t.modelEngineTitleDirect
+              : t.modelEngineTitleHost}
+        </Text>
+        <HoverablePressable
+          onPress={onClose}
+          hitSlop={8}
+          hoverColor={palette.pressed}
+          pressedColor={palette.pressed}
+          accessibilityRole="button"
+          accessibilityLabel={t.close}
+          style={styles.closeBtn}
+        >
+          <CloseIcon size={18} color={palette.inkSecondary} />
+        </HoverablePressable>
+      </View>
 
           <View style={styles.topSegmentWrap}>
             <View
@@ -237,8 +221,22 @@ export function ModelEngineSheet({
               />
             )}
           </ScrollView>
-        </View>
-      </KeyboardAvoidingView>
-    </AndroidSafeModal>
+    </View>
+  );
+}
+
+/**
+ * Adaptive unified switcher for direct API models, desktop ACP engines, and paired hosts.
+ */
+export function ModelEngineSheet(props: ModelEngineSheetProps) {
+  return (
+    <AdaptiveSheetModal
+      visible={props.visible}
+      onClose={props.onClose}
+      palette={props.palette}
+      dialogKind="engine"
+    >
+      <ModelEngineInner {...props} />
+    </AdaptiveSheetModal>
   );
 }

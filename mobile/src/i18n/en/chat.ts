@@ -164,5 +164,21 @@ export const EN_US_CHAT: MobileChatStrings = {
   agentGoLoginHint: (agentName) => `Sign in to ${agentName} on your computer to activate`,
   agentReadyLabel: 'Ready',
   agentSubmodelHeading: 'Models',
-  agentThinkingDepthHeading: 'Thinking'
+  agentThinkingDepthHeading: 'Thinking',
+
+  workbenchChangesTab: 'Changes',
+  workbenchCanvasTab: 'Canvas',
+  workbenchActivityTab: 'Activity',
+  workbenchToggleLabel: 'Toggle workbench panel',
+  workbenchLeftSidebarToggleLabel: 'Toggle sidebar',
+  workbenchEmptyChangesTitle: 'No file changes yet',
+  workbenchEmptyChangesBody: 'Edited files and reviewable patches will appear here automatically.',
+  workbenchEmptyCanvasTitle: 'No Canvas preview yet',
+  workbenchEmptyCanvasBody: 'Rendered HTML prototypes, SVG graphics, and Mermaid diagrams open here.',
+  workbenchEmptyActivityTitle: 'No live activity yet',
+  workbenchEmptyActivityBody: 'Execution plans, swarm collaboration, and tool steps appear here.',
+  workbenchPlanSectionTitle: 'Execution Plan',
+  workbenchToolsSectionTitle: 'Tool Timeline',
+  workbenchSendShortcutHint: '⌘⏎ Send',
+  workbenchReasoningLabel: 'Thinking'
 };

@@ -27,6 +27,7 @@ import type { ConfiguredVendorGroup } from './ModelsEnginesTab';
 
 export interface UseModelEngineControllerParams {
   visible: boolean;
+  initialSegment?: ContextSegmentId;
   store: MobileStore;
   snapshot: MobileStoreSnapshot;
   t: MobileStrings;
@@ -37,12 +38,20 @@ export interface UseModelEngineControllerParams {
 }
 
 export function useModelEngineController({
-  visible, store, snapshot, t, locale, onClose, onOpenConnectHost, onOpenSwitchHost
+  visible,
+  initialSegment = 'models',
+  store,
+  snapshot,
+  t,
+  locale,
+  onClose,
+  onOpenConnectHost,
+  onOpenSwitchHost
 }: UseModelEngineControllerParams) {
   const effectiveLocale: ResolvedMobileLocale =
     locale ?? resolveMobileStrings(snapshot.localePreference).locale;
 
-  const [activeSegment, setActiveSegment] = useState<ContextSegmentId>('models');
+  const [activeSegment, setActiveSegment] = useState<ContextSegmentId>(initialSegment);
   const [probedAcpAgents, setProbedAcpAgents] = useState<AcpAgentDescriptor[]>([]);
   const [switchingEngine, setSwitchingEngine] = useState<string | null>(null);
   const [offlineExpanded, setOfflineExpanded] = useState(false);
@@ -76,13 +85,13 @@ export function useModelEngineController({
 
   useEffect(() => {
     if (visible) {
-      setActiveSegment('models');
+      setActiveSegment(initialSegment);
       setFilterText('');
       setOpenProjectPickerHostId(null);
     } else {
       setKeyboardVisible(false);
     }
-  }, [visible]);
+  }, [initialSegment, visible]);
 
   useEffect(() => {
     if (!visible) return;

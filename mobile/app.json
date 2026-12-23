@@ -2,7 +2,7 @@
   "expo": {
     "name": "Fugue Go",
     "slug": "fugue-go",
-    "version": "0.8.4",
+    "version": "0.8.5",
     "orientation": "default",
     "userInterfaceStyle": "automatic",
     "scheme": "fugue",
@@ -16,10 +16,11 @@
     "backgroundColor": "#111214",
     "ios": {
       "bundleIdentifier": "dev.fugue.go",
-      "buildNumber": "12",
+      "buildNumber": "13",
       "supportsTablet": true,
       "usesAppleSignIn": true,
       "infoPlist": {
+        "CFBundleIconName": "AppIcon",
         "ITSAppUsesNonExemptEncryption": false,
         "NSAppTransportSecurity": {
           "NSAllowsLocalNetworking": true
@@ -35,7 +36,7 @@
     },
     "android": {
       "package": "dev.fugue.go",
-      "versionCode": 12,
+      "versionCode": 13,
       "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
@@ -92,7 +93,8 @@
           ]
         }
       ],
-      "./plugins/withAndroidReleaseSigning"
+      "./plugins/withAndroidReleaseSigning",
+      "./plugins/withIosHardwareShortcuts"
     ],
     "extra": {
       "defaultCloudUrl": "https://fugue-cloud.ravokitor.com",

@@ -1,11 +1,12 @@
-import React from 'react';
-import { Keyboard, Pressable, Text, TextInput, View } from 'react-native';
+import React, { useCallback, useEffect, useRef } from 'react';
+import { Keyboard, Pressable, Text, View } from 'react-native';
 import type {
   ChatFileAttachment,
   ChatImageAttachment,
   HapticsIntensity,
   MobileChatMessage,
   QueuedMobilePrompt,
+  ReasoningEffortLevel,
   SwarmSessionSnapshot,
   UserChoiceRequest,
   VoiceEngineMode,
@@ -20,20 +21,18 @@ import {
   triggerSelectionHaptic,
   type VoiceSttCredentials
 } from '../utils/native-bridge';
-import { PlusIcon, SparkleEngineIcon } from './MobileIcons';
+import { SparkleEngineIcon } from './MobileIcons';
 import {
   ComposerPlusSheet,
   LiveActivityStrip,
   QueuedPromptStrip
 } from './composer/ComposerAuxTrays';
-import {
-  ComposerAttachmentStrip,
-  ComposerContextChip,
-  ComposerRightControls,
-  ComposerVoiceWaveformRow
-} from './composer/ComposerCapsuleParts';
+import { ComposerContextChip } from './composer/ComposerCapsuleParts';
 import { ComposerNoticeStrips } from './composer/ComposerNoticeStrips';
 import { composerStyles as styles } from './composer/composer-styles';
+import { PhoneComposerCapsule } from './composer/PhoneComposerCapsule';
+import { WideComposerBar } from './composer/WideComposerBar';
+import type { WideComposerToolbarModel } from './composer/wide-composer-model';
 import { useComposerState } from './composer/useComposerState';
 import { useComposerVoice } from './composer/useComposerVoice';
 import { VoiceOverlayBar } from './composer/VoiceOverlayBar';
@@ -57,6 +56,9 @@ export interface MobileComposerProps {
   pendingChoice?: UserChoiceRequest;
   readonlySetupMode?: boolean;
   isUnconfigured?: boolean;
+  isWideComposer?: boolean;
+  wideToolbarModel?: WideComposerToolbarModel;
+  sendCommandSeq?: number;
   contextPillLabel?: string;
   contextPillOnlineDot?: boolean;
   sttCredentials?: VoiceSttCredentials;
@@ -67,6 +69,8 @@ export interface MobileComposerProps {
   onDismissSummaryHandoff?: (id: string) => void;
   onChangeDraft: (text: string) => void;
   onOpenModelSheet?: () => void;
+  onOpenModelSheetSegment?: (segment: 'models' | 'computers') => void;
+  onSelectReasoningEffort?: (effort: ReasoningEffortLevel) => void;
   onOpenAddModel?: () => void;
   onSend: (text: string, attachments: ChatImageAttachment[], fileAttachments: ChatFileAttachment[]) => void;
   onSubmitChoiceCustomAnswer?: (choice: UserChoiceRequest, customText: string) => void;
@@ -81,8 +85,9 @@ export interface MobileComposerProps {
 }
 
 /**
- * Floating monochrome Studio pill composer supporting multimodal attachments, streaming dictation,
- * slide-to-cancel, live execution strip, and queue/steer controls.
+ * Floating monochrome Studio composer supporting Phone single-row pill (`< 768pt`)
+ * and desktop-class 2-row `WideComposerBar` (`>= 768pt`), with multimodal attachments,
+ * streaming dictation, live execution strip, and queue/steer controls.
  */
 export function MobileComposer({
   palette,
@@ -103,6 +108,9 @@ export function MobileComposer({
   pendingChoice,
   readonlySetupMode = false,
   isUnconfigured = false,
+  isWideComposer = false,
+  wideToolbarModel,
+  sendCommandSeq = 0,
   contextPillLabel,
   contextPillOnlineDot,
   sttCredentials,
@@ -113,6 +121,8 @@ export function MobileComposer({
   onDismissSummaryHandoff,
   onChangeDraft,
   onOpenModelSheet,
+  onOpenModelSheetSegment,
+  onSelectReasoningEffort,
   onOpenAddModel,
   onSend,
   onSubmitChoiceCustomAnswer,
@@ -162,7 +172,7 @@ export function MobileComposer({
   const resolvedBottomPadding = ui.keyboardVisible ? STUDIO_SPACING.md : Math.max(16, bottomInset + 6);
   const isMultilineOrAttached = hasAttachments || draftText.includes('\n') || draftText.length > 36;
 
-  const handlePressActionCircle = () => {
+  const handlePressActionCircle = useCallback(() => {
     if (isChoiceCustomState && pendingChoice) {
       const trimmed = draftText.trim();
       if (!trimmed) return;
@@ -188,7 +198,31 @@ export function MobileComposer({
       triggerMediumImpactHaptic(effectiveHaptics);
       onStop();
     }
-  };
+  }, [
+    draftText,
+    effectiveHaptics,
+    hasSendableContent,
+    isChoiceCustomState,
+    isRunning,
+    isUnconfigured,
+    onChangeDraft,
+    onSend,
+    onStop,
+    onSubmitChoiceCustomAnswer,
+    onUnconfiguredSendAttempt,
+    pendingChoice,
+    ui
+  ]);
+
+  const handledSendSeqRef = useRef(sendCommandSeq);
+  useEffect(() => {
+    if (sendCommandSeq > handledSendSeqRef.current) {
+      handledSendSeqRef.current = sendCommandSeq;
+      if (hasSendableContent || (isChoiceCustomState && Boolean(draftText.trim()))) {
+        handlePressActionCircle();
+      }
+    }
+  }, [draftText, handlePressActionCircle, hasSendableContent, isChoiceCustomState, sendCommandSeq]);
 
   return (
     <View style={[styles.dockOuter, { backgroundColor: palette.canvas, paddingBottom: resolvedBottomPadding }]}>
@@ -242,7 +276,7 @@ export function MobileComposer({
         onRetryTranscribe={() => void voice.handleRetryCloudTranscribe()}
         onOpenAddModel={onOpenAddModel}
       />
-      {contextPillLabel && onOpenModelSheet && !isVoiceActive && !dockedTray && !readonlySetupMode ? (
+      {!isWideComposer && contextPillLabel && onOpenModelSheet && !isVoiceActive && !dockedTray && !readonlySetupMode ? (
         <ComposerContextChip
           label={contextPillLabel}
           onlineDot={contextPillOnlineDot}
@@ -270,95 +304,78 @@ export function MobileComposer({
             {t.onboardingReadonlyComposerHint}
           </Text>
         </Pressable>
+      ) : isWideComposer && wideToolbarModel ? (
+        <WideComposerBar
+          palette={palette}
+          t={t}
+          locale={locale}
+          hapticsEnabled={effectiveHaptics}
+          draftText={draftText}
+          placeholder={resolvedPlaceholder}
+          isRunning={isRunning}
+          isChoiceCustomState={isChoiceCustomState}
+          hasSendableContent={hasSendableContent}
+          images={ui.images}
+          files={ui.files}
+          voiceMode={voice.voiceMode}
+          voiceMeter={voice.voiceMeter}
+          voiceMeterBars={voice.voiceMeterBars}
+          voiceSeconds={voice.voiceSeconds}
+          voiceTriggerMode={voiceTriggerMode}
+          slideCancelling={voice.slideCancelling}
+          toolbarModel={wideToolbarModel}
+          onChangeDraft={onChangeDraft}
+          onOpenPlusSheet={() => ui.setPlusSheetOpen(true)}
+          onOpenModelSheetSegment={(seg) => {
+            if (onOpenModelSheetSegment) onOpenModelSheetSegment(seg);
+            else onOpenModelSheet?.();
+          }}
+          onSelectReasoningEffort={(effort) => onSelectReasoningEffort?.(effort)}
+          onRemoveImage={(idx) => ui.setImages((p) => p.filter((_, i) => i !== idx))}
+          onRemoveFile={(idx) => ui.setFiles((p) => p.filter((_, i) => i !== idx))}
+          onCancelVoice={() => void voice.handleCancelVoice()}
+          onFinishVoice={() => void voice.handleFinishVoice()}
+          onMicPressIn={voice.handleMicPressIn}
+          onMicTouchMove={voice.handleMicTouchMove}
+          onMicPressOut={voice.handleMicPressOut}
+          onPressSendOrAction={handlePressActionCircle}
+          onStop={() => {
+            triggerMediumImpactHaptic(effectiveHaptics);
+            onStop();
+          }}
+        />
       ) : (
-        <View
-          onTouchMove={isVoiceActive ? voice.handleMicTouchMove : undefined}
-          onTouchEnd={isVoiceActive ? voice.handleMicPressOut : undefined}
-          style={[
-            styles.capsule,
-            palette.isDark ? STUDIO_METRICS.composerShadowDark : STUDIO_METRICS.composerShadowLight,
-            {
-              backgroundColor:
-                isVoiceActive && voice.slideCancelling ? palette.roseSoft : palette.elevated,
-              borderColor: isVoiceActive
-                ? voice.slideCancelling
-                  ? palette.rose
-                  : palette.accentTint
-                : palette.hairlineStrong,
-              borderTopColor: !isVoiceActive ? palette.specularTopEdge : undefined,
-              borderRadius: isMultilineOrAttached ? 22 : STUDIO_METRICS.ctaPillRadius
-            }
-          ]}
-        >
-          {hasAttachments && voice.voiceMode !== 'cloud_recording' && voice.voiceMode !== 'transcribing' ? (
-            <ComposerAttachmentStrip
-              images={ui.images}
-              files={ui.files}
-              palette={palette}
-              hapticsEnabled={effectiveHaptics}
-              onRemoveImage={(idx) => ui.setImages((p) => p.filter((_, i) => i !== idx))}
-              onRemoveFile={(idx) => ui.setFiles((p) => p.filter((_, i) => i !== idx))}
-            />
-          ) : null}
-
-          <View style={styles.singleRowCore}>
-            {voice.voiceMode === 'cloud_recording' || voice.voiceMode === 'transcribing' ? (
-              <ComposerVoiceWaveformRow
-                isTranscribing={voice.voiceMode === 'transcribing'}
-                voiceMeter={voice.voiceMeter}
-                voiceMeterBars={voice.voiceMeterBars}
-                voiceSeconds={voice.voiceSeconds}
-                voiceTriggerMode={voiceTriggerMode}
-                slideCancelling={voice.slideCancelling}
-                palette={palette}
-                t={t}
-                locale={locale}
-                onCancel={() => void voice.handleCancelVoice()}
-                onDone={() => void voice.handleFinishVoice()}
-              />
-            ) : (
-              <>
-                <Pressable
-                  onPress={() => {
-                    triggerSelectionHaptic(effectiveHaptics);
-                    Keyboard.dismiss();
-                    ui.setPlusSheetOpen(true);
-                  }}
-                  hitSlop={6}
-                  accessibilityRole="button"
-                  accessibilityLabel="Attachments and slash commands"
-                  style={({ pressed }) => [styles.plusCircleBtn, { backgroundColor: pressed ? palette.field : 'transparent' }]}
-                >
-                  <PlusIcon size={19} color={palette.inkSecondary} />
-                </Pressable>
-                <TextInput
-                  value={draftText}
-                  onChangeText={onChangeDraft}
-                  placeholder={resolvedPlaceholder}
-                  placeholderTextColor={palette.inkMuted}
-                  multiline
-                  maxLength={32_000}
-                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                  style={[styles.textInput, { color: palette.inkPrimary }]}
-                />
-                <ComposerRightControls
-                  isLiveStreaming={voice.voiceMode === 'live_streaming'}
-                  isChoiceCustomState={isChoiceCustomState}
-                  hasSendableContent={hasSendableContent}
-                  isRunning={isRunning}
-                  draftEmpty={!draftText.trim()}
-                  palette={palette}
-                  t={t}
-                  onFinishVoice={() => void voice.handleFinishVoice()}
-                  onMicPressIn={voice.handleMicPressIn}
-                  onMicTouchMove={voice.handleMicTouchMove}
-                  onMicPressOut={voice.handleMicPressOut}
-                  onPressActionCircle={handlePressActionCircle}
-                />
-              </>
-            )}
-          </View>
-        </View>
+        <PhoneComposerCapsule
+          palette={palette}
+          t={t}
+          locale={locale}
+          hapticsEnabled={effectiveHaptics}
+          draftText={draftText}
+          placeholder={resolvedPlaceholder}
+          isRunning={isRunning}
+          isChoiceCustomState={isChoiceCustomState}
+          hasAttachments={hasAttachments}
+          hasSendableContent={hasSendableContent}
+          isMultilineOrAttached={isMultilineOrAttached}
+          images={ui.images}
+          files={ui.files}
+          voiceMode={voice.voiceMode}
+          voiceMeter={voice.voiceMeter}
+          voiceMeterBars={voice.voiceMeterBars}
+          voiceSeconds={voice.voiceSeconds}
+          voiceTriggerMode={voiceTriggerMode}
+          slideCancelling={voice.slideCancelling}
+          onChangeDraft={onChangeDraft}
+          onOpenPlusSheet={() => ui.setPlusSheetOpen(true)}
+          onRemoveImage={(idx) => ui.setImages((p) => p.filter((_, i) => i !== idx))}
+          onRemoveFile={(idx) => ui.setFiles((p) => p.filter((_, i) => i !== idx))}
+          onCancelVoice={() => void voice.handleCancelVoice()}
+          onFinishVoice={() => void voice.handleFinishVoice()}
+          onMicPressIn={voice.handleMicPressIn}
+          onMicTouchMove={voice.handleMicTouchMove}
+          onMicPressOut={voice.handleMicPressOut}
+          onPressActionCircle={handlePressActionCircle}
+        />
       )}
 
       <ComposerPlusSheet

@@ -11,6 +11,12 @@ export const drawerStyles = StyleSheet.create({
     paddingBottom: STUDIO_SPACING.md,
     gap: STUDIO_SPACING.md
   },
+  splitTopToolbarRow: {
+    height: STUDIO_METRICS.topBarHeight,
+    paddingTop: 0,
+    paddingBottom: 0,
+    borderBottomWidth: STUDIO_METRICS.hairlineWidth
+  },
   searchBar: {
     flex: 1,
     height: 36,

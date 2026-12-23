@@ -8,7 +8,8 @@ import {
   Modal,
   Platform,
   StyleSheet,
-  useWindowDimensions
+  useWindowDimensions,
+  View
 } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import {
@@ -17,6 +18,7 @@ import {
   SafeAreaView,
   useSafeAreaInsets
 } from 'react-native-safe-area-context';
+import { AdaptiveSheetModal } from '../../components/AdaptiveSheetModal';
 import type {
   DirectVendorSlotId,
   MobileStore,
@@ -25,23 +27,15 @@ import type {
 import type { MobileStrings, ResolvedMobileLocale } from '../../i18n/mobile-i18n';
 import { STUDIO_METRICS, type StudioPalette } from '../../theme/monochrome-studio';
 import { triggerSelectionHaptic } from '../../utils/native-bridge';
-import { AccountSyncScreen } from './AccountSyncScreen';
-import { AppearanceSettingsScreen } from './AppearanceSettingsScreen';
-import { DiagnosticsAboutScreen } from './DiagnosticsAboutScreen';
-import { HostsSettingsScreen } from './HostsSettingsScreen';
-import { LoggedInDevicesScreen } from './LoggedInDevicesScreen';
-import { ProviderDetailScreen } from './ProviderDetailScreen';
-import { ProvidersSettingsScreen } from './ProvidersSettingsScreen';
+import {
+  buildInitialRouteStack,
+  resolveSettingsHeaderTitle,
+  type SettingsRouteId
+} from './settings-route-helpers';
 import { SettingsHeaderBar } from './SettingsHeaderBar';
-import { SettingsHomeView } from './SettingsHomeView';
-import { getVendorDisplayTitle } from './SettingsShared';
-import { SkillsMemoryScreen } from './SkillsMemoryScreen';
-import { VoiceHapticsScreen } from './VoiceHapticsScreen';
+import { SettingsRouteStage } from './SettingsRouteStage';
 
-export type SettingsRouteId =
-  | 'home' | 'hosts' | 'providers' | 'provider_detail' | 'skills_memory' | 'appearance'
-  | 'voice_haptics' | 'notifications' | 'account_sync' | 'logged_in_devices'
-  | 'diagnostics_about' | 'diagnostic_logs';
+export type { SettingsRouteId };
 
 export interface SettingsNavigatorProps {
   visible: boolean;
@@ -54,14 +48,6 @@ export interface SettingsNavigatorProps {
   locale: ResolvedMobileLocale;
   onClose: () => void;
   onOpenConnectHost: (initialTab?: 'qr' | 'lan' | 'cloud') => void;
-}
-
-function buildInitialRouteStack(initialRoute?: SettingsRouteId): SettingsRouteId[] {
-  if (!initialRoute || initialRoute === 'home') return ['home'];
-  if (initialRoute === 'account_sync') return ['account_sync'];
-  if (initialRoute === 'provider_detail') return ['home', 'providers', 'provider_detail'];
-  if (initialRoute === 'diagnostic_logs') return ['home', 'diagnostics_about', 'diagnostic_logs'];
-  return ['home', initialRoute];
 }
 
 export function SettingsNavigator({
@@ -232,27 +218,20 @@ export function SettingsNavigator({
 
   const currentRoute: SettingsRouteId = routeStack[routeStack.length - 1] ?? 'home';
 
-  const headerTitle = useMemo(() => {
-    switch (currentRoute) {
-      case 'home': return t.settingsTitle;
-      case 'hosts': return t.settingsRowComputers;
-      case 'providers': return t.settingsRowModels;
-      case 'provider_detail': return getVendorDisplayTitle(activeProviderSlot, locale);
-      case 'skills_memory': return t.settingsNavSkillsMemory;
-      case 'appearance': return t.settingsRowAppearanceLanguage;
-      case 'voice_haptics':
-      case 'notifications': return t.settingsRowVoiceNotifications;
-      case 'account_sync':
-        return snapshot.authSession ? (locale === 'zh-CN' ? '账号与设备' : 'Account & Devices') : '';
-      case 'logged_in_devices': return t.settingsNavDevices;
-      case 'diagnostics_about': return t.settingsRowAboutFugue;
-      case 'diagnostic_logs': return t.settingsRowDiagnosticLogs;
-    }
-  }, [activeProviderSlot, currentRoute, locale, snapshot.authSession, t]);
+  const headerTitle = useMemo(
+    () =>
+      resolveSettingsHeaderTitle({
+        route: currentRoute,
+        activeProviderSlot,
+        locale,
+        hasAuthSession: Boolean(snapshot.authSession),
+        t
+      }),
+    [activeProviderSlot, currentRoute, locale, snapshot.authSession, t]
+  );
 
   const isSignedOutAccountRoute = currentRoute === 'account_sync' && !snapshot.authSession;
   const activeRootBg = isSignedOutAccountRoute ? palette.canvas : palette.settingsBg;
-  const commonSubProps = { store, snapshot, palette, t, locale };
 
   const navigatorInnerContent = (
     <>
@@ -280,58 +259,43 @@ export function SettingsNavigator({
           { opacity: fadeAnim, transform: [{ translateX: slideAnim }] }
         ]}
       >
-        {currentRoute === 'home' ? (
-          <SettingsHomeView
-            snapshot={snapshot}
-            palette={palette}
-            t={t}
-            locale={locale}
-            onNavigate={(route) => pushRoute(route)}
-          />
-        ) : currentRoute === 'hosts' ? (
-          <HostsSettingsScreen
-            {...commonSubProps}
-            onClose={onClose}
-            onOpenConnectHost={onOpenConnectHost}
-            onOpenAccountSync={() => pushRoute('account_sync')}
-          />
-        ) : currentRoute === 'providers' ? (
-          <ProvidersSettingsScreen
-            {...commonSubProps}
-            onSelectProvider={(slotId) => pushRoute('provider_detail', slotId)}
-            onOpenSkillsMemory={() => pushRoute('skills_memory')}
-          />
-        ) : currentRoute === 'provider_detail' ? (
-          <ProviderDetailScreen {...commonSubProps} slotId={activeProviderSlot} />
-        ) : currentRoute === 'skills_memory' ? (
-          <SkillsMemoryScreen {...commonSubProps} />
-        ) : currentRoute === 'appearance' ? (
-          <AppearanceSettingsScreen {...commonSubProps} />
-        ) : currentRoute === 'voice_haptics' || currentRoute === 'notifications' ? (
-          <VoiceHapticsScreen {...commonSubProps} />
-        ) : currentRoute === 'account_sync' ? (
-          <AccountSyncScreen
-            {...commonSubProps}
-            onOpenLoggedInDevices={() => pushRoute('logged_in_devices')}
-            onRegisterBackInterceptor={handleRegisterBackInterceptor}
-          />
-        ) : currentRoute === 'logged_in_devices' ? (
-          <LoggedInDevicesScreen
-            {...commonSubProps}
-            onOpenAccountSync={() => pushRoute('account_sync')}
-          />
-        ) : currentRoute === 'diagnostic_logs' ? (
-          <DiagnosticsAboutScreen {...commonSubProps} mode="logs" />
-        ) : (
-          <DiagnosticsAboutScreen
-            {...commonSubProps}
-            mode="about"
-            onOpenDiagnosticLogs={() => pushRoute('diagnostic_logs')}
-          />
-        )}
+        <SettingsRouteStage
+          currentRoute={currentRoute}
+          activeProviderSlot={activeProviderSlot}
+          store={store}
+          snapshot={snapshot}
+          palette={palette}
+          t={t}
+          locale={locale}
+          onPushRoute={pushRoute}
+          onClose={onClose}
+          onOpenConnectHost={onOpenConnectHost}
+          onRegisterBackInterceptor={handleRegisterBackInterceptor}
+        />
       </Animated.View>
     </>
   );
+
+  if (isWideViewport) {
+    return (
+      <AdaptiveSheetModal
+        visible={visible}
+        onClose={() => {
+          triggerSelectionHaptic(snapshot.hapticsEnabled);
+          onClose();
+        }}
+        palette={palette}
+        dialogKind="settings"
+        fillHeightOnDialog
+        keyboardAvoiding={false}
+        backgroundColor={activeRootBg}
+      >
+        <View style={[styles.root, { backgroundColor: activeRootBg }]}>
+          {navigatorInnerContent}
+        </View>
+      </AdaptiveSheetModal>
+    );
+  }
 
   if (Platform.OS !== 'ios') {
     if (!visible) return null;

@@ -1,7 +1,8 @@
 import React from 'react';
 import { Pressable, Text, View } from 'react-native';
 import Animated from 'react-native-reanimated';
-import { AndroidSafeModal } from '../AndroidSafeModal';
+import { AdaptiveSheetModal, useIsCenteredDialog } from '../AdaptiveSheetModal';
+import { HoverablePressable } from '../HoverablePressable';
 import type { QueuedMobilePrompt } from '../../core';
 import type { MobileStrings } from '../../i18n/mobile-i18n';
 import { STUDIO_METRICS, STUDIO_SPACING, type StudioPalette } from '../../theme/monochrome-studio';
@@ -241,141 +242,155 @@ export function ComposerPlusSheet({
   onPickFile: () => void;
   onInsertSlash: (cmd: string) => void;
 }) {
-  const maxMult = STUDIO_METRICS.maxChromeFontMultiplier;
   return (
-    <AndroidSafeModal
+    <AdaptiveSheetModal
       visible={visible}
-      transparent
-      statusBarTranslucent={true}
-      animationType="slide"
-      onRequestClose={onClose}
+      onClose={onClose}
+      palette={palette}
+      dialogKind="plus"
+      keyboardAvoiding={false}
     >
-      <View style={styles.sheetModalRoot}>
-        <Pressable
-          style={[styles.sheetScrim, { backgroundColor: palette.scrim }]}
-          onPress={onClose}
-        />
+      <ComposerPlusInner
+        bottomInset={bottomInset}
+        palette={palette}
+        t={t}
+        onCaptureCamera={onCaptureCamera}
+        onPickPhoto={onPickPhoto}
+        onPickFile={onPickFile}
+        onInsertSlash={onInsertSlash}
+      />
+    </AdaptiveSheetModal>
+  );
+}
 
-        <View
-          style={[
-            styles.plusSheet,
-            {
-              backgroundColor: palette.rail,
-              borderTopColor: palette.hairline,
-              paddingBottom: Math.max(STUDIO_SPACING.xl, bottomInset + STUDIO_SPACING.md)
-            }
-          ]}
+function ComposerPlusInner({
+  bottomInset,
+  palette,
+  t,
+  onCaptureCamera,
+  onPickPhoto,
+  onPickFile,
+  onInsertSlash
+}: {
+  bottomInset: number;
+  palette: StudioPalette;
+  t: MobileStrings;
+  onCaptureCamera: () => void;
+  onPickPhoto: () => void;
+  onPickFile: () => void;
+  onInsertSlash: (cmd: string) => void;
+}) {
+  const maxMult = STUDIO_METRICS.maxChromeFontMultiplier;
+  const isCentered = useIsCenteredDialog();
+  return (
+    <View
+      style={{
+        paddingHorizontal: STUDIO_SPACING.xl,
+        paddingTop: isCentered ? STUDIO_SPACING.xl : STUDIO_SPACING.sm,
+        paddingBottom: isCentered
+          ? STUDIO_SPACING.xl
+          : Math.max(STUDIO_SPACING.xl, bottomInset + STUDIO_SPACING.md),
+        gap: STUDIO_SPACING.lg
+      }}
+    >
+      <View style={styles.mediaTilesRow}>
+        <HoverablePressable
+          onPress={onCaptureCamera}
+          hoverColor={palette.field}
+          pressedColor={palette.field}
+          style={[styles.mediaTile, { backgroundColor: palette.elevated }]}
         >
-          <View style={styles.handleRow}>
-            <View style={[styles.dragHandle, { backgroundColor: palette.hairlineStrong }]} />
-          </View>
+          <CameraIcon size={20} color={palette.inkPrimary} />
+          <Text
+            numberOfLines={1}
+            maxFontSizeMultiplier={maxMult}
+            style={[styles.mediaTileLabel, { color: palette.inkPrimary }]}
+          >
+            {t.attachCamera}
+          </Text>
+        </HoverablePressable>
 
-          <View style={styles.mediaTilesRow}>
-            <Pressable
-              onPress={onCaptureCamera}
-              style={({ pressed }) => [
-                styles.mediaTile,
-                { backgroundColor: pressed ? palette.field : palette.elevated }
-              ]}
-            >
-              <CameraIcon size={20} color={palette.inkPrimary} />
-              <Text
-                numberOfLines={1}
-                maxFontSizeMultiplier={maxMult}
-                style={[styles.mediaTileLabel, { color: palette.inkPrimary }]}
-              >
-                {t.attachCamera}
-              </Text>
-            </Pressable>
+        <HoverablePressable
+          onPress={onPickPhoto}
+          hoverColor={palette.field}
+          pressedColor={palette.field}
+          style={[styles.mediaTile, { backgroundColor: palette.elevated }]}
+        >
+          <PhotoIcon size={20} color={palette.inkPrimary} />
+          <Text
+            numberOfLines={1}
+            maxFontSizeMultiplier={maxMult}
+            style={[styles.mediaTileLabel, { color: palette.inkPrimary }]}
+          >
+            {t.attachPhotos}
+          </Text>
+        </HoverablePressable>
 
-            <Pressable
-              onPress={onPickPhoto}
-              style={({ pressed }) => [
-                styles.mediaTile,
-                { backgroundColor: pressed ? palette.field : palette.elevated }
-              ]}
-            >
-              <PhotoIcon size={20} color={palette.inkPrimary} />
-              <Text
-                numberOfLines={1}
-                maxFontSizeMultiplier={maxMult}
-                style={[styles.mediaTileLabel, { color: palette.inkPrimary }]}
-              >
-                {t.attachPhotos}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={onPickFile}
-              style={({ pressed }) => [
-                styles.mediaTile,
-                { backgroundColor: pressed ? palette.field : palette.elevated }
-              ]}
-            >
-              <FileDocIcon size={20} color={palette.inkPrimary} />
-              <Text
-                numberOfLines={1}
-                maxFontSizeMultiplier={maxMult}
-                style={[styles.mediaTileLabel, { color: palette.inkPrimary }]}
-              >
-                {t.attachFile}
-              </Text>
-            </Pressable>
-          </View>
-
-          <View style={[styles.sheetHairline, { backgroundColor: palette.hairline }]} />
-
-          <View style={styles.slashList}>
-            <Pressable
-              onPress={() => onInsertSlash('/plan')}
-              style={({ pressed }) => [
-                styles.slashRow,
-                { backgroundColor: pressed ? palette.elevated : 'transparent' }
-              ]}
-            >
-              <SparkleEngineIcon size={17} color={palette.inkPrimary} />
-              <Text
-                maxFontSizeMultiplier={maxMult}
-                style={[styles.slashRowText, { color: palette.inkPrimary }]}
-              >
-                {t.slashPlan}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={() => onInsertSlash('/swarm')}
-              style={({ pressed }) => [
-                styles.slashRow,
-                { backgroundColor: pressed ? palette.elevated : 'transparent' }
-              ]}
-            >
-              <SwarmNodesIcon size={17} color={palette.inkPrimary} />
-              <Text
-                maxFontSizeMultiplier={maxMult}
-                style={[styles.slashRowText, { color: palette.inkPrimary }]}
-              >
-                {t.slashSwarm}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={() => onInsertSlash('/compact')}
-              style={({ pressed }) => [
-                styles.slashRow,
-                { backgroundColor: pressed ? palette.elevated : 'transparent' }
-              ]}
-            >
-              <BoltIcon size={17} color={palette.inkPrimary} />
-              <Text
-                maxFontSizeMultiplier={maxMult}
-                style={[styles.slashRowText, { color: palette.inkPrimary }]}
-              >
-                {t.slashCompact}
-              </Text>
-            </Pressable>
-          </View>
-        </View>
+        <HoverablePressable
+          onPress={onPickFile}
+          hoverColor={palette.field}
+          pressedColor={palette.field}
+          style={[styles.mediaTile, { backgroundColor: palette.elevated }]}
+        >
+          <FileDocIcon size={20} color={palette.inkPrimary} />
+          <Text
+            numberOfLines={1}
+            maxFontSizeMultiplier={maxMult}
+            style={[styles.mediaTileLabel, { color: palette.inkPrimary }]}
+          >
+            {t.attachFile}
+          </Text>
+        </HoverablePressable>
       </View>
-    </AndroidSafeModal>
+
+      <View style={[styles.sheetHairline, { backgroundColor: palette.hairline }]} />
+
+      <View style={styles.slashList}>
+        <HoverablePressable
+          onPress={() => onInsertSlash('/plan')}
+          hoverColor={palette.elevated}
+          pressedColor={palette.elevated}
+          style={styles.slashRow}
+        >
+          <SparkleEngineIcon size={17} color={palette.inkPrimary} />
+          <Text
+            maxFontSizeMultiplier={maxMult}
+            style={[styles.slashRowText, { color: palette.inkPrimary }]}
+          >
+            {t.slashPlan}
+          </Text>
+        </HoverablePressable>
+
+        <HoverablePressable
+          onPress={() => onInsertSlash('/swarm')}
+          hoverColor={palette.elevated}
+          pressedColor={palette.elevated}
+          style={styles.slashRow}
+        >
+          <SwarmNodesIcon size={17} color={palette.inkPrimary} />
+          <Text
+            maxFontSizeMultiplier={maxMult}
+            style={[styles.slashRowText, { color: palette.inkPrimary }]}
+          >
+            {t.slashSwarm}
+          </Text>
+        </HoverablePressable>
+
+        <HoverablePressable
+          onPress={() => onInsertSlash('/compact')}
+          hoverColor={palette.elevated}
+          pressedColor={palette.elevated}
+          style={styles.slashRow}
+        >
+          <BoltIcon size={17} color={palette.inkPrimary} />
+          <Text
+            maxFontSizeMultiplier={maxMult}
+            style={[styles.slashRowText, { color: palette.inkPrimary }]}
+          >
+            {t.slashCompact}
+          </Text>
+        </HoverablePressable>
+      </View>
+    </View>
   );
 }

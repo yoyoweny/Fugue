@@ -16,6 +16,7 @@ import {
   type StudioPalette,
   type StudioTypographyScale
 } from '../theme/monochrome-studio';
+import type { WorkbenchOpenTarget } from '../hooks/useAdaptiveWorkbenchState';
 import { triggerLightImpactHaptic, triggerSelectionHaptic } from '../utils/native-bridge';
 import { ChatAuxiliaryModals } from './chat/ChatAuxiliaryModals';
 import { EmptyStage } from './chat/EmptyStage';
@@ -44,9 +45,13 @@ export interface MobileChatScreenProps {
   typography: StudioTypographyScale;
   t: MobileStrings;
   locale: ResolvedMobileLocale;
+  isSplitView?: boolean;
+  readingMaxWidth?: number;
+  stageHorizontalPadding?: number;
   swarmSheetRequest?: { seq: number; tab: 'swarm' | 'diff' } | null;
   scrollToBottomRequestSeq?: number;
   onScrollElevatedChange?: (elevated: boolean) => void;
+  onOpenWorkbenchTarget?: (target: WorkbenchOpenTarget) => void;
   onOpenConnectHost: (initialTab?: 'qr' | 'lan' | 'cloud') => void;
   onOpenModelSheet: () => void;
   onOpenSettings: (route?: SettingsRouteId, providerSlot?: DirectVendorSlotId) => void;
@@ -63,9 +68,13 @@ export function MobileChatScreen({
   typography,
   t,
   locale,
+  isSplitView = false,
+  readingMaxWidth = STUDIO_METRICS.maxReadingWidth,
+  stageHorizontalPadding = STUDIO_SPACING.xl,
   swarmSheetRequest,
   scrollToBottomRequestSeq,
   onScrollElevatedChange,
+  onOpenWorkbenchTarget,
   onOpenConnectHost,
   onOpenModelSheet,
   onOpenSettings,
@@ -161,6 +170,11 @@ export function MobileChatScreen({
         palette={palette}
         locale={locale}
         hapticsEnabled={snapshot.hapticsEnabled}
+        onInspectInWorkbench={
+          isSplitView && onOpenWorkbenchTarget
+            ? () => onOpenWorkbenchTarget({ tab: 'activity' })
+            : undefined
+        }
         onConfirmExecutePlan={() => {
           void store
             .sendPrompt(
@@ -210,6 +224,8 @@ export function MobileChatScreen({
           liveNowMs={ctrl.liveNowMs}
           frozenThinkingMsMap={ctrl.frozenThinkingMsMap}
           showScrollToBottomPill={ctrl.showScrollToBottomPill}
+          readingMaxWidth={readingMaxWidth}
+          stageHorizontalPadding={stageHorizontalPadding}
           palette={palette}
           typography={typography}
           t={t}
@@ -223,12 +239,37 @@ export function MobileChatScreen({
           onScrollBeginDrag={ctrl.handleScrollBeginDrag}
           onScrollEnd={ctrl.handleScrollEnd}
           onPreviewImage={ctrl.setFullscreenImage}
-          onSelectToolStep={ctrl.setSelectedToolStep}
-          onOpenDiffs={(diffs, initialDiffId) =>
-            ctrl.setDiffSheetState({ open: true, diffs, initialDiffId })
-          }
-          onOpenArtifact={ctrl.setActiveArtifact}
-          onOpenSwarm={() => ctrl.setSwarmSheetOpen(true)}
+          onSelectToolStep={(step) => {
+            if (isSplitView && onOpenWorkbenchTarget) {
+              onOpenWorkbenchTarget({ tab: 'activity', toolCallId: step.callId });
+            } else {
+              ctrl.setSelectedToolStep(step);
+            }
+          }}
+          onOpenDiffs={(diffs, initialDiffId) => {
+            if (isSplitView && onOpenWorkbenchTarget) {
+              onOpenWorkbenchTarget({
+                tab: 'changes',
+                diffId: initialDiffId ?? diffs[0]?.id ?? null
+              });
+            } else {
+              ctrl.setDiffSheetState({ open: true, diffs, initialDiffId });
+            }
+          }}
+          onOpenArtifact={(artifact) => {
+            if (isSplitView && onOpenWorkbenchTarget) {
+              onOpenWorkbenchTarget({ tab: 'canvas', artifactId: artifact.id });
+            } else {
+              ctrl.setActiveArtifact(artifact);
+            }
+          }}
+          onOpenSwarm={() => {
+            if (isSplitView && onOpenWorkbenchTarget) {
+              onOpenWorkbenchTarget({ tab: 'activity' });
+            } else {
+              ctrl.setSwarmSheetOpen(true);
+            }
+          }}
           onOpenShareSheet={(msg) => {
             triggerSelectionHaptic(snapshot.hapticsEnabled);
             ctrl.setShareCopiedKind(null);

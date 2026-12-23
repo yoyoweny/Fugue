@@ -8,4 +8,5 @@ export * from './relay';
 export { computeReconnectDelayMs } from './relay/url-pairing';
 export * from './direct';
 export * from './mobile-diagnostics';
+export * from './snapshot-scenarios';
 export * from '../store';

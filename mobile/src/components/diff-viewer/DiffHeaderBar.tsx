@@ -13,6 +13,7 @@ export interface DiffHeaderBarProps {
   hasActiveDiff: boolean;
   copiedPatch: boolean;
   readOnlyOffline?: boolean;
+  hideCloseButton?: boolean;
   palette: StudioPalette;
   t: MobileStrings;
   onCopyPatch: () => void;
@@ -26,6 +27,7 @@ export function DiffHeaderBar({
   hasActiveDiff,
   copiedPatch,
   readOnlyOffline = false,
+  hideCloseButton = false,
   palette,
   t,
   onCopyPatch,
@@ -99,15 +101,17 @@ export function DiffHeaderBar({
           </Pressable>
         ) : null}
 
-        <Pressable
-          onPress={onClose}
-          hitSlop={8}
-          accessibilityRole="button"
-          accessibilityLabel={t.close}
-          style={styles.closeBtn}
-        >
-          <CloseIcon size={18} color={palette.inkSecondary} />
-        </Pressable>
+        {!hideCloseButton ? (
+          <Pressable
+            onPress={onClose}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel={t.close}
+            style={styles.closeBtn}
+          >
+            <CloseIcon size={18} color={palette.inkSecondary} />
+          </Pressable>
+        ) : null}
       </View>
     </View>
   );

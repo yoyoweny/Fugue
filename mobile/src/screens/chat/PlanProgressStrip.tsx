@@ -23,6 +23,7 @@ export interface PlanProgressStripProps {
   palette: StudioPalette;
   locale: ResolvedMobileLocale;
   hapticsEnabled: boolean;
+  onInspectInWorkbench?: () => void;
   onConfirmExecutePlan?: () => void;
   onAdjustPlanInComposer?: () => void;
 }
@@ -40,6 +41,7 @@ export function PlanProgressStrip({
   palette,
   locale,
   hapticsEnabled,
+  onInspectInWorkbench,
   onConfirmExecutePlan,
   onAdjustPlanInComposer
 }: PlanProgressStripProps) {
@@ -86,6 +88,10 @@ export function PlanProgressStrip({
 
   const handleToggle = () => {
     triggerSelectionHaptic(hapticsEnabled);
+    if (onInspectInWorkbench) {
+      onInspectInWorkbench();
+      return;
+    }
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     setExpanded((prev) => !prev);
   };

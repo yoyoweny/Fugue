@@ -1,5 +1,5 @@
 import React from 'react';
-import Svg, { Circle, Line, Path, Polyline } from 'react-native-svg';
+import Svg, { Circle, Line, Path, Polyline, Rect } from 'react-native-svg';
 import type { IconProps } from './types';
 
 export function DrawerMenuIcon({ size = 20, color = '#EFEFF1', strokeWidth = 1.75 }: IconProps) {
@@ -186,6 +186,58 @@ export function ExternalLinkIcon({ size = 16, color = '#A0A4AE', strokeWidth = 1
         strokeLinejoin="round"
       />
       <Line x1="10.5" y1="13.5" x2="20" y2="4" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function PanelLeftIcon({ size = 19, color = '#EFEFF1', strokeWidth = 1.75 }: IconProps) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <Rect
+        x="3.5"
+        y="4.5"
+        width="17"
+        height="15"
+        rx="3"
+        stroke={color}
+        strokeWidth={strokeWidth}
+        strokeLinejoin="round"
+      />
+      <Line
+        x1="9.5"
+        y1="4.5"
+        x2="9.5"
+        y2="19.5"
+        stroke={color}
+        strokeWidth={strokeWidth}
+        strokeLinecap="round"
+      />
+    </Svg>
+  );
+}
+
+export function PanelRightIcon({ size = 19, color = '#EFEFF1', strokeWidth = 1.75 }: IconProps) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <Rect
+        x="3.5"
+        y="4.5"
+        width="17"
+        height="15"
+        rx="3"
+        stroke={color}
+        strokeWidth={strokeWidth}
+        strokeLinejoin="round"
+      />
+      <Line
+        x1="14.5"
+        y1="4.5"
+        x2="14.5"
+        y2="19.5"
+        stroke={color}
+        strokeWidth={strokeWidth}
+        strokeLinecap="round"
+      />
     </Svg>
   );
 }

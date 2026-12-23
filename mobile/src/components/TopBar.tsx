@@ -15,17 +15,13 @@ import {
   STUDIO_SPACING,
   type StudioPalette
 } from '../theme/monochrome-studio';
+import { triggerSelectionHaptic } from '../utils/native-bridge';
+import { ChevronDownIcon, EngineBrandIcon } from './MobileIcons';
+import { TopBarLeftSlot, TopBarRightSlot } from './TopBarSlots';
 import {
-  triggerLightImpactHaptic,
-  triggerSelectionHaptic
-} from '../utils/native-bridge';
-import {
-  ChevronDownIcon,
-  DrawerMenuIcon,
-  EngineBrandIcon,
-  NewChatIcon
-} from './MobileIcons';
-import { resolveTopBarCenterViewModel } from './top-bar-model';
+  resolveTopBarActionVisibility,
+  resolveTopBarCenterViewModel
+} from './top-bar-model';
 
 export interface TopBarProps {
   store: MobileStore;
@@ -34,8 +30,14 @@ export interface TopBarProps {
   t: MobileStrings;
   topInset: number;
   isSplitView: boolean;
+  leftSidebarOpen?: boolean;
+  rightWorkbenchOpen?: boolean;
+  workbenchBadgeCount?: number;
+  isRunning?: boolean;
   chatScrolled: boolean;
   onOpenDrawer: () => void;
+  onToggleLeftSidebar?: () => void;
+  onToggleRightWorkbench?: () => void;
   onOpenModelSheet: () => void;
   onOpenUnconfiguredSetup?: () => void;
   onNewChat: () => void;
@@ -48,15 +50,23 @@ export function TopBar({
   t,
   topInset,
   isSplitView,
+  leftSidebarOpen = true,
+  rightWorkbenchOpen = false,
+  workbenchBadgeCount = 0,
+  isRunning = false,
   chatScrolled,
   onOpenDrawer,
+  onToggleLeftSidebar,
+  onToggleRightWorkbench,
   onOpenModelSheet,
   onOpenUnconfiguredSetup,
   onNewChat
 }: TopBarProps) {
   const vm = resolveTopBarCenterViewModel(store, snapshot, t);
+  const actions = resolveTopBarActionVisibility({ isSplitView, leftSidebarOpen });
   const {
     primaryTitle,
+    conversationTitle,
     showChevron,
     statusLineText,
     statusDotColorKey,
@@ -77,7 +87,7 @@ export function TopBar({
   const dotOpacity = useSharedValue(1);
 
   useEffect(() => {
-    if (shouldPulseDot) {
+    if (shouldPulseDot || (isSplitView && isRunning && !rightWorkbenchOpen)) {
       dotOpacity.value = withRepeat(
         withSequence(
           withTiming(0.38, { duration: 680 }),
@@ -90,7 +100,7 @@ export function TopBar({
       cancelAnimation(dotOpacity);
       dotOpacity.value = 1;
     }
-  }, [dotOpacity, shouldPulseDot]);
+  }, [dotOpacity, isRunning, isSplitView, rightWorkbenchOpen, shouldPulseDot]);
 
   const pulseDotStyle = useAnimatedStyle(() => ({
     opacity: dotOpacity.value
@@ -103,46 +113,24 @@ export function TopBar({
         {
           backgroundColor: palette.canvas,
           paddingTop: topInset,
-          borderBottomColor: chatScrolled ? palette.hairline : 'transparent'
+          borderBottomColor: isSplitView || chatScrolled ? palette.hairline : 'transparent'
         }
       ]}
     >
       <View style={styles.bar}>
-        {/* Left Slot: 36×36pt Menu Button (hitSlop=6 -> 48dp target, balanced spacer in split view) */}
-        {!isSplitView ? (
-          <Pressable
-            onPress={() => {
-              triggerSelectionHaptic(snapshot.hapticsEnabled);
-              onOpenDrawer();
-            }}
-            hitSlop={6}
-            accessibilityRole="button"
-            accessibilityLabel="Open workspace drawer"
-            style={({ pressed }) => [
-              styles.circleBtn,
-              {
-                backgroundColor: pressed ? palette.pressed : 'transparent'
-              }
-            ]}
-          >
-            <DrawerMenuIcon size={20} color={palette.inkPrimary} />
-            {hasBackgroundApproval ? (
-              <View
-                style={[
-                  styles.approvalAlertDot,
-                  {
-                    backgroundColor: palette.amber,
-                    borderColor: palette.canvas
-                  }
-                ]}
-              />
-            ) : null}
-          </Pressable>
-        ) : (
-          <View style={styles.splitBalanceSpacer} />
-        )}
+        <TopBarLeftSlot
+          actions={actions}
+          palette={palette}
+          t={t}
+          hapticsEnabled={snapshot.hapticsEnabled}
+          leftSidebarOpen={leftSidebarOpen}
+          isCurrentChatEmpty={isCurrentChatEmpty}
+          hasBackgroundApproval={hasBackgroundApproval}
+          onOpenDrawer={onOpenDrawer}
+          onToggleLeftSidebar={onToggleLeftSidebar}
+          onNewChat={onNewChat}
+        />
 
-        {/* Center Slot: Unified Context Trigger (Single-line when idle/unconfigured; 2-line on host/running) */}
         <Pressable
           onPress={() => {
             triggerSelectionHaptic(snapshot.hapticsEnabled);
@@ -161,118 +149,108 @@ export function TopBar({
             pressed ? { opacity: 0.72 } : null
           ]}
         >
-          <View style={styles.primaryTitleRow}>
-            {!isUnconfigured ? (
-              <EngineBrandIcon
-                engineType={vm.activeEngineType}
-                size={14}
-                color={palette.inkPrimary}
-              />
-            ) : null}
-            <Text
-              numberOfLines={1}
-              ellipsizeMode="tail"
-              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-              style={[styles.primaryTitle, { color: palette.inkPrimary }]}
-            >
-              {primaryTitle}
-            </Text>
-            {showChevron ? (
-              <ChevronDownIcon size={13} color={palette.inkMuted} />
-            ) : null}
-          </View>
+          {isSplitView && conversationTitle ? (
+            <>
+              <View style={styles.primaryTitleRow}>
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                  style={[styles.primaryTitle, { color: palette.inkPrimary }]}
+                >
+                  {conversationTitle}
+                </Text>
+              </View>
+              <View style={styles.statusSubRow}>
+                <Animated.View
+                  style={[
+                    styles.statusDot,
+                    { backgroundColor: statusDotColor },
+                    pulseDotStyle
+                  ]}
+                />
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                  style={[styles.statusLabel, { color: palette.inkSecondary }]}
+                >
+                  {statusLineText ? `${primaryTitle} · ${statusLineText}` : primaryTitle}
+                </Text>
+              </View>
+            </>
+          ) : (
+            <>
+              <View style={styles.primaryTitleRow}>
+                {!isUnconfigured ? (
+                  <EngineBrandIcon
+                    engineType={vm.activeEngineType}
+                    size={14}
+                    color={palette.inkPrimary}
+                  />
+                ) : null}
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                  style={[styles.primaryTitle, { color: palette.inkPrimary }]}
+                >
+                  {primaryTitle}
+                </Text>
+                {showChevron && !isSplitView ? (
+                  <ChevronDownIcon size={13} color={palette.inkMuted} />
+                ) : null}
+              </View>
 
-          {statusLineText ? (
-            <View style={styles.statusSubRow}>
-              <Animated.View
-                style={[
-                  styles.statusDot,
-                  { backgroundColor: statusDotColor },
-                  pulseDotStyle
-                ]}
-              />
-              <Text
-                numberOfLines={1}
-                ellipsizeMode="tail"
-                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                style={[styles.statusLabel, { color: palette.inkSecondary }]}
-              >
-                {statusLineText}
-              </Text>
-            </View>
-          ) : null}
+              {statusLineText ? (
+                <View style={styles.statusSubRow}>
+                  <Animated.View
+                    style={[
+                      styles.statusDot,
+                      { backgroundColor: statusDotColor },
+                      pulseDotStyle
+                    ]}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                    maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+                    style={[styles.statusLabel, { color: palette.inkSecondary }]}
+                  >
+                    {statusLineText}
+                  </Text>
+                </View>
+              ) : null}
+            </>
+          )}
         </Pressable>
 
-        {/* Right Slot: 36×36pt New Chat Button (legible muted tone when stage already empty) */}
-        <Pressable
-          disabled={isCurrentChatEmpty}
-          onPress={() => {
-            triggerLightImpactHaptic(snapshot.hapticsEnabled);
-            onNewChat();
-          }}
-          hitSlop={6}
-          accessibilityRole="button"
-          accessibilityLabel={t.newSession}
-          accessibilityState={{ disabled: isCurrentChatEmpty }}
-          style={({ pressed }) => [
-            styles.circleBtn,
-            {
-              backgroundColor:
-                !isCurrentChatEmpty && pressed
-                  ? palette.pressed
-                  : 'transparent',
-              opacity: isCurrentChatEmpty ? (palette.isDark ? 0.78 : 0.68) : 1
-            }
-          ]}
-        >
-          <NewChatIcon
-            size={19}
-            color={
-              isCurrentChatEmpty
-                ? palette.isDark
-                  ? palette.inkSecondary
-                  : palette.inkMuted
-                : palette.inkPrimary
-            }
-          />
-        </Pressable>
+        <TopBarRightSlot
+          actions={actions}
+          palette={palette}
+          t={t}
+          hapticsEnabled={snapshot.hapticsEnabled}
+          rightWorkbenchOpen={rightWorkbenchOpen}
+          workbenchBadgeCount={workbenchBadgeCount}
+          isRunning={isRunning}
+          isCurrentChatEmpty={isCurrentChatEmpty}
+          pulseDotStyle={pulseDotStyle}
+          onToggleRightWorkbench={onToggleRightWorkbench}
+          onNewChat={onNewChat}
+        />
       </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  outer: {
-    borderBottomWidth: STUDIO_METRICS.hairlineWidth
-  },
+  outer: { borderBottomWidth: STUDIO_METRICS.hairlineWidth },
   bar: {
     height: STUDIO_METRICS.topBarHeight,
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: STUDIO_SPACING.lg,
     gap: STUDIO_SPACING.md
-  },
-  circleBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0
-  },
-  splitBalanceSpacer: {
-    width: 36,
-    height: 36,
-    flexShrink: 0
-  },
-  approvalAlertDot: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    width: 7,
-    height: 7,
-    borderRadius: 3.5,
-    borderWidth: 1.5
   },
   centerTrigger: {
     flex: 1,

@@ -163,5 +163,21 @@ export const ZH_CN_CHAT: MobileChatStrings = {
   agentGoLoginHint: (agentName) => `请在电脑端打开 ${agentName} 完成登录后自动就绪`,
   agentReadyLabel: '就绪',
   agentSubmodelHeading: '子模型',
-  agentThinkingDepthHeading: '思考深度'
+  agentThinkingDepthHeading: '思考深度',
+
+  workbenchChangesTab: '变更',
+  workbenchCanvasTab: '画布',
+  workbenchActivityTab: '动态',
+  workbenchToggleLabel: '切换右侧工作台',
+  workbenchLeftSidebarToggleLabel: '切换左侧边栏',
+  workbenchEmptyChangesTitle: '暂无代码变更',
+  workbenchEmptyChangesBody: '当本机电脑修改文件或生成补丁时，Diff 会自动汇总到这里。',
+  workbenchEmptyCanvasTitle: '暂无预览画布',
+  workbenchEmptyCanvasBody: 'HTML 界面、SVG 图形或 Mermaid 图表可在这里实时预览。',
+  workbenchEmptyActivityTitle: '暂无实时动态',
+  workbenchEmptyActivityBody: '执行计划、多智能体进度与工具调用步骤会在此处呈现。',
+  workbenchPlanSectionTitle: '执行计划',
+  workbenchToolsSectionTitle: '工具时间线',
+  workbenchSendShortcutHint: '⌘⏎ 发送',
+  workbenchReasoningLabel: '思考'
 };

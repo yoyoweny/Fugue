@@ -19,6 +19,7 @@ import {
   triggerSuccessHaptic,
   triggerWarningHaptic
 } from '../utils/native-bridge';
+import { HoverablePressable } from './HoverablePressable';
 import {
   CloseIcon,
   NewChatIcon,
@@ -156,7 +157,14 @@ export function LeftDrawer({
     '';
 
   const headerBlock = (
-    <View style={styles.topToolbarRow}>
+    <View
+      style={[
+        styles.topToolbarRow,
+        isSplitView
+          ? [styles.splitTopToolbarRow, { borderBottomColor: palette.hairline }]
+          : null
+      ]}
+    >
       <View style={[styles.searchBar, { backgroundColor: palette.field }]}>
         <SearchIcon size={15} color={palette.inkMuted} />
         <TextInput
@@ -176,15 +184,18 @@ export function LeftDrawer({
         ) : null}
       </View>
 
-      <Pressable
+      <HoverablePressable
         onPress={handleCreateNewChat}
         hitSlop={6}
+        hoverColor={palette.field}
+        pressedColor={palette.field}
+        baseColor={palette.elevated}
         accessibilityRole="button"
         accessibilityLabel={t.newSession}
-        style={({ pressed }) => [styles.toolbarNewChatBtn, { backgroundColor: pressed ? palette.field : palette.elevated }]}
+        style={styles.toolbarNewChatBtn}
       >
         <NewChatIcon size={17} color={palette.inkPrimary} />
-      </Pressable>
+      </HoverablePressable>
     </View>
   );
 
@@ -224,12 +235,14 @@ export function LeftDrawer({
         }
       ]}
     >
-      <Pressable
+      <HoverablePressable
         onPress={() => {
           triggerSelectionHaptic(snapshot.hapticsEnabled);
           closeDrawerIfCompact();
           onOpenSettings('account_sync');
         }}
+        hoverColor={palette.pressed}
+        pressedColor={palette.pressed}
         accessibilityRole="button"
         style={styles.accountFooterBtn}
       >
@@ -252,17 +265,19 @@ export function LeftDrawer({
             </Text>
           ) : null}
         </View>
-      </Pressable>
+      </HoverablePressable>
 
       <View style={[styles.footerDivider, { backgroundColor: palette.hairline }]} />
 
-      <Pressable
+      <HoverablePressable
         onPress={() => {
           triggerSelectionHaptic(snapshot.hapticsEnabled);
           closeDrawerIfCompact();
           onOpenSettings('home');
         }}
         hitSlop={6}
+        hoverColor={palette.pressed}
+        pressedColor={palette.pressed}
         accessibilityRole="button"
         accessibilityLabel={t.settingsTitle}
         style={styles.settingsGearBtn}
@@ -271,7 +286,7 @@ export function LeftDrawer({
         {snapshot.latestUpdateInfo?.hasUpdate ? (
           <View style={[styles.updateDot, { backgroundColor: palette.emerald }]} />
         ) : null}
-      </Pressable>
+      </HoverablePressable>
     </View>
   );
 
@@ -281,13 +296,23 @@ export function LeftDrawer({
         styles.container,
         {
           backgroundColor: palette.rail,
-          paddingTop: Math.max(STUDIO_SPACING.md, insets.top + STUDIO_SPACING.xs)
+          paddingTop: isSplitView
+            ? insets.top
+            : Math.max(STUDIO_SPACING.md, insets.top + STUDIO_SPACING.xs)
         }
       ]}
     >
       {headerCloseGesture ? <GestureDetector gesture={headerCloseGesture}>{headerBlock}</GestureDetector> : headerBlock}
 
-      <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={[
+          styles.scrollContent,
+          isSplitView ? { paddingTop: STUDIO_SPACING.sm } : null
+        ]}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
         {hostsCloseGesture ? <GestureDetector gesture={hostsCloseGesture}>{hostsSectionBlock}</GestureDetector> : hostsSectionBlock}
 
         <DrawerConversationsSection

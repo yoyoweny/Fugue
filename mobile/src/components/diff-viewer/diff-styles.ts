@@ -84,25 +84,38 @@ export const diffViewerStyles = StyleSheet.create({
     justifyContent: 'center'
   },
   pillsContainer: {
+    position: 'relative',
     paddingBottom: STUDIO_SPACING.sm
   },
   pillsScrollContent: {
-    paddingHorizontal: STUDIO_SPACING.xl,
-    gap: STUDIO_SPACING.md
+    paddingLeft: STUDIO_SPACING.xl,
+    paddingRight: STUDIO_SPACING.section,
+    gap: STUDIO_SPACING.sm
+  },
+  pillsRightFade: {
+    position: 'absolute',
+    top: 0,
+    bottom: STUDIO_SPACING.sm,
+    right: 0,
+    width: 24,
+    flexDirection: 'row'
+  },
+  pillsRightFadeStop: {
+    flex: 1
   },
   filePill: {
-    minHeight: STUDIO_METRICS.minTouchTarget,
-    paddingHorizontal: STUDIO_SPACING.lg,
+    minHeight: 36,
+    paddingHorizontal: STUDIO_SPACING.md + 2,
     borderRadius: STUDIO_METRICS.radiusPill,
     borderWidth: STUDIO_METRICS.hairlineWidth,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: STUDIO_SPACING.sm
+    gap: STUDIO_SPACING.xs + 2
   },
   filePillName: {
-    fontSize: 12.5,
+    fontSize: 12,
     fontWeight: '600',
-    maxWidth: 156
+    maxWidth: 148
   },
   filePillStat: {
     fontSize: 11.5,

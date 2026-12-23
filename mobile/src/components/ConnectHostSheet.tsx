@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Keyboard,
-  KeyboardAvoidingView,
   Platform,
   Pressable,
   ScrollView,
@@ -11,7 +10,8 @@ import {
 } from 'react-native';
 import { useCameraPermissions } from 'expo-camera';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { AndroidSafeModal } from './AndroidSafeModal';
+import { AdaptiveSheetModal, useIsCenteredDialog } from './AdaptiveSheetModal';
+import { HoverablePressable } from './HoverablePressable';
 import type { MobileStore, MobileStoreSnapshot } from '../core';
 import {
   formatLocalizedErrorMessage,
@@ -48,7 +48,7 @@ export interface ConnectHostSheetProps {
   onOpenAccountSignIn?: () => void;
 }
 
-export function ConnectHostSheet({
+function ConnectHostInner({
   visible,
   store,
   snapshot,
@@ -59,6 +59,7 @@ export function ConnectHostSheet({
   onOpenAccountSignIn
 }: ConnectHostSheetProps) {
   const insets = useSafeAreaInsets();
+  const isCentered = useIsCenteredDialog();
   const effectiveLocale: ResolvedMobileLocale =
     locale ?? resolveMobileStrings(snapshot.localePreference).locale;
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
@@ -142,57 +143,36 @@ export function ConnectHostSheet({
   );
 
   return (
-    <AndroidSafeModal
-      visible={visible}
-      transparent
-      statusBarTranslucent={true}
-      animationType="slide"
-      onRequestClose={onClose}
+    <View
+      style={{
+        flexShrink: 1,
+        paddingTop: isCentered ? STUDIO_SPACING.lg : STUDIO_SPACING.xs,
+        paddingBottom: keyboardVisible
+          ? STUDIO_SPACING.lg
+          : isCentered
+            ? STUDIO_SPACING.lg
+            : Math.max(STUDIO_SPACING.xl, insets.bottom + STUDIO_SPACING.md)
+      }}
     >
-      <KeyboardAvoidingView style={styles.modalRoot} behavior="padding">
-        <Pressable
-          style={[styles.scrim, { backgroundColor: palette.scrim }]}
-          onPress={onClose}
-        />
-
-        <View
-          style={[
-            styles.sheet,
-            {
-              backgroundColor: palette.canvas,
-              borderTopColor: palette.hairline,
-              paddingBottom: keyboardVisible
-                ? STUDIO_SPACING.lg
-                : Math.max(STUDIO_SPACING.xl, insets.bottom + STUDIO_SPACING.md)
-            }
-          ]}
+      <View style={styles.headerRow}>
+        <Text
+          maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
+          style={[styles.sheetTitle, { color: palette.inkPrimary }]}
         >
-          <View style={styles.handleRow}>
-            <View
-              style={[
-                styles.dragHandle,
-                { backgroundColor: palette.hairlineStrong }
-              ]}
-            />
-          </View>
-
-          <View style={styles.headerRow}>
-            <Text
-              maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-              style={[styles.sheetTitle, { color: palette.inkPrimary }]}
-            >
-              {t.connectHostSheetTitle}
-            </Text>
-            <Pressable
-              onPress={onClose}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel={t.close}
-              style={styles.closeBtn}
-            >
-              <CloseIcon size={18} color={palette.inkSecondary} />
-            </Pressable>
-          </View>
+          {t.connectHostSheetTitle}
+        </Text>
+        <HoverablePressable
+          onPress={onClose}
+          hitSlop={6}
+          hoverColor={palette.pressed}
+          pressedColor={palette.pressed}
+          accessibilityRole="button"
+          accessibilityLabel={t.close}
+          style={styles.closeBtn}
+        >
+          <CloseIcon size={18} color={palette.inkSecondary} />
+        </HoverablePressable>
+      </View>
 
           <ScrollView
             style={styles.scroll}
@@ -295,24 +275,25 @@ export function ConnectHostSheet({
               </View>
             )}
           </ScrollView>
-        </View>
-      </KeyboardAvoidingView>
-    </AndroidSafeModal>
+    </View>
+  );
+}
+
+export function ConnectHostSheet(props: ConnectHostSheetProps) {
+  return (
+    <AdaptiveSheetModal
+      visible={props.visible}
+      onClose={props.onClose}
+      palette={props.palette}
+      dialogKind="connect"
+      backgroundColor={props.palette.canvas}
+    >
+      <ConnectHostInner {...props} />
+    </AdaptiveSheetModal>
   );
 }
 
 const styles = StyleSheet.create({
-  modalRoot: { flex: 1, justifyContent: 'flex-end' },
-  scrim: { ...StyleSheet.absoluteFillObject },
-  sheet: {
-    maxHeight: '86%',
-    borderTopLeftRadius: STUDIO_METRICS.sheetRadius,
-    borderTopRightRadius: STUDIO_METRICS.sheetRadius,
-    borderTopWidth: STUDIO_METRICS.hairlineWidth,
-    paddingTop: STUDIO_SPACING.md
-  },
-  handleRow: { alignItems: 'center', paddingVertical: STUDIO_SPACING.xs },
-  dragHandle: { width: 36, height: 4, borderRadius: 2 },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',

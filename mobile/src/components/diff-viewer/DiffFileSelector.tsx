@@ -8,12 +8,13 @@ import { extractBasename, type DiffLocalizedLabels } from './diff-parse-helpers'
 import { diffViewerStyles as styles } from './diff-styles';
 
 export interface DiffFileSelectorProps {
-  diffs: MobileDiffEntry[];
+  diffs: readonly MobileDiffEntry[];
   activeDiff: MobileDiffEntry;
   metaLines: string[];
   metaExpanded: boolean;
   activeHunkIndex: number;
   totalHunks: number;
+  fadeEdgeColor?: string;
   palette: StudioPalette;
   labels: DiffLocalizedLabels;
   hapticsEnabled: boolean;
@@ -29,6 +30,7 @@ export function DiffFileSelector({
   metaExpanded,
   activeHunkIndex,
   totalHunks,
+  fadeEdgeColor,
   palette,
   labels,
   hapticsEnabled,
@@ -96,6 +98,19 @@ export function DiffFileSelector({
             );
           })}
         </ScrollView>
+        {diffs.length > 1 ? (
+          <View pointerEvents="none" style={styles.pillsRightFade}>
+            {[0.18, 0.52, 0.88].map((opacity, idx) => (
+              <View
+                key={idx}
+                style={[
+                  styles.pillsRightFadeStop,
+                  { backgroundColor: fadeEdgeColor ?? palette.rail, opacity }
+                ]}
+              />
+            ))}
+          </View>
+        ) : null}
       </View>
 
       {/* File Path + Collapsible Git Meta Toggle + Prev/Next Hunk Navigation */}

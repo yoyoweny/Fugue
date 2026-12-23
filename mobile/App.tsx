@@ -15,7 +15,6 @@ import {
   Platform,
   Pressable,
   StyleSheet,
-  Text,
   useWindowDimensions,
   View
 } from 'react-native';
@@ -39,10 +38,8 @@ import {
   SafeAreaProvider,
   useSafeAreaInsets
 } from 'react-native-safe-area-context';
-import {
-  AndroidSafeModal,
-  ModalPortalProvider
-} from './src/components/AndroidSafeModal';
+import { ModalPortalProvider } from './src/components/AndroidSafeModal';
+import { AdaptiveStartSetupSheet } from './src/components/AdaptiveStartSetupSheet';
 import {
   ConnectHostSheet,
   type ConnectHostTabId
@@ -50,24 +47,23 @@ import {
 import { LeftDrawer } from './src/components/LeftDrawer';
 import { MobileActionSheet } from './src/components/MobileActionSheet';
 import { MobileComposer } from './src/components/MobileComposer';
-import {
-  ChevronRightIcon,
-  CloseIcon,
-  LaptopHostIcon,
-  SparkleEngineIcon,
-  UserCircleIcon
-} from './src/components/MobileIcons';
+import { resolveWideComposerToolbarModel } from './src/components/composer/wide-composer-model';
 import { ModelEngineSheet } from './src/components/ModelEngineSheet';
 import { QuickProviderSheet } from './src/components/QuickProviderSheet';
 import { TopBar } from './src/components/TopBar';
+import { RightWorkbenchPanel } from './src/components/workbench/RightWorkbenchPanel';
 import {
+  applySnapshotScenarioToStore,
   emitMobileBootEvent,
   initMobileDiagnostics,
-  MobileStore,
+  type MobileStore,
   POCKET_DIRECT_NODE_ID,
+  resolveSnapshotScenario,
   syncMobileDiagnosticsEnabled,
   type DirectVendorSlotId
 } from './src/core';
+import { useAdaptiveWorkbenchState } from './src/hooks/useAdaptiveWorkbenchState';
+import { useHardwareKeyboardShortcuts } from './src/hooks/useHardwareKeyboardShortcuts';
 import {
   formatCompactModelShortName,
   resolveMobileStrings
@@ -80,54 +76,29 @@ import {
   type SettingsRouteId
 } from './src/screens/settings/SettingsNavigator';
 import {
+  resolveAdaptiveLayout,
   resolveTypographyScale,
   STUDIO_METRICS,
-  STUDIO_SPACING,
   useStudioTheme
 } from './src/theme/monochrome-studio';
 import {
-  createFileSystemDocumentStore,
-  createSecureMobileStorageAdapter,
-  registerDevicePushTokenAsync,
-  triggerSelectionHaptic,
-  type VoiceSttCredentials
-} from './src/utils/native-bridge';
-
-function resolveDefaultMobileDeviceName(platform: 'ios' | 'android'): string {
-  if (platform === 'android') {
-    const model = (Platform.constants as { Model?: string } | undefined)?.Model?.trim();
-    return model ? `Android (${model})` : 'Fugue Go Android';
-  }
-  const idiom = (Platform.constants as { interfaceIdiom?: string } | undefined)
-    ?.interfaceIdiom;
-  if (idiom === 'pad') {
-    return 'iPad';
-  }
-  if (idiom) {
-    return 'iPhone';
-  }
-  return 'Fugue Go iPhone';
-}
-
-function createProductionMobileStore(): MobileStore {
-  const platform = Platform.OS === 'android' ? 'android' : 'ios';
-  return new MobileStore({
-    platform,
-    deviceName: resolveDefaultMobileDeviceName(platform),
-    encryptRelayRpc: true,
-    storage: createSecureMobileStorageAdapter(),
-    documentStore: createFileSystemDocumentStore()
-  });
-}
+  buildVoiceSttCredentials,
+  createProductionMobileStore
+} from './src/utils/app-boot';
+import { registerDevicePushTokenAsync } from './src/utils/native-bridge';
 
 function FugueMobileShell({ store }: { store: MobileStore }) {
+  const [initialScenarioUi] = useState(() => {
+    const scenario = resolveSnapshotScenario();
+    return scenario ? applySnapshotScenarioToStore(store, scenario) : null;
+  });
   const snapshot = useSyncExternalStore(
     store.subscribe,
     store.getSnapshot,
     store.getSnapshot
   );
   const insets = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
 
   const palette = useStudioTheme(snapshot.themePreference, snapshot.themeTint);
   const typography = useMemo(
@@ -139,7 +110,54 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
     [snapshot.localePreference]
   );
 
-  const isSplitView = width >= STUDIO_METRICS.splitBreakpoint;
+  // Active workspace projections (pure helpers before layout/workbench hooks)
+  const stage = resolveUnifiedChatStageState(store, snapshot);
+  const {
+    isPocket,
+    activeStandalone,
+    hostCache,
+    activeHostDevice: hostDevice,
+    activeLanHost: lanHost,
+    activeProjectId,
+    activeAgentId,
+    activeHostAgent: activeRemoteAgent,
+    messages: activeMessages,
+    artifacts: activeArtifacts,
+    diffs: activeDiffs,
+    activePlan,
+    activeSwarm,
+    isHostOfflineOrReconnecting,
+    isOfflinePocketFallback,
+    defaultEngineType
+  } = stage;
+
+  const activeToolSteps = useMemo(
+    () => activeMessages.flatMap((msg) => msg.toolSteps ?? []),
+    [activeMessages]
+  );
+  const activeConversationKey = isPocket
+    ? `pocket:${activeStandalone?.sessionId ?? 'default'}`
+    : `host:${snapshot.selectedNodeId}:${activeAgentId ?? 'none'}`;
+
+  const baseLayout = resolveAdaptiveLayout(width, height);
+  const workbench = useAdaptiveWorkbenchState({
+    isSplitView: baseLayout.isSplitView,
+    isWideWorkbench: baseLayout.isWideWorkbench,
+    activeConversationKey,
+    diffs: activeDiffs,
+    artifacts: activeArtifacts,
+    activePlan,
+    activeSwarm,
+    toolSteps: activeToolSteps,
+    initialLeftSidebarOpen: initialScenarioUi?.initialLeftSidebarOpen ?? true,
+    initialWorkbenchPref: initialScenarioUi?.initialWorkbenchPref ?? 'auto',
+    initialTab: initialScenarioUi?.initialWorkbenchTab
+  });
+  const layout = resolveAdaptiveLayout(width, height, {
+    leftSidebarOpen: workbench.leftSidebarOpen,
+    rightWorkbenchOpen: workbench.rightWorkbenchOpen
+  });
+  const isSplitView = layout.isSplitView;
   const drawerWidth = Math.min(Math.round(width * 0.82), 312);
 
   // Gesture Drawer & Reduce Motion state
@@ -150,12 +168,18 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
   const drawerDragStartX = useSharedValue(-drawerWidth);
   const reduceMotionSv = useSharedValue(false);
 
-  // Bottom Sheets & Settings Navigator state
+  // Bottom Sheets & Centered Dialogs state
   const [connectHostState, setConnectHostState] = useState<{
     visible: boolean;
     tab: ConnectHostTabId;
   }>({ visible: false, tab: 'qr' });
-  const [modelSheetOpen, setModelSheetOpen] = useState(false);
+  const [modelSheetState, setModelSheetState] = useState<{
+    visible: boolean;
+    initialSegment: 'models' | 'computers';
+  }>(() => ({
+    visible: Boolean(initialScenarioUi?.openModelSheet),
+    initialSegment: 'models'
+  }));
   const [quickProviderOpen, setQuickProviderOpen] = useState(false);
   const [startSetupSheetOpen, setStartSetupSheetOpen] = useState(false);
   const [settingsState, setSettingsState] = useState<{
@@ -167,24 +191,28 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
   // Coordination signals between Chrome & MobileChatScreen
   const [chatScrolled, setChatScrolled] = useState(false);
   const [scrollToBottomSeq, setScrollToBottomSeq] = useState(0);
+  const [sendCommandSeq, setSendCommandSeq] = useState(0);
   const [swarmSheetRequest, setSwarmSheetRequest] = useState<{
     seq: number;
     tab: 'swarm' | 'diff';
   } | null>(null);
   const [dismissedSummaryNoticeId, setDismissedSummaryNoticeId] = useState<string | null>(null);
 
-  // Initialize overlay/error hooks immediately, then sync persisted opt-in before app.boot
+  // Initialize diagnostics and hydrate persisted storage (skipped when snapshot scenario is active)
   useEffect(() => {
     initMobileDiagnostics({
       platform: store.getSnapshot().platform,
       enabled: false
     });
+    if (initialScenarioUi) {
+      return;
+    }
     void store.hydrateFromStorage().finally(() => {
       const hydrated = store.getSnapshot();
       syncMobileDiagnosticsEnabled(hydrated.anonymousDiagnosticsEnabled);
       emitMobileBootEvent(hydrated);
     });
-  }, [store]);
+  }, [initialScenarioUi, store]);
 
   // Subscribe to system Reduce Motion preference
   useEffect(() => {
@@ -340,13 +368,17 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
         setConnectHostState((prev) => ({ ...prev, visible: false }));
         return true;
       }
-      if (modelSheetOpen) {
-        setModelSheetOpen(false);
+      if (modelSheetState.visible) {
+        setModelSheetState((prev) => ({ ...prev, visible: false }));
         return true;
       }
       if (settingsState.visible) {
         // Defer to SettingsNavigator's LIFO BackHandler so sub-pages pop to 'home' before onClose().
         return false;
+      }
+      if (isSplitView && workbench.rightWorkbenchOpen && layout.rightWorkbenchMode === 'overlay') {
+        workbench.closeRightWorkbench();
+        return true;
       }
       if (!isSplitView && drawerOpen) {
         animateDrawer(false);
@@ -360,10 +392,12 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
     connectHostState.visible,
     drawerOpen,
     isSplitView,
-    modelSheetOpen,
+    layout.rightWorkbenchMode,
+    modelSheetState.visible,
     quickProviderOpen,
     settingsState.visible,
-    startSetupSheetOpen
+    startSetupSheetOpen,
+    workbench
   ]);
 
   const openConnectHost = useCallback((initialTab: ConnectHostTabId = 'qr') => {
@@ -501,23 +535,6 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
     };
   });
 
-  // Active workspace context for TopBar, MobileActionSheet & MobileComposer
-  const stage = resolveUnifiedChatStageState(store, snapshot);
-  const {
-    isPocket,
-    activeStandalone,
-    hostCache,
-    activeHostDevice: hostDevice,
-    activeLanHost: lanHost,
-    activeProjectId,
-    activeAgentId,
-    activeHostAgent: activeRemoteAgent,
-    messages: activeMessages,
-    activeSwarm,
-    isOfflinePocketFallback,
-    defaultEngineType
-  } = stage;
-
   const latestSummaryNotice = useMemo(() => {
     const notice = computeMobileHandoffDisplay(activeMessages, locale, defaultEngineType).latestSummaryNotice;
     if (!notice || notice.id === dismissedSummaryNoticeId) return null;
@@ -565,31 +582,22 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
     ? Boolean(hostDevice?.online ?? lanHost?.online)
     : undefined;
 
-  const sttCredentials = useMemo<VoiceSttCredentials>(() => {
-    const out: VoiceSttCredentials = {};
-    const openAiCred = snapshot.directCredentials.openai;
-    if (openAiCred?.apiKey?.trim()) {
-      out.openAi = {
-        apiKey: openAiCred.apiKey,
-        ...(openAiCred.baseUrl ? { baseUrl: openAiCred.baseUrl } : {})
-      };
-    }
-    const geminiCred = snapshot.directCredentials.gemini;
-    if (geminiCred?.apiKey?.trim()) {
-      out.gemini = {
-        apiKey: geminiCred.apiKey,
-        ...(geminiCred.baseUrl ? { baseUrl: geminiCred.baseUrl } : {})
-      };
-    }
-    const customCred = snapshot.directCredentials.custom;
-    if (customCred?.apiKey?.trim()) {
-      out.custom = {
-        apiKey: customCred.apiKey,
-        ...(customCred.baseUrl ? { baseUrl: customCred.baseUrl } : {})
-      };
-    }
-    return out;
-  }, [snapshot.directCredentials]);
+  const wideToolbarModel = useMemo(
+    () =>
+      resolveWideComposerToolbarModel({
+        store,
+        snapshot,
+        locale,
+        viewportWidth: width,
+        isOfflinePocketFallback
+      }),
+    [isOfflinePocketFallback, locale, snapshot, store, width]
+  );
+
+  const sttCredentials = useMemo(
+    () => buildVoiceSttCredentials(snapshot.directCredentials),
+    [snapshot.directCredentials]
+  );
 
   const handleNewChat = useCallback(() => {
     if (isPocket || isOfflinePocketFallback) {
@@ -628,6 +636,97 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
     t.newSession
   ]);
 
+  const shortcutHandlers = useMemo(
+    () => ({
+      onNewChat: handleNewChat,
+      onToggleLeftSidebar: workbench.toggleLeftSidebar,
+      onToggleRightWorkbench: workbench.toggleRightWorkbench,
+      onOpenSettings: () => openSettings('home'),
+      onDismissTopModal: () => {
+        if (startSetupSheetOpen) {
+          setStartSetupSheetOpen(false);
+          return;
+        }
+        if (quickProviderOpen) {
+          setQuickProviderOpen(false);
+          return;
+        }
+        if (connectHostState.visible) {
+          setConnectHostState((prev) => ({ ...prev, visible: false }));
+          return;
+        }
+        if (modelSheetState.visible) {
+          setModelSheetState((prev) => ({ ...prev, visible: false }));
+          return;
+        }
+        if (settingsState.visible) {
+          setSettingsState((prev) => ({ ...prev, visible: false }));
+          return;
+        }
+        if (workbench.rightWorkbenchOpen && layout.rightWorkbenchMode === 'overlay') {
+          workbench.closeRightWorkbench();
+        }
+      },
+      onSendMessage: () => setSendCommandSeq((s) => s + 1)
+    }),
+    [
+      connectHostState.visible,
+      handleNewChat,
+      layout.rightWorkbenchMode,
+      modelSheetState.visible,
+      openSettings,
+      quickProviderOpen,
+      settingsState.visible,
+      startSetupSheetOpen,
+      workbench
+    ]
+  );
+
+  useHardwareKeyboardShortcuts(isSplitView, shortcutHandlers);
+
+  const sharedWorkbenchProps = {
+    visible: workbench.rightWorkbenchOpen,
+    width: layout.rightWorkbenchWidth,
+    topInset: insets.top,
+    activeTab: workbench.activeTab,
+    onSelectTab: workbench.setActiveTab,
+    onClose: workbench.closeRightWorkbench,
+    diffs: activeDiffs,
+    selectedDiffId: workbench.selectedDiffId,
+    onSelectDiffId: workbench.setSelectedDiffId,
+    artifacts: activeArtifacts,
+    selectedArtifactId: workbench.selectedArtifactId,
+    onSelectArtifactId: workbench.setSelectedArtifactId,
+    plan: activePlan,
+    activeSwarm,
+    toolSteps: activeToolSteps,
+    selectedToolCallId: workbench.selectedToolCallId,
+    isRunning,
+    readOnlyOffline: isOfflinePocketFallback || isHostOfflineOrReconnecting,
+    palette,
+    typography,
+    t,
+    locale,
+    hapticsEnabled: snapshot.hapticsEnabled,
+    onConfirmExecutePlan: () => {
+      void store
+        .sendPrompt(
+          locale === 'zh-CN'
+            ? '确认当前方案，请开始执行。'
+            : 'Approve this plan and proceed to build.'
+        )
+        .catch(() => undefined);
+    },
+    onAdjustPlanInComposer: () => {
+      store.setDraftForActiveTarget(
+        locale === 'zh-CN' ? '请调整当前方案：' : 'Adjust the plan: '
+      );
+    },
+    onStopAllSwarm: () => {
+      void store.stopAllSwarmOnHost().catch(() => undefined);
+    }
+  };
+
   const mainStageContent = (
     <View style={styles.flexOne}>
       <TopBar
@@ -637,9 +736,17 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
         t={t}
         topInset={insets.top}
         isSplitView={isSplitView}
+        leftSidebarOpen={workbench.leftSidebarOpen}
+        rightWorkbenchOpen={workbench.rightWorkbenchOpen}
+        workbenchBadgeCount={workbench.badgeCount}
+        isRunning={isRunning}
         chatScrolled={chatScrolled}
         onOpenDrawer={() => animateDrawer(true)}
-        onOpenModelSheet={() => setModelSheetOpen(true)}
+        onToggleLeftSidebar={workbench.toggleLeftSidebar}
+        onToggleRightWorkbench={workbench.toggleRightWorkbench}
+        onOpenModelSheet={() =>
+          setModelSheetState({ visible: true, initialSegment: 'models' })
+        }
         onOpenUnconfiguredSetup={() => setStartSetupSheetOpen(true)}
         onNewChat={handleNewChat}
       />
@@ -656,21 +763,29 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
             typography={typography}
             t={t}
             locale={locale}
+            isSplitView={isSplitView}
+            readingMaxWidth={layout.readingMaxWidth}
+            stageHorizontalPadding={layout.stageHorizontalPadding}
             swarmSheetRequest={swarmSheetRequest}
             scrollToBottomRequestSeq={scrollToBottomSeq}
             onScrollElevatedChange={setChatScrolled}
+            onOpenWorkbenchTarget={workbench.openWorkbenchTarget}
             onOpenConnectHost={openConnectHost}
-            onOpenModelSheet={() => setModelSheetOpen(true)}
+            onOpenModelSheet={() =>
+              setModelSheetState({ visible: true, initialSegment: 'models' })
+            }
             onOpenQuickProvider={() => setQuickProviderOpen(true)}
             onOpenSettings={openSettings}
           />
         </View>
 
-        {/* Centered BottomThumbDock (maxWidth 740pt in split/landscape view) */}
+        {/* Centered BottomThumbDock (aligned to 688pt reading width on split/workbench viewports) */}
         <View
           style={[
             styles.bottomDockColumn,
-            isSplitView ? styles.bottomDockCentered : null
+            isSplitView
+              ? [styles.bottomDockCentered, { maxWidth: layout.readingMaxWidth }]
+              : null
           ]}
         >
           <MobileComposer
@@ -694,6 +809,9 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
             }
             readonlySetupMode={false}
             isUnconfigured={isUnconfigured}
+            isWideComposer={isSplitView}
+            wideToolbarModel={isSplitView ? wideToolbarModel : undefined}
+            sendCommandSeq={sendCommandSeq}
             contextPillLabel={composerContextLabel}
             contextPillOnlineDot={composerContextOnlineDot}
             sttCredentials={sttCredentials}
@@ -701,7 +819,13 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
             offlinePocketBannerText={isOfflinePocketFallback ? t.pocketDirectFallbackBanner : undefined}
             summaryHandoffNotice={latestSummaryNotice}
             onDismissSummaryHandoff={(id) => setDismissedSummaryNoticeId(id)}
-            onOpenModelSheet={() => setModelSheetOpen(true)}
+            onOpenModelSheet={() =>
+              setModelSheetState({ visible: true, initialSegment: 'models' })
+            }
+            onOpenModelSheetSegment={(segment) =>
+              setModelSheetState({ visible: true, initialSegment: segment })
+            }
+            onSelectReasoningEffort={(effort) => store.setActiveReasoningEffort(effort)}
             onOpenAddModel={() => setQuickProviderOpen(true)}
             dockedTray={
               <MobileActionSheet
@@ -750,6 +874,10 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
               store.retractQueuedPrompt(queueId);
             }}
             onOpenSwarmBoard={() => {
+              if (isSplitView) {
+                workbench.openWorkbenchTarget({ tab: 'activity' });
+                return;
+              }
               setSwarmSheetRequest((prev) => ({
                 seq: (prev?.seq ?? 0) + 1,
                 tab: 'swarm'
@@ -772,32 +900,44 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
       <StatusBar style={palette.isDark ? 'light' : 'dark'} />
 
       {isSplitView ? (
-        /* AdaptiveSplitShell (`width >= 768`): Permanent 284pt LeftDrawer + Right Stage */
-        <View style={styles.splitShellRow}>
-          <View
-            style={[
-              styles.permanentRail,
-              {
-                width: STUDIO_METRICS.splitRailWidth,
-                backgroundColor: palette.rail,
-                borderRightColor: palette.hairline
-              }
-            ]}
-          >
-            <LeftDrawer
-              store={store}
-              snapshot={snapshot}
-              palette={palette}
-              t={t}
-              isSplitView
-              onRequestCloseDrawer={() => undefined}
-              onOpenConnectHost={openConnectHost}
-              onOpenSettings={openSettings}
-              onNewChat={handleNewChat}
-            />
+        /* Adaptive Split / Desktop Workbench (`width >= 768`): Collapsible Left Rail + Center Stage + Right Workbench */
+        <View style={styles.flexOne}>
+          <View style={styles.splitShellRow}>
+            {workbench.leftSidebarOpen ? (
+              <View
+                style={[
+                  styles.permanentRail,
+                  {
+                    width: layout.leftRailWidth,
+                    backgroundColor: palette.rail,
+                    borderRightColor: palette.hairline
+                  }
+                ]}
+              >
+                <LeftDrawer
+                  store={store}
+                  snapshot={snapshot}
+                  palette={palette}
+                  t={t}
+                  isSplitView
+                  onRequestCloseDrawer={() => undefined}
+                  onOpenConnectHost={openConnectHost}
+                  onOpenSettings={openSettings}
+                  onNewChat={handleNewChat}
+                />
+              </View>
+            ) : null}
+
+            <View style={styles.stageColumn}>{mainStageContent}</View>
+
+            {layout.rightWorkbenchMode === 'inline' ? (
+              <RightWorkbenchPanel mode="inline" {...sharedWorkbenchProps} />
+            ) : null}
           </View>
 
-          <View style={styles.stageColumn}>{mainStageContent}</View>
+          {layout.rightWorkbenchMode === 'overlay' ? (
+            <RightWorkbenchPanel mode="overlay" {...sharedWorkbenchProps} />
+          ) : null}
         </View>
       ) : (
         /* GestureDrawerShell (`width < 768`): Safe 20dp Mid-Edge Spring Pan Drawer */
@@ -862,135 +1002,18 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
         </View>
       )}
 
-      {/* Minimal Unconfigured Send Action Sheet (Spec §1.4 — keeps user draft 100% intact) */}
-      <AndroidSafeModal
+      {/* Adaptive Unconfigured Send Action Dialog/Sheet */}
+      <AdaptiveStartSetupSheet
         visible={startSetupSheetOpen}
-        transparent
-        statusBarTranslucent={true}
-        animationType="slide"
-        onRequestClose={() => setStartSetupSheetOpen(false)}
-      >
-        <View style={styles.setupModalRoot}>
-          <Pressable
-            style={[styles.setupScrim, { backgroundColor: palette.scrim }]}
-            onPress={() => setStartSetupSheetOpen(false)}
-          />
-          <View
-            style={[
-              styles.setupSheet,
-              {
-                backgroundColor: palette.rail,
-                borderTopColor: palette.hairline,
-                paddingBottom: Math.max(
-                  STUDIO_SPACING.xl,
-                  insets.bottom + STUDIO_SPACING.md
-                )
-              }
-            ]}
-          >
-            <View style={styles.setupHandleRow}>
-              <View
-                style={[
-                  styles.setupDragHandle,
-                  { backgroundColor: palette.hairlineStrong }
-                ]}
-              />
-            </View>
-
-            <View style={styles.setupHeaderRow}>
-              <Text
-                maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                style={[styles.setupTitle, { color: palette.inkPrimary }]}
-              >
-                {locale === 'zh-CN' ? '开始前先配置' : 'Start chatting'}
-              </Text>
-              <Pressable
-                onPress={() => setStartSetupSheetOpen(false)}
-                hitSlop={8}
-                accessibilityRole="button"
-                accessibilityLabel={t.close}
-                style={styles.setupCloseBtn}
-              >
-                <CloseIcon size={18} color={palette.inkSecondary} />
-              </Pressable>
-            </View>
-
-            <View style={styles.setupActionsList}>
-              <Pressable
-                onPress={() => {
-                  triggerSelectionHaptic(snapshot.hapticsEnabled);
-                  setStartSetupSheetOpen(false);
-                  openConnectHost('qr');
-                }}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.setupActionRow,
-                  {
-                    backgroundColor: pressed ? palette.field : palette.elevated
-                  }
-                ]}
-              >
-                <LaptopHostIcon size={18} color={palette.inkPrimary} />
-                <Text
-                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                  style={[styles.setupActionLabel, { color: palette.inkPrimary }]}
-                >
-                  {t.emptyQuickConnectComputer}
-                </Text>
-                <ChevronRightIcon size={15} color={palette.inkMuted} />
-              </Pressable>
-
-              <Pressable
-                onPress={() => {
-                  triggerSelectionHaptic(snapshot.hapticsEnabled);
-                  setStartSetupSheetOpen(false);
-                  setQuickProviderOpen(true);
-                }}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.setupActionRow,
-                  {
-                    backgroundColor: pressed ? palette.field : palette.elevated
-                  }
-                ]}
-              >
-                <SparkleEngineIcon size={18} color={palette.inkPrimary} />
-                <Text
-                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                  style={[styles.setupActionLabel, { color: palette.inkPrimary }]}
-                >
-                  {t.emptyQuickAddModel}
-                </Text>
-                <ChevronRightIcon size={15} color={palette.inkMuted} />
-              </Pressable>
-
-              <Pressable
-                onPress={() => {
-                  triggerSelectionHaptic(snapshot.hapticsEnabled);
-                  setStartSetupSheetOpen(false);
-                  openSettings('account_sync');
-                }}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.setupActionRow,
-                  {
-                    backgroundColor: pressed ? palette.field : palette.elevated
-                  }
-                ]}
-              >
-                <UserCircleIcon size={18} color={palette.inkPrimary} />
-                <Text
-                  maxFontSizeMultiplier={STUDIO_METRICS.maxChromeFontMultiplier}
-                  style={[styles.setupActionLabel, { color: palette.inkPrimary }]}
-                >
-                  {t.emptyQuickSignInSync}
-                </Text>
-                <ChevronRightIcon size={15} color={palette.inkMuted} />
-              </Pressable>
-            </View>
-          </View>
-        </View>
-      </AndroidSafeModal>
+        palette={palette}
+        t={t}
+        locale={locale}
+        hapticsEnabled={snapshot.hapticsEnabled}
+        onClose={() => setStartSetupSheetOpen(false)}
+        onConnectComputer={() => openConnectHost('qr')}
+        onAddModel={() => setQuickProviderOpen(true)}
+        onSignInSync={() => openSettings('account_sync')}
+      />
 
       {/* Lightweight Quick Provider Setup Modal */}
       <QuickProviderSheet
@@ -1003,15 +1026,16 @@ function FugueMobileShell({ store }: { store: MobileStore }) {
         onClose={() => setQuickProviderOpen(false)}
       />
 
-      {/* Bottom Sheets & Distilled Settings Navigator */}
+      {/* Adaptive Model & Engine Dialog/Sheet */}
       <ModelEngineSheet
-        visible={modelSheetOpen}
+        visible={modelSheetState.visible}
+        initialSegment={modelSheetState.initialSegment}
         store={store}
         snapshot={snapshot}
         palette={palette}
         t={t}
         locale={locale}
-        onClose={() => setModelSheetOpen(false)}
+        onClose={() => setModelSheetState((prev) => ({ ...prev, visible: false }))}
         onOpenConfigureProviders={(slot) => openSettings('providers', slot)}
         onOpenQuickProvider={() => setQuickProviderOpen(true)}
         onOpenConnectHost={(tab = 'qr') => openConnectHost(tab)}
@@ -1105,61 +1129,5 @@ const styles = StyleSheet.create({
     left: 0,
     borderRightWidth: STUDIO_METRICS.hairlineWidth,
     zIndex: 40
-  },
-  setupModalRoot: {
-    flex: 1,
-    justifyContent: 'flex-end'
-  },
-  setupScrim: {
-    ...StyleSheet.absoluteFillObject
-  },
-  setupSheet: {
-    borderTopLeftRadius: STUDIO_METRICS.radiusLg,
-    borderTopRightRadius: STUDIO_METRICS.radiusLg,
-    borderTopWidth: STUDIO_METRICS.hairlineWidth,
-    paddingHorizontal: STUDIO_SPACING.xl,
-    paddingTop: STUDIO_SPACING.md,
-    gap: STUDIO_SPACING.md
-  },
-  setupHandleRow: {
-    alignItems: 'center',
-    paddingVertical: STUDIO_SPACING.xs
-  },
-  setupDragHandle: {
-    width: 36,
-    height: 4,
-    borderRadius: 2
-  },
-  setupHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingBottom: STUDIO_SPACING.xs
-  },
-  setupTitle: {
-    fontSize: 17,
-    fontWeight: '600'
-  },
-  setupCloseBtn: {
-    width: STUDIO_METRICS.minTouchTarget,
-    height: STUDIO_METRICS.minTouchTarget,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  setupActionsList: {
-    gap: STUDIO_SPACING.sm
-  },
-  setupActionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    minHeight: 50,
-    paddingHorizontal: STUDIO_SPACING.lg,
-    borderRadius: STUDIO_METRICS.radiusMd,
-    gap: STUDIO_SPACING.lg
-  },
-  setupActionLabel: {
-    flex: 1,
-    fontSize: 15,
-    fontWeight: '600'
   }
 });

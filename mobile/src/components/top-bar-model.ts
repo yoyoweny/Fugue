@@ -9,6 +9,7 @@ import {
 
 export interface TopBarCenterViewModel {
   primaryTitle: string;
+  conversationTitle: string | null;
   activeEngineType: MessageOriginEngineType | AgentEngineType;
   showChevron: boolean;
   statusLineText: string | null;
@@ -18,6 +19,34 @@ export interface TopBarCenterViewModel {
   isPocket: boolean;
   isCurrentChatEmpty: boolean;
   hasBackgroundApproval: boolean;
+}
+
+export interface TopBarActionVisibility {
+  showMobileDrawerButton: boolean;
+  showLeftSidebarToggle: boolean;
+  showLeftNewChatButton: boolean;
+  showRightNewChatButton: boolean;
+  showRightWorkbenchToggle: boolean;
+}
+
+/**
+ * Enforces strict single-instance NewChatIcon deduplication between LeftDrawer and TopBar:
+ * - Phone (`!isSplitView`): Left shows mobile DrawerMenuIcon, Right shows NewChatIcon.
+ * - iPad / Mac (`isSplitView`): Left shows PanelLeftIcon (+ NewChatIcon ONLY when left rail collapsed);
+ *   Right shows ONLY PanelRightIcon workbench toggle (ZERO NewChatIcon on Right slot).
+ */
+export function resolveTopBarActionVisibility(params: {
+  isSplitView: boolean;
+  leftSidebarOpen: boolean;
+}): TopBarActionVisibility {
+  const { isSplitView, leftSidebarOpen } = params;
+  return {
+    showMobileDrawerButton: !isSplitView,
+    showLeftSidebarToggle: isSplitView,
+    showLeftNewChatButton: isSplitView && !leftSidebarOpen,
+    showRightNewChatButton: !isSplitView,
+    showRightWorkbenchToggle: isSplitView
+  };
 }
 
 function shortModelForTopBar(raw: string): string {
@@ -223,8 +252,20 @@ export function resolveTopBarCenterViewModel(
   const hostMsgs = !isPocket && activeAgentId ? (hostCache?.messagesByAgent[activeAgentId] ?? []) : [];
   const activeMessageCount = hostMsgs.length > 0 ? hostMsgs.length : (activeStandalone?.messages.length ?? 0);
 
+  const rawConversationTitle = !isPocket
+    ? activeRemoteAgent?.displayName?.trim()
+    : activeStandalone?.title?.trim();
+  const isDefaultUntitled =
+    !rawConversationTitle ||
+    rawConversationTitle === 'New Conversation' ||
+    rawConversationTitle === 'New session' ||
+    rawConversationTitle === '新对话' ||
+    rawConversationTitle === t.newSession;
+  const conversationTitle = isDefaultUntitled ? null : rawConversationTitle;
+
   return {
     primaryTitle,
+    conversationTitle,
     activeEngineType,
     showChevron,
     statusLineText,
