@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import type { AcpInitializeResult } from '@fugue/protocol';
 import { formatErrorMessage, isRecord, truncatePreview } from '../bridge-utils.js';
 import {
@@ -105,6 +106,8 @@ export async function spawnAndInitializeAcpTransport(options: {
 
   let nextRpcId = 1;
   const pending = new Map<string | number, PendingRpcCall>();
+  const stdoutDecoder = new StringDecoder('utf8');
+  const stderrDecoder = new StringDecoder('utf8');
   let stdoutBuffer = '';
   let stderrCapture = '';
   let exited = false;
@@ -118,7 +121,9 @@ export async function spawnAndInitializeAcpTransport(options: {
       killEscalationTimer = undefined;
     }
     try {
-      child.stdin?.end();
+      if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
+        child.stdin.end();
+      }
     } catch {
       // Ignore stdin close error.
     }
@@ -162,11 +167,22 @@ export async function spawnAndInitializeAcpTransport(options: {
     }
   };
 
+  const handleStdinError = (err: unknown): void => {
+    const detail = `ACP stdin write error ("${launcher.command}"): ${formatErrorMessage(err)}`;
+    rejectAllPending(detail);
+    terminateGracefully(true);
+  };
+  child.stdin?.on('error', handleStdinError);
+
   const writeFrame = (frame: Record<string, unknown>): void => {
-    if (exited || !child.stdin || child.stdin.destroyed) {
+    if (exited || !child.stdin || child.stdin.destroyed || child.stdin.writableEnded) {
       throw new Error('ACP child stdin is closed.');
     }
-    child.stdin.write(`${JSON.stringify(frame)}\n`);
+    child.stdin.write(`${JSON.stringify(frame)}\n`, (err) => {
+      if (err) {
+        handleStdinError(err);
+      }
+    });
   };
 
   const sendRequest = <T>(
@@ -269,7 +285,7 @@ export async function spawnAndInitializeAcpTransport(options: {
   };
 
   const onStdoutData = (chunk: Buffer | string): void => {
-    stdoutBuffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    stdoutBuffer += typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
     if (stdoutBuffer.length > MAX_ACP_STDOUT_BUFFER_BYTES) {
       stdoutBuffer = '';
       rejectAllPending(
@@ -288,7 +304,7 @@ export async function spawnAndInitializeAcpTransport(options: {
   };
 
   const onStderrData = (chunk: Buffer | string): void => {
-    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
     if (stderrCapture.length < MAX_ACP_STDERR_CHARS) {
       stderrCapture += text.slice(0, MAX_ACP_STDERR_CHARS - stderrCapture.length);
     }
@@ -314,6 +330,19 @@ export async function spawnAndInitializeAcpTransport(options: {
       if (killEscalationTimer !== undefined) {
         clearTimeout(killEscalationTimer);
         killEscalationTimer = undefined;
+      }
+      const trailingStdout = stdoutDecoder.end();
+      if (trailingStdout.length > 0) stdoutBuffer += trailingStdout;
+      const trailingStderr = stderrDecoder.end();
+      if (trailingStderr.length > 0 && stderrCapture.length < MAX_ACP_STDERR_CHARS) {
+        stderrCapture += trailingStderr.slice(0, MAX_ACP_STDERR_CHARS - stderrCapture.length);
+      }
+      let nlIdx = stdoutBuffer.indexOf('\n');
+      while (nlIdx !== -1) {
+        const line = stdoutBuffer.slice(0, nlIdx);
+        stdoutBuffer = stdoutBuffer.slice(nlIdx + 1);
+        handleLine(line);
+        nlIdx = stdoutBuffer.indexOf('\n');
       }
       if (stdoutBuffer.trim().length > 0) {
         handleLine(stdoutBuffer);

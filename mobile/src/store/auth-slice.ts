@@ -11,10 +11,28 @@ import {
   parseDesktopPairingQr,
   parseLanPairingUri
 } from '../core/relay';
-import { enqueueAtomicAccountDiskWipe, wipeStoreAccountStateInMemory } from './account-cleanup';
+import {
+  enqueueAtomicAccountDiskWipe,
+  enqueuePreSessionDiskOwnershipGuard,
+  wipeStoreAccountStateInMemory
+} from './account-cleanup';
+import {
+  connectStoreRelayWithFreshToken,
+  ensureFreshStoreAuthSession,
+  isCloudUnauthorizedError,
+  refreshStoreRelayTokenIfExpiring,
+  runWithFreshCloudToken
+} from './auth-token-refresh';
 import { sortDevicesOnlineFirst } from './selectors';
-import { STORAGE_AUTH_KEY } from './storage-secrets';
 import type { MobileStoreInternals } from './types';
+
+export {
+  connectStoreRelayWithFreshToken,
+  ensureFreshStoreAuthSession,
+  isCloudUnauthorizedError,
+  refreshStoreRelayTokenIfExpiring,
+  runWithFreshCloudToken
+};
 
 export function applyAuthSession(store: MobileStoreInternals, session: CloudAuthSession): void {
   const normalizedServer = normalizeCloudServerUrl(session.serverUrl || store.snapshot.serverUrl);
@@ -26,12 +44,21 @@ export function applyAuthSession(store: MobileStoreInternals, session: CloudAuth
     void enqueueAtomicAccountDiskWipe(store, { preserveLastAccountUserId: session.user.userId });
   } else {
     store.authEpoch += 1;
+    store.deltaPushInFlight = null;
+    if (!store.snapshot.e2eeUnlocked) {
+      store.e2eePassphrase = undefined;
+      store.derivedKeyCache.clear();
+    }
+    if (!prevUserId) {
+      void enqueuePreSessionDiskOwnershipGuard(store, session.user.userId);
+    }
   }
   store.lastAccountUserId = session.user.userId;
   store.cloudApi.setServerUrl(normalizedServer);
   store.recordLog('auth', 'info', `Signed in as ${session.user.email}`);
   store.updateSnapshot({
     ...resetPatch,
+    syncInFlight: false,
     onboardingDismissed: true,
     serverUrl: normalizedServer,
     authSession: {
@@ -67,6 +94,9 @@ export async function loginStoreWithEmail(
       deviceName: store.snapshot.deviceName,
       platform: store.snapshot.platform
     });
+    if (store.hydrationInFlight) {
+      await store.hydrationInFlight.catch(() => undefined);
+    }
     applyAuthSession(store, session);
     return session;
   } catch (err) {
@@ -103,6 +133,9 @@ export async function loginStoreWithOAuth(
       deviceName: store.snapshot.deviceName,
       platform: store.snapshot.platform
     });
+    if (store.hydrationInFlight) {
+      await store.hydrationInFlight.catch(() => undefined);
+    }
     applyAuthSession(store, session);
     return session;
   } catch (err) {
@@ -151,6 +184,9 @@ export async function pairStoreWithDesktopQr(
         platform: store.snapshot.platform
       }
     );
+    if (store.hydrationInFlight) {
+      await store.hydrationInFlight.catch(() => undefined);
+    }
     applyAuthSession(store, session);
     trackSyncPaired('cloud_qr');
     if (parsed.targetDeviceId) {
@@ -161,122 +197,19 @@ export async function pairStoreWithDesktopQr(
   return null;
 }
 
-const PROACTIVE_REFRESH_SKEW_MS = 60_000;
-const inFlightAuthRefreshByStore = new WeakMap<MobileStoreInternals, Promise<CloudAuthSession>>();
-
-export function isCloudUnauthorizedError(err: unknown): boolean {
-  if (typeof err === 'object' && err !== null && (err as { status?: unknown }).status === 401) {
-    return true;
-  }
-  return err instanceof Error && /failed\s*\(\s*401\b/i.test(err.message);
-}
-
-/** Ensures cloud access token is valid, rotating single-use refresh tokens via a single-flight lock. */
-export async function ensureFreshStoreAuthSession(
-  store: MobileStoreInternals,
-  options?: { forceRefresh?: boolean; failedAccessToken?: string }
-): Promise<CloudAuthSession> {
-  const current = store.snapshot.authSession;
-  if (!current) throw new Error('Sign in to your Fugue account first.');
-
-  if (options?.forceRefresh && options.failedAccessToken && current.accessToken !== options.failedAccessToken) {
-    return current;
-  }
-
-  const hasFiniteExpiry =
-    typeof current.expiresAt === 'number' && Number.isFinite(current.expiresAt) && current.expiresAt > 0;
-  const needsProactive = hasFiniteExpiry && current.expiresAt <= store.calibratedNowMs() + PROACTIVE_REFRESH_SKEW_MS;
-  if (!options?.forceRefresh && !needsProactive) return current;
-
-  if (!current.refreshToken?.trim()) {
-    if (!options?.forceRefresh) return current;
-    throw new Error('Cloud refresh token unavailable');
-  }
-
-  const existing = inFlightAuthRefreshByStore.get(store);
-  if (existing) return existing;
-
-  const flight = (async (): Promise<CloudAuthSession> => {
-    const startUserId = current.user.userId;
-    const refreshed = await store.cloudApi.refreshSession(current.refreshToken);
-    if (store.snapshot.authSession?.user?.userId !== startUserId) {
-      throw new Error('Cloud session changed during token refresh');
-    }
-    const serverUrl = normalizeCloudServerUrl(refreshed.serverUrl || store.snapshot.serverUrl);
-    const nextSession: CloudAuthSession = { ...refreshed, serverUrl };
-    store.updateSnapshot({ authSession: nextSession });
-    await Promise.resolve(store.storage.setItem(STORAGE_AUTH_KEY, JSON.stringify(nextSession))).catch(() => undefined);
-    store.relayClient.setAccessToken(nextSession.accessToken);
-    if (store.relayClient.getState() === 'reconnecting') {
-      store.relayClient.connect(serverUrl, nextSession.accessToken);
-    }
-    store.recordLog('auth', 'info', 'Refreshed cloud access token');
-    return nextSession;
-  })().finally(() => {
-    if (inFlightAuthRefreshByStore.get(store) === flight) inFlightAuthRefreshByStore.delete(store);
-  });
-  inFlightAuthRefreshByStore.set(store, flight);
-  return flight;
-}
-
-/** Runs an authenticated cloud API call with proactive refresh and a single-flight 401 retry. */
-export async function runWithFreshCloudToken<T>(
-  store: MobileStoreInternals,
-  task: (accessToken: string) => Promise<T>
-): Promise<T> {
-  const session = await ensureFreshStoreAuthSession(store);
-  try {
-    return await task(session.accessToken);
-  } catch (err) {
-    if (isCloudUnauthorizedError(err) && store.snapshot.authSession?.refreshToken?.trim()) {
-      const refreshed = await ensureFreshStoreAuthSession(store, {
-        forceRefresh: true,
-        failedAccessToken: session.accessToken
-      });
-      return await task(refreshed.accessToken);
-    }
-    throw err;
-  }
-}
-
-export async function connectStoreRelayWithFreshToken(store: MobileStoreInternals): Promise<void> {
-  const auth = store.snapshot.authSession;
-  if (!auth) return;
-  const needsRefresh =
-    typeof auth.expiresAt === 'number' &&
-    Number.isFinite(auth.expiresAt) &&
-    auth.expiresAt > 0 &&
-    auth.expiresAt <= store.calibratedNowMs() + PROACTIVE_REFRESH_SKEW_MS &&
-    Boolean(auth.refreshToken?.trim());
-  if (!needsRefresh) {
-    store.relayClient.connect(store.snapshot.serverUrl, auth.accessToken);
-    return;
-  }
-  const active = await ensureFreshStoreAuthSession(store).catch(() => store.snapshot.authSession ?? auth);
-  if (store.snapshot.authSession?.user?.userId !== auth.user.userId) return;
-  store.relayClient.connect(store.snapshot.serverUrl, active.accessToken);
-}
-
-export async function refreshStoreRelayTokenIfExpiring(store: MobileStoreInternals): Promise<void> {
-  const auth = store.snapshot.authSession;
-  if (!auth?.refreshToken?.trim()) return;
-  if (
-    typeof auth.expiresAt === 'number' &&
-    Number.isFinite(auth.expiresAt) &&
-    auth.expiresAt > 0 &&
-    auth.expiresAt <= store.calibratedNowMs() + PROACTIVE_REFRESH_SKEW_MS
-  ) {
-    await ensureFreshStoreAuthSession(store).catch(() => undefined);
-  }
-}
-
 export async function refreshStoreAccountDevices(
-  store: MobileStoreInternals
+  store: MobileStoreInternals,
+  options?: { silent?: boolean }
 ): Promise<CloudDeviceSummary[]> {
   const auth = store.snapshot.authSession;
   if (!auth) return [];
+  const startEpoch = store.authEpoch;
+  const startUserId = auth.user.userId;
+  const isStale = () =>
+    store.authEpoch !== startEpoch || store.snapshot.authSession?.user?.userId !== startUserId;
   try {
     const devices = await runWithFreshCloudToken(store, (token) => store.cloudApi.listDevices(token));
+    if (isStale()) return store.snapshot.accountDevices;
     store.cloudRelayDevices = devices;
     const sortedAccountDevices = sortDevicesOnlineFirst(devices);
     const combinedHosts = store.buildCombinedHostDevices(devices, store.snapshot.lanHosts);
@@ -286,6 +219,16 @@ export async function refreshStoreAccountDevices(
     });
     return sortedAccountDevices;
   } catch (err) {
+    if (isStale()) return store.snapshot.accountDevices;
+    if (options?.silent) {
+      store.recordLog(
+        'auth',
+        'warn',
+        'Background device refresh failed',
+        err instanceof Error ? err.message : String(err)
+      );
+      return store.snapshot.accountDevices;
+    }
     const code = store.classifyErrorCode(err, 'ERR_NETWORK');
     store.raiseUiError(code);
     throw err;
@@ -305,7 +248,12 @@ export async function revokeStoreAccountDevice(
     store.raiseUiError('ERR_AUTH_FAILED');
     throw new Error('Sign in before managing account devices');
   }
+  const startEpoch = store.authEpoch;
+  const startUserId = auth.user.userId;
   await runWithFreshCloudToken(store, (token) => store.cloudApi.revokeDevice(token, trimmedId));
+  if (store.authEpoch !== startEpoch || store.snapshot.authSession?.user?.userId !== startUserId) {
+    return;
+  }
   store.cloudRelayDevices = store.cloudRelayDevices.filter((d) => d.deviceId !== trimmedId);
   const nextAccountDevices = store.snapshot.accountDevices.filter((d) => d.deviceId !== trimmedId);
   const nextHosts = store.buildCombinedHostDevices(store.cloudRelayDevices, store.snapshot.lanHosts);
@@ -350,22 +298,41 @@ export async function checkStoreAndroidAppUpdate(
   }
 }
 
-export async function logoutStore(store: MobileStoreInternals): Promise<void> {
+async function finalizeStoreAccountReset(
+  store: MobileStoreInternals,
+  options: { preserveLastAccountUserId?: string; onAfterWipe?: () => void }
+): Promise<void> {
   store.authEpoch += 1;
   store.e2eePassphrase = undefined;
-  const existing = store.snapshot.authSession;
-  if (existing) {
-    await store.cloudApi
-      .logout(existing.accessToken, store.snapshot.deviceId, existing.refreshToken)
-      .catch(() => undefined);
-  }
+  store.lastAccountUserId = options.preserveLastAccountUserId;
   store.relayClient.disconnect();
-  const prevUserId = existing?.user?.userId ?? store.lastAccountUserId;
-  store.lastAccountUserId = prevUserId;
   const resetPatch = wipeStoreAccountStateInMemory(store, { mode: 'logout' });
-  await enqueueAtomicAccountDiskWipe(store, { preserveLastAccountUserId: prevUserId });
+  const resetEpoch = store.authEpoch;
   store.updateSnapshot(resetPatch, false);
-  await store.persistToStorage();
+  options.onAfterWipe?.();
+  await enqueueAtomicAccountDiskWipe(
+    store,
+    options.preserveLastAccountUserId ? { preserveLastAccountUserId: options.preserveLastAccountUserId } : undefined
+  );
+  if (store.authEpoch === resetEpoch) {
+    await store.persistToStorage();
+  }
+}
+
+export async function logoutStore(store: MobileStoreInternals): Promise<void> {
+  const existing = store.snapshot.authSession;
+  const deviceId = store.snapshot.deviceId;
+  const prevUserId = existing?.user?.userId ?? store.lastAccountUserId;
+  await finalizeStoreAccountReset(store, {
+    preserveLastAccountUserId: prevUserId,
+    onAfterWipe: () => {
+      if (existing) {
+        void store.cloudApi
+          .logout(existing.accessToken, deviceId, existing.refreshToken)
+          .catch(() => undefined);
+      }
+    }
+  });
 }
 
 export async function deleteStoreAccount(store: MobileStoreInternals): Promise<void> {
@@ -374,9 +341,14 @@ export async function deleteStoreAccount(store: MobileStoreInternals): Promise<v
     store.raiseUiError('ERR_AUTH_FAILED');
     throw new Error('Sign in to your Fugue account first.');
   }
+  const startEpoch = store.authEpoch;
+  const startUserId = existing.user.userId;
+  const isStale = (): boolean =>
+    store.authEpoch !== startEpoch || store.snapshot.authSession?.user?.userId !== startUserId;
   try {
     await runWithFreshCloudToken(store, (token) => store.cloudApi.deleteAccount(token));
   } catch (err) {
+    if (isStale()) return;
     const code = store.classifyErrorCode(err, 'ERR_NETWORK');
     store.recordLog(
       'auth',
@@ -387,12 +359,6 @@ export async function deleteStoreAccount(store: MobileStoreInternals): Promise<v
     store.raiseUiError(code);
     throw err;
   }
-  store.authEpoch += 1;
-  store.e2eePassphrase = undefined;
-  store.relayClient.disconnect();
-  store.lastAccountUserId = undefined;
-  const resetPatch = wipeStoreAccountStateInMemory(store, { mode: 'logout' });
-  await enqueueAtomicAccountDiskWipe(store);
-  store.updateSnapshot(resetPatch, false);
-  await store.persistToStorage();
+  if (isStale()) return;
+  await finalizeStoreAccountReset(store, {});
 }

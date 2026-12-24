@@ -158,6 +158,7 @@ export function buildInitialWorkbenchState(
     fetchedModelsByAccount: {},
     projectSettingsProjectId: null,
     selectedInspectorTurnId: latestTurn?.id,
+    systemAlerts: [],
     activeCitation: null,
     updateState: {
       supported: updaterClient.supported,

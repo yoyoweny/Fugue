@@ -1,6 +1,21 @@
 import type { DatabaseSync } from 'node:sqlite';
+import {
+  CloudSchemaVersionError,
+  LATEST_CLOUD_SCHEMA_VERSION,
+  runCloudSchemaMigrations,
+  type CloudMigrationResult,
+  type CloudSchemaMigration
+} from './migrations.js';
 
-export function initCloudSchema(db: DatabaseSync): void {
+export {
+  CloudSchemaVersionError,
+  LATEST_CLOUD_SCHEMA_VERSION,
+  runCloudSchemaMigrations,
+  type CloudMigrationResult,
+  type CloudSchemaMigration
+};
+
+function applyV1CoreSchema(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       user_id TEXT PRIMARY KEY,
@@ -132,6 +147,18 @@ export function initCloudSchema(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_sync_events_user_seq ON sync_events(user_id, seq);
   `);
+}
+
+export const CLOUD_SCHEMA_MIGRATIONS: readonly CloudSchemaMigration[] = [
+  {
+    version: 1,
+    name: 'v1_core_auth_sync_schema',
+    up: applyV1CoreSchema
+  }
+];
+
+export function initCloudSchema(db: DatabaseSync): CloudMigrationResult {
+  return runCloudSchemaMigrations(db, CLOUD_SCHEMA_MIGRATIONS);
 }
 
 export function pruneExpiredAuthData(db: DatabaseSync, now: number): number {

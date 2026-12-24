@@ -32,14 +32,15 @@ import { runPostBootstrapConvergence } from './acp-scan-ops';
 import { deriveAcpHealthMap } from './acp-slice';
 import { syncCloudNow } from './cloud-sync-slice';
 import type { WorkbenchStoreContext } from './context';
+import {
+  connectionGenerationByCtx,
+  nextConnectionGeneration,
+  rebindDaemonConnection,
+  verifyOrRebindDaemonConnection
+} from './daemon-rebind';
 import { GENERAL_PROJECT_ID } from './types';
 
-const connectionGenerationByCtx = new WeakMap<WorkbenchStoreContext, number>();
-function nextConnectionGeneration(ctx: WorkbenchStoreContext): number {
-  const next = (connectionGenerationByCtx.get(ctx) ?? 0) + 1;
-  connectionGenerationByCtx.set(ctx, next);
-  return next;
-}
+export { rebindDaemonConnection, verifyOrRebindDaemonConnection };
 
 export async function bootstrap(ctx: WorkbenchStoreContext): Promise<void> {
   ctx.setDisposed(false);
@@ -280,6 +281,9 @@ export async function hydrateLiveSession(
       ...prev,
       connectionMode: 'live',
       daemonInfo: connection,
+      systemAlerts: prev.systemAlerts.filter(
+        (alert) => alert.id !== 'daemon-recovery' && alert.id !== 'history-error'
+      ),
       connectionNote:
         projects.length === 0
           ? `Connected to local engine on 127.0.0.1:${connection.port}`

@@ -41,6 +41,40 @@ function appendCappedId(list: string[], set: Set<string>, id: string, max: numbe
   return true;
 }
 
+function backupAndRecoverCorruptMetadata(
+  filePath: string,
+  raw: string,
+  fallback: PersistedCloudMetadata,
+  defaultServerUrl: string
+): PersistedCloudMetadata {
+  try {
+    const backupPath = `${filePath}.corrupt-${Date.now()}`;
+    writeFileSync(backupPath, raw, { mode: 0o600 });
+    chmodSync(backupPath, 0o600);
+  } catch {
+    // Best-effort corrupt backup.
+  }
+  const salvagedDeviceId = /"deviceId"\s*:\s*"([a-zA-Z0-9._-]{4,80})"/.exec(raw)?.[1]?.trim();
+  const salvagedDeviceName = /"deviceName"\s*:\s*"([^"\\]{1,80})"/.exec(raw)?.[1]?.trim();
+  const rawServerUrl = /"serverUrl"\s*:\s*"([^"\\]{8,256})"/.exec(raw)?.[1]?.trim();
+  let recoveredServerUrl = defaultServerUrl;
+  if (rawServerUrl) {
+    try {
+      recoveredServerUrl = normalizeServerUrl(rawServerUrl, defaultServerUrl);
+    } catch {
+      recoveredServerUrl = defaultServerUrl;
+    }
+  }
+  const recovered: PersistedCloudMetadata = {
+    ...fallback,
+    ...(salvagedDeviceId ? { deviceId: salvagedDeviceId } : {}),
+    ...(salvagedDeviceName ? { deviceName: salvagedDeviceName.slice(0, 80) } : {}),
+    serverUrl: recoveredServerUrl
+  };
+  writeMetaFileSyncBestEffort(filePath, recovered);
+  return recovered;
+}
+
 export function loadCloudMetadataSync(
   filePath: string,
   defaultServerUrl: string
@@ -73,7 +107,7 @@ export function loadCloudMetadataSync(
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!isRecord(parsed)) {
-      return fallback;
+      return backupAndRecoverCorruptMetadata(filePath, raw, fallback, defaultServerUrl);
     }
     const domainRevisions: Partial<Record<CloudSyncDomain, number>> = {};
     if (isRecord(parsed.domainRevisions)) {
@@ -196,7 +230,7 @@ export function loadCloudMetadataSync(
     if (upgradedLegacyServerUrl) writeMetaFileSyncBestEffort(filePath, loadedMeta);
     return loadedMeta;
   } catch {
-    return fallback;
+    return backupAndRecoverCorruptMetadata(filePath, raw, fallback, defaultServerUrl);
   }
 }
 

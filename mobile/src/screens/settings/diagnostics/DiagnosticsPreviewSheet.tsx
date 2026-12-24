@@ -3,7 +3,7 @@ import {
   ActivityIndicator, Platform, Pressable, ScrollView, Share, StyleSheet, Text, View
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { AndroidSafeModal } from '../../../components/AndroidSafeModal';
+import { AndroidSafeModal, useIsInsideModalPortal } from '../../../components/AndroidSafeModal';
 import { CheckIcon, CloseIcon, CopyIcon, ShareIcon } from '../../../components/MobileIcons';
 import {
   buildMobileRedactedBundle, hasExternalRuntimeObserver, submitRedactedDiagnosticBundle,
@@ -25,6 +25,8 @@ export function DiagnosticsPreviewSheet({
   visible, onClose, snapshot, palette, t
 }: DiagnosticsPreviewSheetProps) {
   const insets = useSafeAreaInsets();
+  const insidePortal = useIsInsideModalPortal();
+  const useNativePageSheet = Platform.OS === 'ios' && !insidePortal;
   const [bundleNonce, setBundleNonce] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [receiptCode, setReceiptCode] = useState<string | null>(null);
@@ -119,7 +121,7 @@ export function DiagnosticsPreviewSheet({
   const body = (
     <View
       style={[
-        Platform.OS === 'ios' ? styles.iosSheet : styles.androidSheet,
+        useNativePageSheet ? styles.iosSheet : styles.androidSheet,
         { backgroundColor: palette.elevated, paddingBottom: safeBottomPadding }
       ]}
     >
@@ -156,7 +158,13 @@ export function DiagnosticsPreviewSheet({
         </Pressable>
       </View>
 
-      <View style={[styles.codeBox, { backgroundColor: palette.codeSurface }]}>
+      <View
+        style={[
+          styles.codeBox,
+          useNativePageSheet ? styles.codeBoxNativePageSheet : styles.codeBoxBottomSheet,
+          { backgroundColor: palette.codeSurface }
+        ]}
+      >
         <ScrollView
           style={styles.codeScroll}
           contentContainerStyle={styles.codeScrollContent}
@@ -272,12 +280,12 @@ export function DiagnosticsPreviewSheet({
   return (
     <AndroidSafeModal
       visible={visible}
-      transparent={Platform.OS !== 'ios'}
-      animationType="slide"
-      presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : undefined}
+      transparent={!useNativePageSheet}
+      animationType={useNativePageSheet ? 'slide' : 'fade'}
+      presentationStyle={useNativePageSheet ? 'pageSheet' : undefined}
       onRequestClose={onClose}
     >
-      {Platform.OS === 'ios' ? (
+      {useNativePageSheet ? (
         body
       ) : (
         <View style={styles.androidModalRoot}>
@@ -330,9 +338,13 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     borderWidth: 0,
     minHeight: 160,
-    maxHeight: Platform.OS === 'ios' ? undefined : 320,
-    flexShrink: 1,
-    ...(Platform.OS === 'ios' ? { flex: 1 } : {})
+    flexShrink: 1
+  },
+  codeBoxNativePageSheet: {
+    flex: 1
+  },
+  codeBoxBottomSheet: {
+    maxHeight: 320
   },
   codeScroll: { flexShrink: 1 },
   codeScrollContent: { padding: STUDIO_SPACING.lg },

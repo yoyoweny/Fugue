@@ -292,6 +292,8 @@ export interface ActiveRunState {
   permissionMode?: ExecutionPermissionMode;
   /** Run-scoped peer agent IDs explicitly dragged/attached by the user on this turn (auto-grants read_peer_context only). */
   readonly explicitReadPeerIds?: ReadonlySet<string>;
+  /** Unconfirmed pre-persisted user turn ID excluded from fallback remote-sync staging (`P2-4`). */
+  prePersistedUserMessageId?: string;
   swarmCompletion?: SwarmRunCompletionInfo;
   promise: Promise<AgentRunSummary>;
 }
@@ -329,6 +331,10 @@ export interface AgentSessionState {
     { availableModels?: AcpSessionModelInfo[]; lastHandoffMode?: CrossEngineHandoffMode }
   >;
   readonly projectionCache: SessionProjectionCache;
+  /** Isolated single-engine Tier-2 projection cache used when `shareCrossEngineMemory` is false (`QA-P1-05`). */
+  isolatedProjectionCache?: SessionProjectionCache;
+  /** Concurrent remote `sync.delta` messages staged while `activeRun` is streaming (`QA-P0-04`). */
+  pendingRemoteSyncMessages?: CanonicalMessage[];
   pendingSwarmWakeup?: boolean;
   pendingSteeringFollowup?: boolean;
   pendingSteeringOptions?: PendingSteeringOptions;

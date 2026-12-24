@@ -1,11 +1,13 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { ChunkedByteBuffer } from './ws/chunk-buffer.js';
 import {
   buildWsUpgradeResponse,
   computeWebSocketAcceptKey,
+  decodeWebSocketFramePayload,
   encodeWebSocketFrame,
   rejectUpgrade,
-  tryDecodeWebSocketFrame
+  tryInspectWebSocketFrameHeader
 } from './ws/frame-codec.js';
 import {
   deflateWsPayload,
@@ -21,14 +23,17 @@ export type WsMessageHandler = (data: string | Buffer, isBinary: boolean) => voi
 export type WsCloseHandler = (code: number, reason: string) => void;
 export type WsPongHandler = (payload: Buffer) => void;
 export type WsErrorHandler = (err: Error) => void;
+export const MAX_WS_FRAGMENT_CHUNKS = 4096;
+export const DEFAULT_WS_CLOSE_FORCE_DESTROY_MS = 1_000;
 
 export class NativeWebSocket {
   private readonly socket: Duplex;
   private readonly maxPayloadBytes: number;
+  private readonly maxFragmentChunks: number;
   private readonly requireClientMask: boolean;
   private readonly permessageDeflate: boolean;
   private readonly compressionThresholdBytes: number;
-  private buffer: Buffer = Buffer.alloc(0);
+  private readonly rxBuffer = new ChunkedByteBuffer();
   private fragmentOpcode: number | null = null;
   private fragmentCompressed = false;
   private fragmentChunks: Buffer[] = [];
@@ -45,6 +50,7 @@ export class NativeWebSocket {
     socket: Duplex,
     options: {
       maxPayloadBytes?: number;
+      maxFragmentChunks?: number;
       requireClientMask?: boolean;
       initialHead?: Buffer;
       permessageDeflate?: boolean;
@@ -53,21 +59,24 @@ export class NativeWebSocket {
   ) {
     this.socket = socket;
     this.maxPayloadBytes = options.maxPayloadBytes ?? 8 * 1024 * 1024;
+    this.maxFragmentChunks = Math.max(
+      1,
+      options.maxFragmentChunks ?? MAX_WS_FRAGMENT_CHUNKS
+    );
     this.requireClientMask = options.requireClientMask ?? true;
     this.permessageDeflate = options.permessageDeflate ?? false;
     this.compressionThresholdBytes =
       options.compressionThresholdBytes ?? WS_DEFLATE_THRESHOLD_BYTES;
 
     if (options.initialHead && options.initialHead.length > 0) {
-      this.buffer = Buffer.from(options.initialHead);
+      this.rxBuffer.push(Buffer.from(options.initialHead));
     }
 
     this.socket.on('data', (chunk: Buffer) => {
       if (this.closed) {
         return;
       }
-      this.buffer =
-        this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
+      this.rxBuffer.push(chunk);
       this.drainFrames();
     });
     // Pause after attaching 'data' listener (since .on('data') resumes flowing mode)
@@ -176,23 +185,32 @@ export class NativeWebSocket {
     return this.writeRaw(frame);
   }
 
-  close(code = 1000, reason = ''): void {
-    if (this.closed) {
-      return;
-    }
-    if (!this.closeSent && !this.socket.destroyed) {
+  close(code = 1000, reason = '', options?: { forceDestroyGraceMs?: number }): void {
+    if (this.closed) return;
+    const shouldSendClose = !this.closeSent && !this.socket.destroyed;
+    if (shouldSendClose) {
       this.closeSent = true;
+    }
+    this.finalizeClose(code, reason);
+    if (shouldSendClose && !this.socket.destroyed) {
       const reasonBuf = Buffer.from(reason, 'utf8').subarray(0, 123);
       const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
       payload.writeUInt16BE(code, 0);
       reasonBuf.copy(payload, 2);
-      const frame = encodeWebSocketFrame(0x8, payload, {
-        mask: !this.requireClientMask
-      });
+      const frame = encodeWebSocketFrame(0x8, payload, { mask: !this.requireClientMask });
       this.writeRaw(frame);
       this.socket.end();
+      this.scheduleForceDestroy(options?.forceDestroyGraceMs);
     }
-    this.finalizeClose(code, reason);
+  }
+
+  private scheduleForceDestroy(graceMs = DEFAULT_WS_CLOSE_FORCE_DESTROY_MS): void {
+    if (graceMs <= 0 || this.socket.destroyed) return;
+    const destroyTimer = setTimeout(() => {
+      if (!this.socket.destroyed) this.socket.destroy();
+    }, graceMs);
+    destroyTimer.unref();
+    this.socket.once('close', () => clearTimeout(destroyTimer));
   }
 
   private writeRaw(frame: Buffer): boolean {
@@ -212,8 +230,11 @@ export class NativeWebSocket {
       return;
     }
     this.closed = true;
+    this.fragmentOpcode = null;
+    this.fragmentCompressed = false;
     this.fragmentChunks = [];
-    this.buffer = Buffer.alloc(0);
+    this.fragmentTotalBytes = 0;
+    this.rxBuffer.clear();
     for (const handler of this.closeHandlers) {
       handler(code, reason);
     }
@@ -231,8 +252,12 @@ export class NativeWebSocket {
       const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
       const reason =
         payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
-      if (!this.closeSent && !this.socket.destroyed) {
+      const shouldReply = !this.closeSent && !this.socket.destroyed;
+      if (shouldReply) {
         this.closeSent = true;
+      }
+      this.finalizeClose(code, reason);
+      if (shouldReply && !this.socket.destroyed) {
         this.writeRaw(
           encodeWebSocketFrame(
             0x8,
@@ -241,8 +266,8 @@ export class NativeWebSocket {
           )
         );
         this.socket.end();
+        this.scheduleForceDestroy();
       }
-      this.finalizeClose(code, reason);
       return false;
     }
     if (opcode === 0x9) {
@@ -260,22 +285,36 @@ export class NativeWebSocket {
   }
 
   private drainFrames(): void {
-    while (!this.closed && this.buffer.length >= 2) {
-      const decoded = tryDecodeWebSocketFrame(this.buffer, {
+    while (!this.closed && this.rxBuffer.length >= 2) {
+      const inspected = tryInspectWebSocketFrameHeader(this.rxBuffer.peek(14), {
         maxPayloadBytes: this.maxPayloadBytes,
         requireClientMask: this.requireClientMask,
         allowRsv1: this.permessageDeflate
       });
-      if (decoded.status === 'incomplete') {
+      if (inspected.status === 'incomplete') {
         return;
       }
-      if (decoded.status === 'error') {
-        this.failProtocol(decoded.closeCode, decoded.reason);
+      if (inspected.status === 'error') {
+        this.failProtocol(inspected.closeCode, inspected.reason);
+        return;
+      }
+      if (
+        inspected.header.opcode === 0x0 &&
+        this.fragmentOpcode !== null &&
+        this.fragmentTotalBytes + inspected.header.payloadLen > this.maxPayloadBytes
+      ) {
+        this.failProtocol(1009, 'Fragmented message exceeds max payload limit');
+        return;
+      }
+      if (this.rxBuffer.length < inspected.header.totalFrameLen) {
         return;
       }
 
-      const { fin, rsv1, opcode, payload, consumedBytes } = decoded.frame;
-      this.buffer = this.buffer.subarray(consumedBytes);
+      const rawFrame = this.rxBuffer.consume(inspected.header.totalFrameLen);
+      const { fin, rsv1, opcode, payload } = decodeWebSocketFramePayload(
+        rawFrame,
+        inspected.header
+      );
 
       if (opcode >= 0x8) {
         if (!this.handleControlFrame(opcode, payload)) {
@@ -310,6 +349,10 @@ export class NativeWebSocket {
         this.fragmentTotalBytes += payload.length;
         if (this.fragmentTotalBytes > this.maxPayloadBytes) {
           this.failProtocol(1009, 'Fragmented message exceeds max payload limit');
+          return;
+        }
+        if (this.fragmentChunks.length >= this.maxFragmentChunks) {
+          this.failProtocol(1009, 'Fragmented message exceeds max chunk count');
           return;
         }
         this.fragmentChunks.push(payload);

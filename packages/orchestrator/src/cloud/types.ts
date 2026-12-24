@@ -124,18 +124,26 @@ export interface StrippedSyncTranscriptEntry {
   peerHandoff?: PeerHandoffMetadata;
 }
 
+export interface RelayWebSocketEventLike {
+  data?: unknown;
+  code?: number;
+  reason?: string;
+  message?: string;
+  error?: unknown;
+}
+
 export interface RelayWebSocketLike {
   readonly readyState: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
   addEventListener?(
     type: 'open' | 'message' | 'close' | 'error',
-    listener: (event: { data?: unknown }) => void
+    listener: (event: RelayWebSocketEventLike) => void
   ): void;
   onopen?: ((ev: unknown) => void) | null;
   onmessage?: ((ev: { data?: unknown }) => void) | null;
-  onclose?: ((ev: unknown) => void) | null;
-  onerror?: ((ev: unknown) => void) | null;
+  onclose?: ((ev: RelayWebSocketEventLike) => void) | null;
+  onerror?: ((ev: RelayWebSocketEventLike) => void) | null;
 }
 
 export type RelayWebSocketFactory = (
@@ -206,10 +214,14 @@ export interface UnlockedE2eeState {
 
 export class CloudHttpStatusError extends OrchestratorValidationError {
   readonly status: number;
+  readonly code?: string;
+  readonly maxBytes?: number;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, details?: { code?: string; maxBytes?: number }) {
     super(message);
     this.status = status;
+    if (details?.code !== undefined) this.code = details.code;
+    if (details?.maxBytes !== undefined) this.maxBytes = details.maxBytes;
   }
 }
 
@@ -228,7 +240,11 @@ export interface CloudE2eeSyncEngineDeps {
   setLastError: (err: string | undefined) => void;
   ensureRelayConnected: () => Promise<void>;
   buildStatusSnapshot: () => Promise<CloudConnectionStatus>;
-  onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
+  onStandaloneSessionSynced?: (
+    agentId: string,
+    messages: CanonicalMessage[],
+    newlySyncedRemoteMessages?: readonly CanonicalMessage[]
+  ) => void;
   onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
   onStandaloneAgentConfigSynced?: (event: StandaloneAgentConfigSyncEvent) => Promise<void> | void;
   onModelConfigSynced?: (item: ProviderModelConfigItem, deleted: boolean) => Promise<void> | void;
@@ -258,7 +274,11 @@ export interface CloudConnectorOptions {
   /** Optional listener invoked when a remote Host Node streams a `relay.event` to this client. */
   onRemoteRelayEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void;
   /** Optional callback invoked when remote `sync.delta` updates a standalone session's canonical messages. */
-  onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
+  onStandaloneSessionSynced?: (
+    agentId: string,
+    messages: CanonicalMessage[],
+    newlySyncedRemoteMessages?: readonly CanonicalMessage[]
+  ) => void;
   /** Optional callback invoked BEFORE deleting a remotely-deleted standalone agent (evicts warm ACP processes). */
   onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
   /** Optional callback invoked when remote `conversation_meta` changes a standalone agent's model or reasoning effort. */
@@ -312,7 +332,6 @@ export function normalizeServerUrl(
 
 export function toRelayWebSocketUrl(
   serverUrl: string,
-  accessToken: string,
   deviceId: string
 ): string {
   const base = normalizeServerUrl(serverUrl);
@@ -320,7 +339,6 @@ export function toRelayWebSocketUrl(
     ? `wss://${base.slice('https://'.length)}`
     : `ws://${base.slice('http://'.length)}`;
   const url = new URL(`${wsBase}/v1/relay`);
-  url.searchParams.set('token', accessToken);
   url.searchParams.set('deviceId', deviceId);
   return url.toString();
 }

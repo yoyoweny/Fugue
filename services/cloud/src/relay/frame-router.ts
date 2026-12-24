@@ -119,7 +119,11 @@ function handleRelayEvent(
       deps.findOnlineSession(session.userId, ev.targetDeviceId)?.ws.sendText(serialized);
     } else {
       for (const candidate of pool) {
-        if (candidate.deviceId !== session.deviceId && candidate.ws.isOpen) {
+        if (
+          candidate.deviceId !== undefined &&
+          candidate.deviceId !== session.deviceId &&
+          candidate.ws.isOpen
+        ) {
           candidate.ws.sendText(serialized);
         }
       }

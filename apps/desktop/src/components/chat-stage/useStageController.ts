@@ -224,8 +224,19 @@ export function useStageController({
       pendingChoices.length === 0
   );
   const workingLabel = resolveWorkingStatusLabel(activeActivity, hasCompletedToolsInLastMessage, m);
-  const lastUserPrompt = [...messages].reverse().find((item) => item.role === 'user')?.text;
-  const latestErrorMsgId = [...messages].reverse().find((item) => item.kind === 'error')?.id;
+  const { lastUserPrompt, latestErrorMsgId } = useMemo(() => {
+    let foundUserPrompt: string | undefined;
+    let foundErrorId: string | undefined;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const item = messages[i];
+      if (!item) continue;
+      if (foundUserPrompt === undefined && item.role === 'user') foundUserPrompt = item.text;
+      if (foundErrorId === undefined && item.kind === 'error') foundErrorId = item.id;
+      if (foundUserPrompt !== undefined && foundErrorId !== undefined) break;
+    }
+    return { lastUserPrompt: foundUserPrompt, latestErrorMsgId: foundErrorId };
+  }, [messages]);
+  const streamScrollRafRef = useRef<number | null>(null);
 
   const syncNearBottomState = useCallback((container: Pick<HTMLDivElement, 'scrollHeight' | 'scrollTop' | 'clientHeight'>) => {
     const dist = container.scrollHeight - container.scrollTop - container.clientHeight;
@@ -260,7 +271,13 @@ export function useStageController({
     });
   }, [scrollContainerRef, syncNearBottomState]);
 
-  useEffect(() => () => bottomPinRef.current?.dispose(), []);
+  useEffect(() => () => {
+    bottomPinRef.current?.dispose();
+    if (streamScrollRafRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(streamScrollRafRef.current);
+      streamScrollRafRef.current = null;
+    }
+  }, []);
 
   const initialScrollTopRef = useRef(initialScrollTop);
   initialScrollTopRef.current = initialScrollTop;
@@ -289,7 +306,16 @@ export function useStageController({
     const container = scrollContainerRef.current;
     if (!container) return;
     if (isStreamingLastMessage) {
-      container.scrollTop = container.scrollHeight;
+      if (streamScrollRafRef.current === null && typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        streamScrollRafRef.current = window.requestAnimationFrame(() => {
+          streamScrollRafRef.current = null;
+          if (!isNearBottomRef.current || bottomPinRef.current?.isActive()) return;
+          const el = scrollContainerRef.current;
+          if (el) el.scrollTop = el.scrollHeight;
+        });
+      } else if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+        container.scrollTop = container.scrollHeight;
+      }
     } else if (prevCount === 0 && messages.length > 0) {
       scrollToBottom();
     } else if (

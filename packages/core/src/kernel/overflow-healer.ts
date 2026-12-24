@@ -115,6 +115,9 @@ export async function* attemptContextOverflowHeal(params: {
       ? { knowledgeAllowedTiers: input.knowledgeAllowedTiers }
       : {}),
     ...(input.disableSharedStateCard ? { disableSharedStateCard: true } : {}),
+    ...(input.disableSharedStateCard && input.isolatedProjectionCache !== undefined
+      ? { useIsolatedProjectionCache: true }
+      : {}),
     compactFocus: input.compactFocus,
     signal: input.signal,
     goalAnchor: params.goalAnchor,

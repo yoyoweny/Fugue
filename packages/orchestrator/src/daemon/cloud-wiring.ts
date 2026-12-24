@@ -97,8 +97,8 @@ export function createDaemonCloudConnector(params: {
       params.overrides.onRemoteRelayEvent?.(sourceDeviceId, envelope);
       params.getGateway()?.broadcastExternalRelayEvent(envelope);
     },
-    onStandaloneSessionSynced: (agentId: string) => {
-      params.sessionHost.reloadAgentMessagesFromStore(agentId);
+    onStandaloneSessionSynced: (agentId: string, _messages, newlySyncedRemoteMessages) => {
+      params.sessionHost.reloadAgentMessagesFromStore(agentId, newlySyncedRemoteMessages);
     },
     onStandaloneAgentDeleted: async (agentId: string) => {
       await params.sessionHost.cleanupAgentSession(agentId);

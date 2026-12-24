@@ -47,6 +47,7 @@ export function useShellChromeSlice(store: WorkbenchStore) {
     (s: WorkbenchState) => ({
       connectionMode: s.connectionMode,
       connectionNote: s.connectionNote,
+      systemAlerts: s.systemAlerts,
       streamStatus: s.streamStatus,
       activeProjectId: s.activeProjectId,
       activeAgentId: s.activeAgentId,

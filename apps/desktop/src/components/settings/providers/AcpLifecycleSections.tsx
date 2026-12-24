@@ -156,7 +156,7 @@ export function AcpLifecycleProgressStrip({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {mirror === 'official' && (
+          {mirror === 'official' && progress.operation !== 'uninstall' && (
             <button
               type="button"
               data-testid="acp-retry-mirror-btn"

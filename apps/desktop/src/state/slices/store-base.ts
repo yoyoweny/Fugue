@@ -18,7 +18,9 @@ import { deriveAcpHealthMap } from './acp-slice';
 import {
   bootstrap as runBootstrap,
   hydrateLiveSession as runHydrateLiveSession,
-  restartDaemon as runRestartDaemon
+  rebindDaemonConnection as runRebindDaemonConnection,
+  restartDaemon as runRestartDaemon,
+  verifyOrRebindDaemonConnection as runVerifyOrRebindDaemonConnection
 } from './bootstrap-slice';
 import type { PendingDiffRefreshEntry, WorkbenchStoreContext } from './context';
 import { clearPendingDiffRefresh } from './projects-workspace-ops';
@@ -27,20 +29,28 @@ import {
   flushWorkspaceSnapshot,
   scheduleWorkspaceSnapshotPersist
 } from './settings-updates-slice';
+import { reportAsyncInstallError as applyAsyncInstallError } from './settings-updater';
 import { createWorkbenchStoreContext } from './store-context-factory';
 import {
   buildInitialWorkbenchState,
   defaultCleanupNativeResources
 } from './store-initial-state';
-import { applyStreamBatches, ingestEnvelope } from './stream-events-slice';
+import { applyStreamBatches, hydrateAgentHistory, ingestEnvelope } from './stream-events-slice';
 import {
   INITIAL_UPDATE_CHECK_DELAY_MS,
   PERIODIC_UPDATE_CHECK_INTERVAL_MS,
   WORKSPACE_DIFF_DEBOUNCE_MS,
   type StoreListener,
+  type SystemAlertItem,
   type WorkbenchState,
   type WorkbenchStoreOptions
 } from './types';
+
+const SYSTEM_ALERT_PRIORITY: Record<SystemAlertItem['kind'], number> = {
+  'daemon-recovery': 0,
+  'vault-recovery': 1,
+  'history-error': 2
+};
 
 export class WorkbenchStoreBase {
   protected state: WorkbenchState;
@@ -61,6 +71,7 @@ export class WorkbenchStoreBase {
   protected composerInsertNonce = 0;
   protected updateNoticeNonce = 0;
   protected acpMutationEpoch = 0;
+  protected updateChannelEpoch = 0;
   protected updaterClient: UpdaterClient;
   protected initialUpdateCheckTimer: ReturnType<typeof setTimeout> | undefined;
   protected periodicUpdateCheckTimer: ReturnType<typeof setInterval> | undefined;
@@ -114,6 +125,8 @@ export class WorkbenchStoreBase {
       nextUpdateNoticeNonce: () => ++this.updateNoticeNonce,
       getAcpMutationEpoch: () => this.acpMutationEpoch,
       bumpAcpMutationEpoch: () => ++this.acpMutationEpoch,
+      getUpdateChannelEpoch: () => this.updateChannelEpoch,
+      bumpUpdateChannelEpoch: () => ++this.updateChannelEpoch,
       isStaleHistoricalEnvelope: (envelope, prevSeq) =>
         this.isStaleHistoricalEnvelope(envelope, prevSeq),
       batcher: this.batcher,
@@ -169,7 +182,9 @@ export class WorkbenchStoreBase {
       simulateDemoStreamingTurn: (projectId, agentId, turn, prompt, runId) =>
         this.simulateDemoStreamingTurn(projectId, agentId, turn, prompt, runId),
       resetConnectionTransport: () => this.resetConnectionTransport(),
-      ingestEnvelope: (envelope) => this.ingestEnvelope(envelope)
+      ingestEnvelope: (envelope) => this.ingestEnvelope(envelope),
+      upsertSystemAlert: (alert) => this.upsertSystemAlert(alert),
+      dismissSystemAlert: (id) => this.dismissSystemAlert(id)
     });
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -192,6 +207,39 @@ export class WorkbenchStoreBase {
 
   async restartDaemon(): Promise<void> {
     return runRestartDaemon(this.ctx);
+  }
+
+  async rebindDaemonConnection(connection: DaemonConnectionInfo): Promise<void> {
+    return runRebindDaemonConnection(this.ctx, connection);
+  }
+
+  async verifyOrRebindDaemonConnection(): Promise<void> {
+    return runVerifyOrRebindDaemonConnection(this.ctx);
+  }
+
+  async retryLoadAgentHistory(projectId: string, agentId: string): Promise<void> {
+    return hydrateAgentHistory(this.ctx, projectId, agentId);
+  }
+
+  reportAsyncInstallError(message: string): void {
+    applyAsyncInstallError(this.ctx, message);
+  }
+
+  upsertSystemAlert(alert: SystemAlertItem): void {
+    this.setState((prev) => {
+      const next = [...prev.systemAlerts.filter((item) => item.id !== alert.id), alert].sort(
+        (a, b) => SYSTEM_ALERT_PRIORITY[a.kind] - SYSTEM_ALERT_PRIORITY[b.kind]
+      );
+      return { ...prev, systemAlerts: next };
+    });
+  }
+
+  dismissSystemAlert(id: SystemAlertItem['id']): void {
+    if (!this.state.systemAlerts.some((item) => item.id === id)) return;
+    this.setState((prev) => ({
+      ...prev,
+      systemAlerts: prev.systemAlerts.filter((item) => item.id !== id)
+    }));
   }
 
   protected async hydrateLiveSession(

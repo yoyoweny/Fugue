@@ -36,7 +36,7 @@ import { consumeStoreRetractedQueueAssets, convertStoreQueuedToSteer, createStor
 import { hydrateMobileStoreFromStorage, persistMobileStoreToStorage, resetMobileLocalCache, ensureStoreConversationLoaded } from './storage-hydration';
 import { syncStoreAllDomains, syncStoreSingleDomain } from './sync-legacy';
 import { buildStoreConversationMetaPayload, calibrateStoreClockWithServer, enqueueStoreConversationEvent, flushAndPullStoreDeltasBestEffort, getOrDeriveStoreKeyMaterial, ingestStoreSyncDeltaFrame, pullStoreRemoteDeltas, pushStoreOutboxDeltas, recordStoreLocalLwwAndEnqueue, unlockStoreE2eeAndSync } from './sync-outbox-slice';
-import { InMemoryMobileDocumentStore, InMemoryMobileStorage, type LwwItemTimestampEntry, type MobileDocumentStore, type MobilePreferencesPatch, type MobileStorageAdapter, type MobileStoreInternals, type MobileStoreOptions, type MobileStoreSnapshot, type PendingOutboxEventIntent, type PendingOutboxItemIntent, type SendPromptOptions, type SendPromptResult } from './types';
+import { InMemoryMobileDocumentStore, InMemoryMobileStorage, type LwwItemTimestampEntry, type MobileDocumentStore, type MobilePreferencesPatch, type MobileStorageAdapter, type MobileStoreInternals, type MobileStoreOptions, type MobileStoreSnapshot, type PendingOutboxEventIntent, type PendingOutboxItemIntent, type SendPromptOptions, type SendPromptResult, type UnlockCredentialOverride } from './types';
 
 const defaultDocStoreByStorage = new WeakMap<MobileStorageAdapter, MobileDocumentStore>();
 
@@ -75,7 +75,9 @@ export class MobileStore implements MobileStoreInternals {
   readonly syncedLocalMessageIds = new Set<string>();
   readonly deletedConversationIds = new Set<string>();
   readonly dirtyConversationIds = new Set<string>();
+  readonly conversationVersions = new Map<string, number>();
   persistChain: Promise<void> = Promise.resolve();
+  hydrationInFlight: Promise<void> | null = null;
   deltaPushInFlight: Promise<void> | null = null;
 
   constructor(options?: MobileStoreOptions) {
@@ -117,28 +119,28 @@ export class MobileStore implements MobileStoreInternals {
       webSocketFactory: options?.webSocketFactory,
       autoReconnect: options?.autoReconnectRelay ?? true,
       encryptOutboundRpc: options?.encryptRelayRpc ?? true,
-      getE2eePassphrase: () => this.e2eePassphrase,
+      getE2eePassphrase: () => (this.snapshot.e2eeUnlocked ? this.e2eePassphrase : undefined),
       getE2eeKdfSalt: () => this.snapshot.kdfSaltBase64,
       resolveE2eeKey: (pass, salt) => this.getOrDeriveKeyMaterial(pass, salt),
       onStateChange: (state, error) => {
-        this.updateSnapshot({ relayState: state, relayError: error });
+        this.updateSnapshot({ relayState: state, relayError: error }, false);
         this.recordLog('relay', state === 'connected' ? 'info' : error ? 'warn' : 'info', `Relay ${state}`, error);
         if (state === 'connected') {
           maybeAutoRefreshSelectedCloudHost(this);
-          if (this.snapshot.authSession && this.e2eePassphrase) void this.flushAndPullDeltasBestEffort();
+          if (this.snapshot.authSession && this.snapshot.e2eeUnlocked && this.e2eePassphrase) void this.flushAndPullDeltasBestEffort();
         } else if (state === 'disconnected' || state === 'reconnecting') {
           resetInFlightRefreshesForDisconnect(this);
           if (state === 'reconnecting') void refreshStoreRelayTokenIfExpiring(this);
         }
       },
       onPresenceUpdate: (devices) => handleStorePresenceUpdate(this, devices),
-      onRemoteEvent: (src, env) => this.ingestRemoteEvent(src, env),
-      onHostE2eeState: (src, enabled) => handleStoreHostE2eeState(this, src, enabled),
-      onEncryptedEventError: (src, reason, err) => handleStoreEncryptedEventError(this, src, reason, err),
+      onRemoteEvent: (src, env) => { if (this.snapshot.authSession) this.ingestRemoteEvent(src, env); },
+      onHostE2eeState: (src, enabled) => { if (this.snapshot.authSession) handleStoreHostE2eeState(this, src, enabled); },
+      onEncryptedEventError: (src, reason, err) => { if (this.snapshot.authSession) handleStoreEncryptedEventError(this, src, reason, err); },
       onServerTimeSample: (ts) => this.applyServerTimeSample(ts),
-      onSyncDelta: (frame) => { void this.ingestSyncDeltaFrame(frame).catch(() => undefined); },
+      onSyncDelta: (frame) => { if (this.snapshot.authSession) void this.ingestSyncDeltaFrame(frame).catch(() => undefined); },
       onSyncUpdated: () => {
-        if (this.snapshot.authSession && this.e2eePassphrase && !this.snapshot.syncInFlight) {
+        if (this.snapshot.authSession && this.snapshot.e2eeUnlocked && this.e2eePassphrase && !this.snapshot.syncInFlight) {
           void this.flushAndPullDeltasBestEffort();
         }
       }
@@ -181,7 +183,7 @@ export class MobileStore implements MobileStoreInternals {
     const uiErr: MobileUiError = {
       code, ...(params ? { params } : {}), ...(targetKey ? { targetKey } : {}), timestamp: this.nowFn()
     };
-    this.updateSnapshot({ lastUiError: uiErr, lastBannerError: undefined });
+    this.updateSnapshot({ lastUiError: uiErr, lastBannerError: undefined }, false);
     return uiErr;
   }
 
@@ -220,7 +222,14 @@ export class MobileStore implements MobileStoreInternals {
   hydrateFromStorage(): Promise<void> { return hydrateMobileStoreFromStorage(this); }
   persistToStorage(): Promise<void> { return persistMobileStoreToStorage(this); }
   ensureConversationLoaded(conversationId: string): Promise<void> { return ensureStoreConversationLoaded(this, conversationId); }
-  markConversationDirty(conversationId: string): void { if (conversationId && !this.deletedConversationIds.has(conversationId)) this.dirtyConversationIds.add(conversationId); }
+  markConversationDirty(conversationId: string): void {
+    if (!conversationId || this.deletedConversationIds.has(conversationId)) return;
+    this.dirtyConversationIds.add(conversationId);
+    this.conversationVersions.set(
+      conversationId,
+      (this.conversationVersions.get(conversationId) ?? 0) + 1
+    );
+  }
 
   calibratedNowMs(): number { return Math.round(this.nowFn() + this.snapshot.clockOffsetMs); }
   applyServerTimeSample(serverTimeMs: number, midpointLocalMs?: number): void {
@@ -404,7 +413,9 @@ export class MobileStore implements MobileStoreInternals {
     return loginStoreWithOAuth(this, params);
   }
   pairWithDesktopQr(rawQr: string): Promise<CloudAuthSession | null> { return pairStoreWithDesktopQr(this, rawQr); }
-  refreshAccountDevices(): Promise<CloudDeviceSummary[]> { return refreshStoreAccountDevices(this); }
+  refreshAccountDevices(options?: { silent?: boolean }): Promise<CloudDeviceSummary[]> {
+    return refreshStoreAccountDevices(this, options);
+  }
   revokeAccountDevice(targetDeviceId: string): Promise<void> { return revokeStoreAccountDevice(this, targetDeviceId); }
   checkAndroidAppUpdate(currentVersion: string = MOBILE_APP_VERSION): Promise<AndroidReleaseUpdateInfo> {
     return checkStoreAndroidAppUpdate(this, currentVersion);
@@ -424,8 +435,8 @@ export class MobileStore implements MobileStoreInternals {
   unlockE2eeAndSync(passphrase: string): Promise<{ keyFingerprint: string; syncedDomains: CloudSyncDomain[] }> {
     return unlockStoreE2eeAndSync(this, passphrase);
   }
-  syncAllDomains(initialSaltBase64?: string, initialFingerprint?: string): Promise<CloudSyncDomain[]> {
-    return syncStoreAllDomains(this, initialSaltBase64, initialFingerprint);
+  syncAllDomains(initialSaltBase64?: string, initialFingerprint?: string, unlockOverride?: UnlockCredentialOverride): Promise<CloudSyncDomain[]> {
+    return syncStoreAllDomains(this, initialSaltBase64, initialFingerprint, unlockOverride);
   }
-  syncDomain(domain: CloudSyncDomain): Promise<void> { return syncStoreSingleDomain(this, domain); }
+  syncDomain(domain: CloudSyncDomain, unlockOverride?: UnlockCredentialOverride): Promise<void> { return syncStoreSingleDomain(this, domain, unlockOverride); }
 }

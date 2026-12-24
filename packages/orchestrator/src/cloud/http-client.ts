@@ -299,21 +299,51 @@ export class CloudHttpClient {
     if (!res.ok) {
       const rawErrText = await res.text().catch(() => '');
       let errMsg = `Cloud HTTP ${res.status}`;
+      let errCode: string | undefined;
+      let errMaxBytes: number | undefined;
       if (rawErrText) {
         try {
-          const parsedErr = JSON.parse(rawErrText) as { error?: unknown; message?: unknown };
+          const parsedErr = JSON.parse(rawErrText) as {
+            error?: unknown;
+            code?: unknown;
+            message?: unknown;
+            maxBytes?: unknown;
+          };
+          if (isRecord(parsedErr.error)) {
+            if (typeof parsedErr.error.code === 'string') errCode = parsedErr.error.code;
+            if (typeof parsedErr.error.maxBytes === 'number' && Number.isFinite(parsedErr.error.maxBytes)) {
+              errMaxBytes = parsedErr.error.maxBytes;
+            }
+          } else if (typeof parsedErr.error === 'string') {
+            errCode = parsedErr.error;
+          }
+          if (errCode === undefined && typeof parsedErr.code === 'string') {
+            errCode = parsedErr.code;
+          }
+          if (
+            errMaxBytes === undefined &&
+            typeof parsedErr.maxBytes === 'number' &&
+            Number.isFinite(parsedErr.maxBytes)
+          ) {
+            errMaxBytes = parsedErr.maxBytes;
+          }
           const extracted =
             typeof parsedErr.message === 'string'
               ? parsedErr.message
               : typeof parsedErr.error === 'string'
                 ? parsedErr.error
-                : rawErrText.slice(0, 240);
+                : isRecord(parsedErr.error) && typeof parsedErr.error.message === 'string'
+                  ? parsedErr.error.message
+                  : errCode ?? rawErrText.slice(0, 240);
           errMsg = `${errMsg}: ${extracted}`;
         } catch {
           errMsg = `${errMsg}: ${rawErrText.slice(0, 240)}`;
         }
       }
-      throw new CloudHttpStatusError(res.status, errMsg);
+      throw new CloudHttpStatusError(res.status, errMsg, {
+        ...(errCode !== undefined ? { code: errCode } : {}),
+        ...(errMaxBytes !== undefined ? { maxBytes: errMaxBytes } : {})
+      });
     }
 
     const json = (await res.json()) as T;

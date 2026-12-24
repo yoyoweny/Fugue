@@ -170,8 +170,29 @@ export async function hydrateAgentHistory(
       };
     });
     ctx.hydratedAgents.add(agentId);
-  } catch {
-    // Best-effort history hydration; SSE catch-up still proceeds safely.
+    const activeHistoryAlert = ctx.getState().systemAlerts.find((a) => a.id === 'history-error');
+    if (activeHistoryAlert?.kind === 'history-error' && activeHistoryAlert.agentId === agentId) {
+      ctx.dismissSystemAlert('history-error');
+    }
+  } catch (err) {
+    if (ctx.isDisposed() || ctx.getClient() !== client) {
+      return;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    ctx.setState((prev) => ({
+      ...prev,
+      statusBanner: ctx.preferChineseLocale()
+        ? `加载会话历史失败：${detail}`
+        : `Failed to load conversation history: ${detail}`
+    }));
+    ctx.upsertSystemAlert?.({
+      id: 'history-error',
+      kind: 'history-error',
+      projectId,
+      agentId,
+      detail,
+      createdAt: Date.now()
+    });
   }
 }
 

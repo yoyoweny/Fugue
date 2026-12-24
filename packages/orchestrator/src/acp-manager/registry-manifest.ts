@@ -109,6 +109,8 @@ const VALID_PRESET_IDS: ReadonlySet<string> = new Set<AcpPresetId>([
 
 const SAFE_NPM_PKG_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i;
 const SAFE_BIN_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const SAFE_GITHUB_REPO_RE = /^[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,99}$/i;
+const VALID_RELEASE_PLATFORMS = ['darwin-arm64', 'darwin-x64', 'win32-x64', 'linux-x64'] as const;
 
 export function isManifestEntryInstallable(entry?: AcpRemoteManifestEntry): boolean {
   return entry?.installSource.kind === 'npm';
@@ -151,6 +153,39 @@ function validateInstallSource(raw: unknown): AcpAgentInstallSource | undefined 
       ...(acpPackage ? { acpPackage } : {}),
       ...(acpBinName ? { acpBinName } : {})
     };
+  }
+  if (obj.kind === 'github_release') {
+    const repo = typeof obj.repo === 'string' ? obj.repo.trim() : '';
+    const binName = typeof obj.binName === 'string' ? obj.binName.trim() : '';
+    if (!SAFE_GITHUB_REPO_RE.test(repo) || !SAFE_BIN_NAME_RE.test(binName)) {
+      return undefined;
+    }
+    let assets:
+      | Partial<
+          Record<(typeof VALID_RELEASE_PLATFORMS)[number], { pattern: string; sha256?: string }>
+        >
+      | undefined;
+    if (obj.assets && typeof obj.assets === 'object' && !Array.isArray(obj.assets)) {
+      const rawAssets = obj.assets as Record<string, unknown>;
+      const nextAssets: NonNullable<typeof assets> = {};
+      for (const plat of VALID_RELEASE_PLATFORMS) {
+        const spec = rawAssets[plat];
+        if (!spec || typeof spec !== 'object' || Array.isArray(spec)) continue;
+        const pattern =
+          typeof (spec as { pattern?: unknown }).pattern === 'string'
+            ? (spec as { pattern: string }).pattern.trim()
+            : '';
+        if (!pattern) continue;
+        const sha256 =
+          typeof (spec as { sha256?: unknown }).sha256 === 'string' &&
+          /^[a-f0-9]{64}$/i.test((spec as { sha256: string }).sha256.trim())
+            ? (spec as { sha256: string }).sha256.trim().toLowerCase()
+            : undefined;
+        nextAssets[plat] = { pattern, ...(sha256 ? { sha256 } : {}) };
+      }
+      if (Object.keys(nextAssets).length > 0) assets = nextAssets;
+    }
+    return { kind: 'github_release', repo, binName, ...(assets ? { assets } : {}) };
   }
   if (obj.kind === 'external_only') {
     const docsUrl =
@@ -289,13 +324,16 @@ export class AcpManifestStore {
         headers,
         signal: controller.signal
       });
-      this.lastRefreshAt = now;
-      if (res.status === 304) return false;
+      if (res.status === 304) {
+        this.lastRefreshAt = now;
+        return false;
+      }
       if (!res.ok) return false;
-      const nextEtag = res.headers.get('etag');
-      if (nextEtag) this.etag = nextEtag;
       const parsed = parseRemoteManifest(await res.json());
       if (!parsed) return false;
+      this.lastRefreshAt = now;
+      const nextEtag = res.headers.get('etag');
+      if (nextEtag) this.etag = nextEtag;
       for (const entry of parsed.entries) {
         this.entriesById.set(entry.id, entry);
       }

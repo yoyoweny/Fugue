@@ -1,13 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import type { CloudDeviceSummary, CloudProxyRemoteRpcParams, CloudProxyRemoteRpcResult, CloudRelayFrame, EventEnvelope } from '@fugue/protocol';
 import { OrchestratorValidationError } from '../orchestrator.js';
-import { encryptE2eeEnvelope } from './e2ee-helpers.js';
 import type { CloudHttpClient } from './http-client.js';
 import { buildOutboundRelayEventFrame, handleIncomingRelayFrame, type PendingRemoteRpcEntry } from './relay-frame-handler.js';
+import {
+  buildRelayHelloFrame,
+  buildRelayRpcRequestFrame,
+  computeRelayReconnectDelayMs,
+  extractRelayMessageText,
+  isRelayAuthFailureEvent,
+  probeRelayAuthUnauthorized,
+  RelayHeartbeatMonitor,
+  resolveRemoteRpcTimeoutMs
+} from './relay-health.js';
 import type { CloudStateStore } from './state-store.js';
 import {
-  DEFAULT_REMOTE_RPC_TIMEOUT_MS, isRecord, REMOTE_SYNC_EVENT_RUN_PREFIX, toRelayWebSocketUrl,
-  type RelayWebSocketFactory, type RelayWebSocketLike, type UnlockedE2eeState
+  isRecord, REMOTE_SYNC_EVENT_RUN_PREFIX, toRelayWebSocketUrl,
+  type RelayWebSocketEventLike, type RelayWebSocketFactory, type RelayWebSocketLike, type UnlockedE2eeState
 } from './types.js';
 
 export interface CloudRelayTunnelDeps {
@@ -25,10 +34,14 @@ export interface CloudRelayTunnelDeps {
   getDispatchLocalRpc: () =>
     | ((method: string, params: Record<string, unknown>) => Promise<unknown>)
     | undefined;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  reconnectBaseDelayMs?: number;
 }
 
 export class CloudRelayTunnel {
   private readonly deps: CloudRelayTunnelDeps;
+  private readonly heartbeat: RelayHeartbeatMonitor;
   private relaySocket: RelayWebSocketLike | undefined;
   private relayConnected = false;
   private relayConnectPromise: Promise<void> | undefined;
@@ -38,22 +51,44 @@ export class CloudRelayTunnel {
   private clientRelayDemand = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private reconnectAttempts = 0;
+  private consecutiveAuthFailures = 0;
+  private authHaltedForToken: string | undefined;
+  private authRefreshEpoch: number | undefined;
+  private authProbeEpoch: number | undefined;
   private readonly pendingRemoteRpcs = new Map<string, PendingRemoteRpcEntry>();
 
-  constructor(deps: CloudRelayTunnelDeps) { this.deps = deps; }
+  constructor(deps: CloudRelayTunnelDeps) {
+    this.deps = deps;
+    this.heartbeat = new RelayHeartbeatMonitor({
+      intervalMs: deps.heartbeatIntervalMs,
+      timeoutMs: deps.heartbeatTimeoutMs,
+      nowFn: deps.nowFn
+    });
+  }
   isConnected(): boolean { return this.relayConnected; }
   isConnecting(): boolean { return Boolean(this.relayConnectPromise || this.relaySocket); }
   hasClientDemand(): boolean { return this.clientRelayDemand; }
   clearDemandAndDisconnect(): void { this.clientRelayDemand = false; this.disconnectRelay(); }
 
   shouldMaintainRelay(): boolean {
+    if (this.authRefreshEpoch === this.relayConnectEpoch || this.authProbeEpoch === this.relayConnectEpoch) return false;
+    const session = this.deps.httpClient.safeGetCloudSession();
+    if (this.authHaltedForToken && session?.accessToken === this.authHaltedForToken) return false;
     return (
       !this.deps.isClosed() &&
-      Boolean(this.deps.httpClient.safeGetCloudSession()) &&
+      Boolean(session) &&
       (this.deps.stateStore.isHostRelayEnabled() ||
         this.clientRelayDemand ||
         Boolean(this.deps.getUnlockedE2ee()))
     );
+  }
+
+  private rejectAllPendingRpcs(reason: string): void {
+    for (const pending of this.pendingRemoteRpcs.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+    }
+    this.pendingRemoteRpcs.clear();
   }
 
   async notifyCapabilitiesChanged(): Promise<void> {
@@ -90,38 +125,16 @@ export class CloudRelayTunnel {
 
     const requestId = `rrpc_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const unlocked = this.deps.getUnlockedE2ee();
-    const frame: CloudRelayFrame = unlocked
-      ? {
-          type: 'relay.rpc_request',
-          requestId,
-          sourceDeviceId: selfDeviceId,
-          targetDeviceId,
-          method: 'e2ee.encrypted',
-          encryptedPayload: encryptE2eeEnvelope({
-            payload: { method, params: params.params ?? {} },
-            key: unlocked.key,
-            kdfSaltBase64: unlocked.kdfSaltBase64,
-            keyFingerprint: unlocked.keyFingerprint,
-            revision: 1,
-            deviceId: selfDeviceId,
-            now: this.deps.stateStore.calibratedNowMs()
-          })
-        }
-      : {
-          type: 'relay.rpc_request',
-          requestId,
-          sourceDeviceId: selfDeviceId,
-          targetDeviceId,
-          method,
-          ...(params.params !== undefined ? { params: params.params } : {})
-        };
-
-    const rpcTimeoutMs =
-      method === 'acp.installAgent' || method === 'acp.updateAgent'
-        ? 900_000
-        : method === 'acp.uninstallAgent'
-          ? 60_000
-          : DEFAULT_REMOTE_RPC_TIMEOUT_MS;
+    const frame = buildRelayRpcRequestFrame({
+      requestId,
+      sourceDeviceId: selfDeviceId,
+      targetDeviceId,
+      method,
+      rpcParams: params.params,
+      ...(unlocked !== undefined ? { unlocked } : {}),
+      calibratedNowMs: this.deps.stateStore.calibratedNowMs()
+    });
+    const rpcTimeoutMs = resolveRemoteRpcTimeoutMs(method);
     const result = await new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRemoteRpcs.delete(requestId);
@@ -162,9 +175,10 @@ export class CloudRelayTunnel {
     }
 
     const connectEpoch = ++this.relayConnectEpoch;
+    this.authRefreshEpoch = undefined; this.authProbeEpoch = undefined;
     const connectPromise: Promise<void> = (async () => {
       const activeSession =
-        this.deps.nowFn() >= session.expiresAt - 60_000 && session.refreshToken
+        this.deps.stateStore.calibratedNowMs() >= session.expiresAt - 60_000 && session.refreshToken
           ? await this.deps.httpClient.tryRefreshSession(session)
           : session;
       const currentSession = this.deps.httpClient.safeGetCloudSession();
@@ -180,14 +194,21 @@ export class CloudRelayTunnel {
         return;
       }
 
+      if (this.authHaltedForToken && activeSession.accessToken !== this.authHaltedForToken) {
+        this.authHaltedForToken = undefined;
+        this.consecutiveAuthFailures = 0;
+      }
+
       const wsUrl = toRelayWebSocketUrl(
         activeSession.serverUrl,
-        activeSession.accessToken,
         this.deps.stateStore.getDeviceId()
       );
 
       await new Promise<void>((resolve, reject) => {
         let settled = false;
+        let opened = false;
+        let sawAuthErrorOnSocket = false;
+        let authRecoveryStarted = false;
         let ws: RelayWebSocketLike;
         try {
           ws = this.deps.webSocketFactory(wsUrl, {
@@ -217,11 +238,12 @@ export class CloudRelayTunnel {
         };
         const connectTimeout = setTimeout(() => {
           if (settled) return;
-          settled = true;
-          clearHandshake();
-          if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
+          settled = true; clearHandshake();
+          const wasActive = this.relaySocket === ws;
+          if (wasActive) { this.relaySocket = undefined; this.relayConnected = false; this.heartbeat.stop(); }
           try { ws.close(); } catch { /* ignore */ }
           reject(new Error('Timed out connecting to Fugue Cloud /v1/relay WebSocket.'));
+          if (wasActive && this.relayConnectEpoch === connectEpoch) this.scheduleRelayReconnect();
         }, 10_000);
         connectTimeout.unref?.();
         this.cancelPendingHandshake = cancelHandshake;
@@ -233,10 +255,27 @@ export class CloudRelayTunnel {
             if (!settled) { settled = true; clearHandshake(); reject(new OrchestratorValidationError('CLOUD_CLOSED: Cloud relay tunnel is closed.')); }
             return;
           }
+          opened = true;
           this.relayConnected = true;
           this.reconnectAttempts = 0;
+          this.consecutiveAuthFailures = 0;
+          this.authHaltedForToken = undefined;
+          this.authRefreshEpoch = undefined; this.authProbeEpoch = undefined;
           this.deps.setLastError(undefined);
           if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = undefined; }
+          this.heartbeat.start({
+            sendPing: (frame) => {
+              if (this.deps.isClosed() || this.relaySocket !== ws || !this.relayConnected) {
+                throw new Error('Relay socket no longer active.');
+              }
+              ws.send(JSON.stringify(frame));
+            },
+            onTimeout: () => {
+              if (this.relaySocket !== ws) return;
+              try { ws.close(4000, 'Heartbeat timeout'); } catch { /* ignore */ }
+              handleCloseOrError({ code: 4000, reason: 'Heartbeat timeout' });
+            }
+          });
           void this.sendRelayHello()
             .catch(() => undefined)
             .finally(() => {
@@ -255,37 +294,46 @@ export class CloudRelayTunnel {
 
         const handleMessage = (ev: { data?: unknown }): void => {
           if (this.deps.isClosed() || this.relaySocket !== ws) return;
-          const rawText =
-            typeof ev.data === 'string'
-              ? ev.data
-              : Buffer.isBuffer(ev.data)
-                ? ev.data.toString('utf8')
-                : undefined;
+          this.heartbeat.markActivity();
+          const rawText = extractRelayMessageText(ev.data);
           if (!rawText) return;
-          void handleIncomingRelayFrame(
-            {
-              isClosed: () => this.deps.isClosed() || this.relaySocket !== ws,
-              stateStore: this.deps.stateStore,
-              nowFn: this.deps.nowFn,
-              getUnlockedE2ee: this.deps.getUnlockedE2ee,
-              sendRelayFrame: (frame) => {
-                if (this.deps.isClosed() || this.relaySocket !== ws || !this.relayConnected) return;
-                ws.send(JSON.stringify(frame));
-              },
-              setRemoteDevices: this.deps.setRemoteDevices,
-              handleSyncDeltaFrame: this.deps.handleSyncDeltaFrame,
-              pendingRemoteRpcs: this.pendingRemoteRpcs,
-              onRemoteRelayEvent: this.deps.onRemoteRelayEvent,
-              getDispatchLocalRpc: this.deps.getDispatchLocalRpc
-            },
-            rawText
-          );
+          void handleIncomingRelayFrame({
+            isClosed: () => this.deps.isClosed() || this.relaySocket !== ws,
+            stateStore: this.deps.stateStore, nowFn: this.deps.nowFn,
+            getUnlockedE2ee: this.deps.getUnlockedE2ee,
+            sendRelayFrame: (frame) => { if (!this.deps.isClosed() && this.relaySocket === ws && this.relayConnected) ws.send(JSON.stringify(frame)); },
+            setRemoteDevices: this.deps.setRemoteDevices, handleSyncDeltaFrame: this.deps.handleSyncDeltaFrame,
+            pendingRemoteRpcs: this.pendingRemoteRpcs, onRemoteRelayEvent: this.deps.onRemoteRelayEvent,
+            getDispatchLocalRpc: this.deps.getDispatchLocalRpc
+          }, rawText);
         };
 
-        const handleCloseOrError = (): void => {
-          if (this.relaySocket === ws) { this.relaySocket = undefined; this.relayConnected = false; }
-          if (!settled) { settled = true; clearHandshake(); reject(new Error('Cloud WebSocket relay connection failed or closed during handshake.')); }
-          if (this.relayConnectEpoch === connectEpoch) this.scheduleRelayReconnect();
+        const handleCloseOrError = (ev?: RelayWebSocketEventLike): void => {
+          if (isRelayAuthFailureEvent(ev)) sawAuthErrorOnSocket = true;
+          const wasActiveSocket = this.relaySocket === ws;
+          if (wasActiveSocket) {
+            this.heartbeat.stop();
+            this.relaySocket = undefined;
+            this.relayConnected = false;
+            this.rejectAllPendingRpcs('Cloud WebSocket relay disconnected.');
+          }
+          if (!settled) {
+            settled = true;
+            clearHandshake();
+            reject(new Error(sawAuthErrorOnSocket
+              ? 'CLOUD_RELAY_UNAUTHORIZED: Cloud WebSocket relay authentication failed (401).'
+              : 'Cloud WebSocket relay connection failed or closed during handshake.'));
+          }
+          if (this.relayConnectEpoch !== connectEpoch || !wasActiveSocket) return;
+          if (sawAuthErrorOnSocket) {
+            if (!authRecoveryStarted) { authRecoveryStarted = true; this.handleRelayAuthFailure(activeSession.accessToken, connectEpoch); }
+            return;
+          }
+          if (!opened) {
+            if (!authRecoveryStarted) { authRecoveryStarted = true; this.probeHandshakeAuthOrReconnect(activeSession.serverUrl, activeSession.accessToken, connectEpoch); }
+            return;
+          }
+          this.scheduleRelayReconnect();
         };
 
         if (typeof ws.addEventListener === 'function') {
@@ -303,25 +351,68 @@ export class CloudRelayTunnel {
     return connectPromise;
   }
 
+  private probeHandshakeAuthOrReconnect(serverUrl: string, accessToken: string, failedEpoch: number): void {
+    if (this.deps.isClosed() || this.relayConnectEpoch !== failedEpoch) return;
+    this.authProbeEpoch = failedEpoch;
+    void probeRelayAuthUnauthorized({ httpClient: this.deps.httpClient, serverUrl, accessToken }).then((unauthorized) => {
+      if (this.deps.isClosed() || this.relayConnectEpoch !== failedEpoch) return;
+      if (this.authProbeEpoch === failedEpoch) this.authProbeEpoch = undefined;
+      if (unauthorized) this.handleRelayAuthFailure(accessToken, failedEpoch);
+      else this.scheduleRelayReconnect();
+    });
+  }
+
+  private handleRelayAuthFailure(failedAccessToken: string, failedEpoch: number): void {
+    if (this.deps.isClosed() || this.relayConnectEpoch !== failedEpoch) return;
+    const halt = (msg: string): void => { this.authHaltedForToken = failedAccessToken; this.deps.setLastError(msg); };
+    if (this.consecutiveAuthFailures >= 1) { halt('CLOUD_RELAY_UNAUTHORIZED: Cloud relay authentication rejected after token refresh; reconnect paused.'); return; }
+    this.consecutiveAuthFailures += 1;
+    const live = this.deps.httpClient.safeGetCloudSession();
+    if (!live?.refreshToken) { halt('CLOUD_RELAY_UNAUTHORIZED: Cloud relay authentication failed (401); sign in again.'); return; }
+    this.authRefreshEpoch = failedEpoch;
+    void this.deps.httpClient.tryRefreshSession(live).then(
+      (refreshed) => {
+        if (this.deps.isClosed() || this.relayConnectEpoch !== failedEpoch) return;
+        if (this.authRefreshEpoch === failedEpoch) this.authRefreshEpoch = undefined;
+        if (!refreshed.accessToken || refreshed.accessToken === failedAccessToken) {
+          halt('CLOUD_RELAY_UNAUTHORIZED: Cloud session token refresh failed; relay reconnect paused.');
+          return;
+        }
+        this.authHaltedForToken = undefined;
+        this.scheduleRelayReconnect();
+      },
+      () => {
+        if (this.deps.isClosed() || this.relayConnectEpoch !== failedEpoch) return;
+        if (this.authRefreshEpoch === failedEpoch) this.authRefreshEpoch = undefined;
+        halt('CLOUD_RELAY_UNAUTHORIZED: Cloud session token refresh failed; relay reconnect paused.');
+      }
+    );
+  }
+
   private scheduleRelayReconnect(): void {
     if (!this.shouldMaintainRelay() || this.reconnectTimer) return;
-    const baseDelay = Math.min(30_000, 1_000 * Math.pow(2, Math.min(5, this.reconnectAttempts)));
-    const jitter = Math.floor(Math.random() * 400);
+    const delayMs = computeRelayReconnectDelayMs(this.reconnectAttempts, this.deps.reconnectBaseDelayMs);
     this.reconnectAttempts += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       if (!this.shouldMaintainRelay()) return;
       const startDisconnectEpoch = this.disconnectEpoch;
       void this.ensureRelayConnected().catch(() => {
-        if (!this.deps.isClosed() && this.disconnectEpoch === startDisconnectEpoch) this.scheduleRelayReconnect();
+        if (!this.deps.isClosed() && this.disconnectEpoch === startDisconnectEpoch && this.authRefreshEpoch !== this.relayConnectEpoch && this.authProbeEpoch !== this.relayConnectEpoch) {
+          this.scheduleRelayReconnect();
+        }
       });
-    }, baseDelay + jitter);
+    }, delayMs);
     this.reconnectTimer.unref?.();
   }
 
   disconnectRelay(): void {
     this.disconnectEpoch += 1;
     this.relayConnectEpoch += 1;
+    this.heartbeat.stop();
+    this.consecutiveAuthFailures = 0;
+    this.authHaltedForToken = undefined;
+    this.authRefreshEpoch = undefined; this.authProbeEpoch = undefined;
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = undefined; }
     const cancelHandshake = this.cancelPendingHandshake;
     this.cancelPendingHandshake = undefined;
@@ -329,22 +420,13 @@ export class CloudRelayTunnel {
     this.relaySocket = undefined;
     this.relayConnected = false;
     this.relayConnectPromise = undefined;
-    if (cancelHandshake) {
-      cancelHandshake();
-    } else if (ws) {
-      try { ws.close(1000, 'Relay disabled'); } catch { /* ignore */ }
-    }
-    for (const pending of this.pendingRemoteRpcs.values()) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error('Cloud WebSocket relay disconnected.'));
-    }
-    this.pendingRemoteRpcs.clear();
+    if (cancelHandshake) cancelHandshake();
+    else if (ws) { try { ws.close(1000, 'Relay disabled'); } catch { /* ignore */ } }
+    this.rejectAllPendingRpcs('Cloud WebSocket relay disconnected.');
   }
 
   sendRelayFrame(frame: CloudRelayFrame): void {
-    if (!this.relaySocket || !this.relayConnected) {
-      throw new OrchestratorValidationError('Cloud WebSocket relay is not connected.');
-    }
+    if (!this.relaySocket || !this.relayConnected) throw new OrchestratorValidationError('Cloud WebSocket relay is not connected.');
     this.relaySocket.send(JSON.stringify(frame));
   }
 
@@ -352,39 +434,16 @@ export class CloudRelayTunnel {
     if (this.deps.isClosed() || !this.relaySocket || !this.relayConnected) return;
     const self = await this.deps.buildSelfDeviceSummary();
     if (this.deps.isClosed() || !this.relaySocket || !this.relayConnected) return;
-    this.sendRelayFrame({
-      type: 'relay.hello',
-      deviceId: self.deviceId,
-      name: self.name,
-      platform: self.platform,
-      isHostNode: self.isHostNode,
-      activeRunCount: self.activeRunCount,
-      engines: self.engines,
-      ...(self.appVersion !== undefined ? { appVersion: self.appVersion } : {}),
-      ...(self.e2eeEnabled !== undefined ? { e2eeEnabled: self.e2eeEnabled } : {})
-    });
+    this.sendRelayFrame(buildRelayHelloFrame(self));
   }
 
   forwardLiveEventOverRelay(envelope: EventEnvelope): void {
-    if (
-      !this.relayConnected ||
-      !this.deps.stateStore.isHostRelayEnabled() ||
-      !this.relaySocket ||
-      envelope.runId.startsWith(REMOTE_SYNC_EVENT_RUN_PREFIX)
-    ) {
-      return;
-    }
+    if (!this.relayConnected || !this.deps.stateStore.isHostRelayEnabled() || !this.relaySocket || envelope.runId.startsWith(REMOTE_SYNC_EVENT_RUN_PREFIX)) return;
     try {
-      this.sendRelayFrame(
-        buildOutboundRelayEventFrame({
-          envelope,
-          deviceId: this.deps.stateStore.getDeviceId(),
-          unlocked: this.deps.getUnlockedE2ee(),
-          calibratedNowMs: this.deps.stateStore.calibratedNowMs()
-        })
-      );
-    } catch {
-      // Never disrupt local orchestrator event dispatch on transient relay socket errors.
-    }
+      this.sendRelayFrame(buildOutboundRelayEventFrame({
+        envelope, deviceId: this.deps.stateStore.getDeviceId(),
+        unlocked: this.deps.getUnlockedE2ee(), calibratedNowMs: this.deps.stateStore.calibratedNowMs()
+      }));
+    } catch { /* Never disrupt local orchestrator event dispatch on transient relay socket errors. */ }
   }
 }

@@ -1,13 +1,39 @@
-import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync
+} from 'node:fs';
 import path from 'node:path';
 import { safeStorage } from 'electron';
 
 const VAULT_KEY_FILENAME = 'vault-key.bin';
 const VAULT_KEY_BACKUP_FILENAME = 'vault-key.legacy-keychain.bak';
+const VAULT_KEY_DECRYPT_FAILED_BACKUP_FILENAME = 'vault-key.decrypt-failed.bak';
 const PROVIDER_CREDENTIALS_FILENAME = 'provider-credentials.json';
 const PROVIDER_CREDENTIALS_BACKUP_FILENAME = 'provider-credentials.legacy-keychain.bak';
 const HEX_KEY_RE = /^[0-9a-f]{64}$/i;
+
+export interface VaultRecoveryNotice {
+  kind: 'legacy_v2_migrated' | 'dpapi_decrypt_failed';
+  message: string;
+  backupFiles: string[];
+  detectedAt: number;
+}
+
+let lastVaultRecoveryNotice: VaultRecoveryNotice | null = null;
+
+export function getLastVaultRecoveryNotice(): VaultRecoveryNotice | null {
+  return lastVaultRecoveryNotice;
+}
+
+export function clearLastVaultRecoveryNotice(): void {
+  lastVaultRecoveryNotice = null;
+}
 
 export interface SafeStorageLike {
   isEncryptionAvailable(): boolean;
@@ -72,62 +98,116 @@ function isLegacyEncryptedV2VaultFile(filePath: string): boolean {
  * so the daemon boots cleanly in unlocked `0o600` v1 local-file mode instead of hitting
  * `VAULT_LOCKED`. Plaintext v1 `provider-credentials.json` files are left untouched.
  */
-function migrateLegacyKeychainFilesOnPosix(dataDir: string): void {
+function copyBackupFileWithRestrictedMode(sourcePath: string, backupPath: string): boolean {
+  try {
+    copyFileSync(sourcePath, backupPath);
+    try {
+      chmodSync(backupPath, 0o600);
+    } catch {
+      // Best-effort mode hardening on non-POSIX filesystems.
+    }
+    return true;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    process.stderr.write(
+      `[fugue-keychain] Failed to copy backup for ${path.basename(sourcePath)} (${detail}).\n`
+    );
+    return false;
+  }
+}
+
+function sha256File(filePath: string): string | null {
+  try {
+    return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+function copyDecryptFailedBackupDeduplicated(dataDir: string, sourcePath: string): string | null {
+  const sourceHash = sha256File(sourcePath);
+  if (sourceHash) {
+    try {
+      const existingBackups = readdirSync(dataDir).filter(
+        (name) => name.startsWith('vault-key.decrypt-failed') && name.endsWith('.bak')
+      );
+      for (const name of existingBackups) {
+        if (sha256File(path.join(dataDir, name)) === sourceHash) {
+          return name;
+        }
+      }
+    } catch {
+      // Fall through to creating a fresh backup copy.
+    }
+  }
+  const backupPath = resolveUniqueBackupPath(dataDir, VAULT_KEY_DECRYPT_FAILED_BACKUP_FILENAME);
+  return copyBackupFileWithRestrictedMode(sourcePath, backupPath)
+    ? path.basename(backupPath)
+    : null;
+}
+
+function migrateLegacyKeychainFilesOnPosix(dataDir: string): VaultRecoveryNotice | null {
+  const backupFiles: string[] = [];
   const keyFilePath = path.join(dataDir, VAULT_KEY_FILENAME);
   if (existsSync(keyFilePath)) {
     const keyBackupPath = resolveUniqueBackupPath(dataDir, VAULT_KEY_BACKUP_FILENAME);
     if (backupFileWithRestrictedMode(keyFilePath, keyBackupPath)) {
+      backupFiles.push(path.basename(keyBackupPath));
       process.stderr.write(
         `[fugue-keychain] Archived legacy ${VAULT_KEY_FILENAME} to ${path.basename(keyBackupPath)} (0600); macOS/Linux now uses 0600 local vault storage without OS Keychain prompts.\n`
       );
     }
   }
 
+  let archivedEncryptedCreds = false;
   const credsFilePath = path.join(dataDir, PROVIDER_CREDENTIALS_FILENAME);
   if (existsSync(credsFilePath) && isLegacyEncryptedV2VaultFile(credsFilePath)) {
     const credsBackupPath = resolveUniqueBackupPath(dataDir, PROVIDER_CREDENTIALS_BACKUP_FILENAME);
     if (backupFileWithRestrictedMode(credsFilePath, credsBackupPath)) {
+      archivedEncryptedCreds = true;
+      backupFiles.push(path.basename(credsBackupPath));
       process.stderr.write(
         `[fugue-keychain] Archived legacy encrypted v2 ${PROVIDER_CREDENTIALS_FILENAME} to ${path.basename(credsBackupPath)} (0600) so the daemon starts cleanly unlocked.\n`
       );
     }
   }
+
+  if (archivedEncryptedCreds) {
+    return {
+      kind: 'legacy_v2_migrated',
+      message: `Legacy encrypted API credentials were safely backed up (${backupFiles.join(', ')}) during upgrade. Please re-enter your provider API keys in Settings or unlock Cloud Sync to restore them.`,
+      backupFiles,
+      detectedAt: Date.now()
+    };
+  }
+  return null;
 }
 
-/**
- * Resolves the optional AES-256-GCM provider vault master key:
- * - Explicit `FUGUE_VAULT_KEY` environment override always takes priority on every OS.
- * - macOS (`darwin`) and Linux (`linux`): NEVER invokes Electron `safeStorage` (avoiding
- *   macOS Keychain `SecurityAgent` password prompts on unsigned/cross-version builds).
- *   Credentials stay protected by user-exclusive `0o600` local file permissions, matching
- *   Codex / Claude Code / OpenCode.
- * - Windows (`win32`): uses silent per-user Windows DPAPI via Electron `safeStorage`.
- *   Safety invariant: if `vault-key.bin` already exists on Windows and DPAPI decryption fails,
- *   NEVER overwrite the existing key file.
- */
-export function resolveOrCreateVaultKey(
+export function resolveOrCreateVaultKeyWithNotice(
   dataDir: string,
   options?: ResolveVaultKeyOptions
-): string | undefined {
+): { vaultKey?: string; recoveryNotice: VaultRecoveryNotice | null } {
   const env = options?.env ?? process.env;
   const envOverride = env.FUGUE_VAULT_KEY?.trim();
   if (envOverride && HEX_KEY_RE.test(envOverride)) {
-    return envOverride.toLowerCase();
+    lastVaultRecoveryNotice = null;
+    return { vaultKey: envOverride.toLowerCase(), recoveryNotice: null };
   }
 
   const platform = options?.platform ?? process.platform;
   if (platform === 'darwin' || platform === 'linux') {
-    migrateLegacyKeychainFilesOnPosix(dataDir);
-    return undefined;
+    const notice = migrateLegacyKeychainFilesOnPosix(dataDir);
+    lastVaultRecoveryNotice = notice;
+    return { recoveryNotice: notice };
   }
 
   const storage = options?.safeStorage ?? safeStorage;
   try {
     if (!storage.isEncryptionAvailable()) {
-      return undefined;
+      return { recoveryNotice: null };
     }
   } catch {
-    return undefined;
+    return { recoveryNotice: null };
   }
 
   const keyFilePath = path.join(dataDir, VAULT_KEY_FILENAME);
@@ -137,18 +217,37 @@ export function resolveOrCreateVaultKey(
       const encrypted = readFileSync(keyFilePath);
       const decrypted = storage.decryptString(encrypted).trim();
       if (HEX_KEY_RE.test(decrypted)) {
-        return decrypted.toLowerCase();
+        lastVaultRecoveryNotice = null;
+        return { vaultKey: decrypted.toLowerCase(), recoveryNotice: null };
       }
+      const existingOrNewBackup = copyDecryptFailedBackupDeduplicated(dataDir, keyFilePath);
+      const backupFiles = existingOrNewBackup ? [existingOrNewBackup] : [];
+      const notice: VaultRecoveryNotice = {
+        kind: 'dpapi_decrypt_failed',
+        message: `Local credential vault key could not be validated${backupFiles.length > 0 ? ` (backup saved to ${backupFiles[0]})` : ''}. Please verify OS credential access or re-enter provider API keys in Settings.`,
+        backupFiles,
+        detectedAt: Date.now()
+      };
+      lastVaultRecoveryNotice = notice;
       process.stderr.write(
         `[fugue-keychain] Existing ${VAULT_KEY_FILENAME} decrypted to unexpected format; refusing to overwrite existing key file.\n`
       );
-      return undefined;
+      return { recoveryNotice: notice };
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
+      const existingOrNewBackup = copyDecryptFailedBackupDeduplicated(dataDir, keyFilePath);
+      const backupFiles = existingOrNewBackup ? [existingOrNewBackup] : [];
+      const notice: VaultRecoveryNotice = {
+        kind: 'dpapi_decrypt_failed',
+        message: `Failed to unlock local credential vault key (${detail})${backupFiles.length > 0 ? `; safety backup saved to ${backupFiles[0]}` : ''}. Existing key was preserved; re-enter provider API keys or unlock Cloud Sync if needed.`,
+        backupFiles,
+        detectedAt: Date.now()
+      };
+      lastVaultRecoveryNotice = notice;
       process.stderr.write(
         `[fugue-keychain] Failed to decrypt existing ${VAULT_KEY_FILENAME} (OS keychain locked or access denied: ${detail}); refusing to overwrite key file.\n`
       );
-      return undefined;
+      return { recoveryNotice: notice };
     }
   }
 
@@ -158,12 +257,20 @@ export function resolveOrCreateVaultKey(
     const tmpPath = `${keyFilePath}.${process.pid}.${Date.now()}.tmp`;
     writeFileSync(tmpPath, encrypted, { mode: 0o600 });
     renameSync(tmpPath, keyFilePath);
-    return freshKey;
+    lastVaultRecoveryNotice = null;
+    return { vaultKey: freshKey, recoveryNotice: null };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     process.stderr.write(
       `[fugue-keychain] Unable to persist OS-keychain vault key (${detail}); continuing without vault encryption.\n`
     );
-    return undefined;
+    return { recoveryNotice: null };
   }
+}
+
+export function resolveOrCreateVaultKey(
+  dataDir: string,
+  options?: ResolveVaultKeyOptions
+): string | undefined {
+  return resolveOrCreateVaultKeyWithNotice(dataDir, options).vaultKey;
 }

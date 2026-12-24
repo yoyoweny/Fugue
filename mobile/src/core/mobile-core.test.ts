@@ -1666,6 +1666,7 @@ describe('Fugue Go Mobile Core (v0.8.0)', () => {
                 browser_download_url:
                   'https://github.com/yoyoweny/Fugue/releases/download/v0.8.1/Fugue-Go-v0.8.1-android.apk',
                 size: 40_265_318,
+                digest: `sha256:${'a'.repeat(64)}`,
                 content_type: 'application/vnd.android.package-archive'
               }
             ]

@@ -125,7 +125,7 @@ export class GatewayAuthGuard {
   isLoopbackRemoteSocket(req: IncomingMessage): boolean {
     const remote = req.socket?.remoteAddress?.trim();
     if (!remote) {
-      return true;
+      return false;
     }
     return (
       remote === '127.0.0.1' ||

@@ -16,6 +16,10 @@ import {
   type RecordedBridgeToolResult
 } from './bridge-tool-result.js';
 import { cloneCanonicalMessages } from './message-helpers.js';
+import {
+  flushPendingRemoteSyncMessagesIntoSession,
+  persistMessagesPreservingPendingRemoteSync
+} from './message-merge.js';
 import type { BridgedAgentEngineType, RunContext } from './types.js';
 
 export type {
@@ -286,14 +290,25 @@ export function finalizeBridgeSessionTranscript(params: {
     }
     const dirtySlice = cloneCanonicalMessages(session.messages.slice(priorLen));
     try {
-      orchestrator.store.appendOrUpdateAgentMessages({
-        projectId: project.projectId,
-        agentId: agent.agentId,
-        startIndex: priorLen,
-        messages: dirtySlice,
-        runId,
-        ...(resolvedModelId ? { modelId: resolvedModelId } : {})
-      });
+      if (
+        !persistMessagesPreservingPendingRemoteSync({
+          orchestrator,
+          projectId: project.projectId,
+          agentId: agent.agentId,
+          session,
+          runId,
+          ...(resolvedModelId ? { modelId: resolvedModelId } : {})
+        })
+      ) {
+        orchestrator.store.appendOrUpdateAgentMessages({
+          projectId: project.projectId,
+          agentId: agent.agentId,
+          startIndex: priorLen,
+          messages: dirtySlice,
+          runId,
+          ...(resolvedModelId ? { modelId: resolvedModelId } : {})
+        });
+      }
       persisted = true;
     } catch {
       // Best-effort persistence
@@ -304,14 +319,35 @@ export function finalizeBridgeSessionTranscript(params: {
     }
     if (context.prePersistedUserMessageId || session.messages.length === priorLen) {
       try {
-        orchestrator.store.truncateAgentMessagesAfter({
-          agentId: agent.agentId,
-          keepCount: priorLen
-        });
+        if (
+          !persistMessagesPreservingPendingRemoteSync({
+            orchestrator,
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            session,
+            runId,
+            ...(resolvedModelId ? { modelId: resolvedModelId } : {})
+          })
+        ) {
+          orchestrator.store.truncateAgentMessagesAfter({
+            agentId: agent.agentId,
+            keepCount: priorLen
+          });
+        }
       } catch {
         // Best-effort rollback of pre-persisted user slot
       }
     }
+  }
+  if (!nativeCompleted) {
+    flushPendingRemoteSyncMessagesIntoSession({
+      orchestrator,
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      session,
+      runId,
+      ...(resolvedModelId ? { modelId: resolvedModelId } : {})
+    });
   }
 
   if (terminalStatus === 'completed') {

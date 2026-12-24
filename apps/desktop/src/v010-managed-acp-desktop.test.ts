@@ -157,10 +157,7 @@ describe('v0.10.0 Managed ACP Desktop Store, SSE & Warm Atelier UI', () => {
     expect(mockClient.cancelAcpAgentTask).toHaveBeenCalledWith({ id: 'codex' });
 
     await store.uninstallAcpAgent({ id: 'codex' });
-    expect(mockClient.uninstallAcpAgent).toHaveBeenCalledWith({
-      id: 'codex',
-      purgeOfficialConfig: true
-    });
+    expect(mockClient.uninstallAcpAgent).toHaveBeenCalledWith({ id: 'codex' });
     expect(store.getSnapshot().acpAgents.find((a) => a.id === 'codex')?.installState).toBe('not_installed');
 
     store.dispose();

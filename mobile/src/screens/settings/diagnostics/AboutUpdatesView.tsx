@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View
 } from 'react-native';
@@ -31,6 +31,19 @@ export function AboutUpdatesView({
   const [downloadProgress, setDownloadProgress] = useState(0);
   const [browserFallbackShown, setBrowserFallbackShown] = useState(false);
   const cancelHandleRef = useRef<ApkDownloadCancelHandle | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const active = cancelHandleRef.current;
+      cancelHandleRef.current = null;
+      if (active) {
+        void active.cancel();
+      }
+    };
+  }, []);
 
   const updateInfo = snapshot.latestUpdateInfo;
 
@@ -42,17 +55,19 @@ export function AboutUpdatesView({
     triggerSelectionHaptic(snapshot.hapticsEnabled);
     try {
       const res = await store.checkAndroidAppUpdate(MOBILE_APP_VERSION);
-      if (res.hasUpdate) triggerSuccessHaptic(snapshot.hapticsEnabled);
+      if (mountedRef.current && res.hasUpdate) triggerSuccessHaptic(snapshot.hapticsEnabled);
     } catch (err) {
-      triggerWarningHaptic(snapshot.hapticsEnabled);
-      setUpdateError(formatLocalizedErrorMessage(err, locale));
+      if (mountedRef.current) {
+        triggerWarningHaptic(snapshot.hapticsEnabled);
+        setUpdateError(formatLocalizedErrorMessage(err, locale));
+      }
     } finally {
-      setCheckingUpdate(false);
+      if (mountedRef.current) setCheckingUpdate(false);
     }
   };
 
   const handleDownloadAndInstallApk = async () => {
-    if (!updateInfo) return;
+    if (!updateInfo || downloadingApk) return;
     const apkUrl = updateInfo.apkDownloadUrl?.trim() ?? '';
     if (Platform.OS !== 'android' || !apkUrl) {
       triggerSelectionHaptic(snapshot.hapticsEnabled);
@@ -71,26 +86,40 @@ export function AboutUpdatesView({
     try {
       const res = await downloadAndInstallAndroidApk(
         apkUrl,
-        (ratio) => setDownloadProgress(ratio),
-        handle
+        (ratio) => {
+          if (mountedRef.current && cancelHandleRef.current === handle && !handle.cancelled) {
+            setDownloadProgress(ratio);
+          }
+        },
+        handle,
+        {
+          expectedSizeBytes: updateInfo.apkSizeBytes,
+          expectedSha256: updateInfo.apkSha256
+        }
       );
-      if (res.cancelled) return;
+      if (!mountedRef.current || cancelHandleRef.current !== handle || res.cancelled || handle.cancelled) return;
       if (res.openedBrowserFallback) setBrowserFallbackShown(true);
       else if (!res.ok && res.error) setUpdateError(formatLocalizedErrorMessage(res.error, locale));
       else triggerSuccessHaptic(snapshot.hapticsEnabled);
     } catch (err) {
-      triggerWarningHaptic(snapshot.hapticsEnabled);
-      setUpdateError(formatLocalizedErrorMessage(err, locale));
+      if (mountedRef.current && cancelHandleRef.current === handle && !handle.cancelled) {
+        triggerWarningHaptic(snapshot.hapticsEnabled);
+        setUpdateError(formatLocalizedErrorMessage(err, locale));
+      }
     } finally {
-      cancelHandleRef.current = null;
-      setDownloadingApk(false);
+      if (mountedRef.current && cancelHandleRef.current === handle) {
+        cancelHandleRef.current = null;
+        setDownloadingApk(false);
+      }
     }
   };
 
   const handleCancelDownload = async () => {
     triggerSelectionHaptic(snapshot.hapticsEnabled);
-    if (cancelHandleRef.current) await cancelHandleRef.current.cancel();
+    const active = cancelHandleRef.current;
+    cancelHandleRef.current = null;
     setDownloadingApk(false);
+    if (active) await active.cancel();
   };
 
   const formattedLatestVersion = updateInfo?.latestVersion

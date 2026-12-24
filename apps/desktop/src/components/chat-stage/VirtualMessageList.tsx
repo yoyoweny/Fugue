@@ -26,11 +26,11 @@ import { EngineBrandIcon } from '../ui/EngineBrandIcon';
 import { computeThreadHandoffDisplay } from './handoff-display';
 import { MessageBubbleRow } from './MessageBubbleRow';
 import { resolveAssistantDisplayName } from './model-selector-helpers';
+import { useVirtualRowMeasurer } from './useVirtualRowMeasurer';
 import {
   DEFAULT_VIRTUAL_VIEWPORT_HEIGHT,
   ESTIMATED_MESSAGE_ROW_HEIGHT,
   VIRTUAL_OVERSCAN_COUNT,
-  VIRTUAL_ROW_GAP,
   computeVirtualMessageRange,
   estimateMessageHeight,
   type VirtualRangeResult
@@ -120,8 +120,9 @@ export function VirtualMessageList({
   onForkFromMessage,
   onRewindToMessage
 }: VirtualMessageListProps) {
-  const measuredHeightsRef = useRef<Map<string, number>>(new Map());
   const [measureVersion, setMeasureVersion] = useState(0);
+  const bumpMeasureVersion = useCallback(() => setMeasureVersion((v) => v + 1), []);
+  const { measuredHeightsRef, getRowRef } = useVirtualRowMeasurer(conversationKey, bumpMeasureVersion);
   const [scrollMetrics, setScrollMetrics] = useState<{
     scrollTop: number;
     viewportHeight: number;
@@ -133,7 +134,6 @@ export function VirtualMessageList({
   });
 
   useEffect(() => {
-    measuredHeightsRef.current.clear();
     setScrollMetrics({
       scrollTop: 0,
       viewportHeight: scrollContainerRef.current?.clientHeight || DEFAULT_VIRTUAL_VIEWPORT_HEIGHT,
@@ -181,11 +181,12 @@ export function VirtualMessageList({
   }, [scrollContainerRef, conversationKey]);
 
   const rowHeights = useMemo(() => {
+    void conversationKey;
     void measureVersion;
     return messages.map(
       (msg) => measuredHeightsRef.current.get(msg.id) ?? estimateMessageHeight(msg)
     );
-  }, [messages, measureVersion]);
+  }, [conversationKey, messages, measureVersion]);
 
   const range = useMemo(
     () =>
@@ -198,21 +199,6 @@ export function VirtualMessageList({
       }),
     [rowHeights, scrollMetrics.measured, scrollMetrics.scrollTop, scrollMetrics.viewportHeight]
   );
-
-  const measureRowRef = useCallback((msgId: string, node: HTMLDivElement | null) => {
-    if (!node) {
-      return;
-    }
-    const nextHeight = Math.round(node.getBoundingClientRect().height) + VIRTUAL_ROW_GAP;
-    if (nextHeight <= VIRTUAL_ROW_GAP) {
-      return;
-    }
-    const prev = measuredHeightsRef.current.get(msgId);
-    if (prev === undefined || Math.abs(prev - nextHeight) >= 4) {
-      measuredHeightsRef.current.set(msgId, nextHeight);
-      setMeasureVersion((v) => v + 1);
-    }
-  }, []);
 
   const latestCompletedAssistantMsgId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -319,7 +305,7 @@ export function VirtualMessageList({
               key={msg.id}
               data-virtual-row-index={absIndex}
               data-message-row-id={msg.id}
-              ref={(node) => measureRowRef(msg.id, node)}
+              ref={getRowRef(msg.id)}
             >
               {divider && (
                 <div

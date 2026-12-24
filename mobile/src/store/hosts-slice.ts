@@ -66,7 +66,7 @@ export function handleStorePresenceUpdate(store: MobileStoreInternals, devices: 
     hostE2eeLockedByDeviceId: nextLockedByDeviceId,
     ...(clearedSessions ? { standaloneSessions: clearedSessions } : {})
   });
-  if (anyCameOnline && store.snapshot.authSession && store.e2eePassphrase && !store.snapshot.syncInFlight) {
+  if (anyCameOnline && store.snapshot.authSession && store.snapshot.e2eeUnlocked && store.e2eePassphrase && !store.snapshot.syncInFlight) {
     void store.flushAndPullDeltasBestEffort();
   }
   if (shouldAutoRefreshSelected) {
@@ -148,6 +148,8 @@ export async function stopStoreAllSwarmOnHost(
   deviceId?: string,
   params?: { projectId?: string; coordinatorAgentId?: string }
 ): Promise<SwarmSessionSnapshot | null> {
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
   const targetDevice = deviceId ?? store.snapshot.selectedNodeId;
   const cache = store.snapshot.hostWorkspaces[targetDevice];
   const projectId = params?.projectId ?? cache?.selectedProjectId;
@@ -158,6 +160,12 @@ export async function stopStoreAllSwarmOnHost(
   const swarm = lan
     ? await store.lanClient.stopAllSwarm(lan, { projectId, coordinatorAgentId })
     : await store.relayClient.stopAllSwarm(targetDevice, { projectId, coordinatorAgentId });
+  if (
+    store.authEpoch !== startEpoch ||
+    (Boolean(startUserId) && store.snapshot.authSession?.user?.userId !== startUserId)
+  ) {
+    return null;
+  }
 
   const latestCache = store.snapshot.hostWorkspaces[targetDevice];
   if (latestCache) {
@@ -225,11 +233,14 @@ export async function refreshStoreHostWorkspace(
   onRemoteEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void,
   options?: { silent?: boolean }
 ): Promise<void> {
+  const startEpoch = store.authEpoch;
+  const isStale = () => store.authEpoch !== startEpoch;
   try {
     const lan = store.getLanEndpoint(deviceId);
     const projects: ProjectWorkspace[] = lan
       ? await store.lanClient.listProjects(lan)
       : await store.relayClient.listProjects(deviceId);
+    if (isStale()) return;
     const currentCache = store.snapshot.hostWorkspaces[deviceId] ?? createEmptyHostCache(deviceId);
     const selectedProjectId =
       currentCache.selectedProjectId &&
@@ -249,6 +260,7 @@ export async function refreshStoreHostWorkspace(
           return { projectId: proj.projectId, agents: list };
         })
       );
+      if (isStale()) return;
       for (const entry of settled) {
         if (entry.status === 'fulfilled') {
           agentsByProject[entry.value.projectId] = entry.value.agents;
@@ -275,7 +287,7 @@ export async function refreshStoreHostWorkspace(
       await selectStoreRemoteAgent(store, deviceId, selectedProjectId, selectedAgentId, onRemoteEvent, options);
     }
   } catch (err) {
-    if (options?.silent) return;
+    if (options?.silent || isStale()) return;
     const code = store.classifyErrorCode(
       err,
       store.isLanNode(deviceId) ? 'ERR_LAN_UNREACHABLE' : 'ERR_RPC_FAILED'
@@ -292,6 +304,8 @@ export async function selectStoreRemoteAgent(
   onRemoteEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void,
   options?: { silent?: boolean }
 ): Promise<void> {
+  const startEpoch = store.authEpoch;
+  const isStale = () => store.authEpoch !== startEpoch;
   const currentCache = store.snapshot.hostWorkspaces[deviceId] ?? createEmptyHostCache(deviceId);
   const targetKey = `host:${deviceId}:${projectId}:${agentId}`;
 
@@ -311,6 +325,7 @@ export async function selectStoreRemoteAgent(
     const history = lan
       ? await store.lanClient.getSessionHistory(lan, { projectId, agentId, limit: 120 })
       : await store.relayClient.getSessionHistory(deviceId, { projectId, agentId, limit: 120 });
+    if (isStale()) return;
 
     const pendingApprovals: PendingToolApproval[] = (history.pendingApprovals ?? []).map((pa) => ({
       ...pa,
@@ -321,6 +336,7 @@ export async function selectStoreRemoteAgent(
     const historyMsgs = (history.messages ?? []).map((m) => ({ ...m }));
     const { artifacts, diffs } = extractHistoryVisuals(projectId, agentId, historyMsgs);
     await store.ensureConversationLoaded(agentId);
+    if (isStale()) return;
     const latestCache = store.snapshot.hostWorkspaces[deviceId] ?? createEmptyHostCache(deviceId);
     const activeAgent = (latestCache.agentsByProject[projectId] ?? []).find((a) => a.agentId === agentId);
     const mergedMessages = activeAgent
@@ -362,10 +378,12 @@ export async function selectStoreRemoteAgent(
       ? store.lanClient.getSwarmSession(lan, { projectId, agentId })
       : store.relayClient.getSwarmSession(deviceId, { projectId, agentId });
     void swarmPromise
-      .then((swarm) => attachFetchedSwarmToHostAgent(store, deviceId, agentId, swarm))
+      .then((swarm) => {
+        if (!isStale()) attachFetchedSwarmToHostAgent(store, deviceId, agentId, swarm);
+      })
       .catch(() => undefined);
   } catch (err) {
-    if (options?.silent) return;
+    if (options?.silent || isStale()) return;
     const code = store.classifyErrorCode(
       err,
       store.isLanNode(deviceId) ? 'ERR_LAN_UNREACHABLE' : 'ERR_RPC_FAILED'
@@ -379,10 +397,18 @@ export async function createStoreRemoteAgentOnHost(
   deviceId: string,
   params: AgentCreateRpcParams
 ): Promise<AgentInstanceSummary> {
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
   const lan = store.getLanEndpoint(deviceId);
   const created = lan
     ? await store.lanClient.createAgent(lan, params)
     : await store.relayClient.createAgent(deviceId, params);
+  if (
+    store.authEpoch !== startEpoch ||
+    (Boolean(startUserId) && store.snapshot.authSession?.user?.userId !== startUserId)
+  ) {
+    return created;
+  }
   const cache = store.snapshot.hostWorkspaces[deviceId] ?? createEmptyHostCache(deviceId);
   const existingList = cache.agentsByProject[params.projectId] ?? [];
   store.updateSnapshot({

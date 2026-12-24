@@ -19,18 +19,31 @@ import {
 interface ModalPortalContextValue {
   mount: (id: string, node: React.ReactNode) => void;
   unmount: (id: string) => void;
+  enabled: boolean;
 }
 
 const ModalPortalContext = createContext<ModalPortalContextValue | null>(null);
 
+export function useIsInsideModalPortal(): boolean {
+  return Boolean(useContext(ModalPortalContext)?.enabled);
+}
+
 let nextModalId = 0;
 
 /**
- * Root-window overlay host for Android modals so status bar icons obey the main
- * Activity StatusBar theme instead of Android Dialog's forced dark chrome.
+ * In-window overlay host for modals so Android avoids native Dialog dark-chrome bugs and
+ * iOS/iPadOS sheets presented inside an existing native `<Modal>` (e.g. `SettingsNavigator`)
+ * never spawn a forbidden second native `<Modal>` window.
  */
-export function ModalPortalProvider({ children }: { children: React.ReactNode }) {
+export function ModalPortalProvider({
+  children,
+  forcePortal = false
+}: {
+  children: React.ReactNode;
+  forcePortal?: boolean;
+}) {
   const [entries, setEntries] = useState<Array<{ id: string; node: React.ReactNode }>>([]);
+  const enabled = forcePortal || Platform.OS !== 'ios';
 
   const mount = useCallback((id: string, node: React.ReactNode) => {
     setEntries((prev) => {
@@ -50,12 +63,12 @@ export function ModalPortalProvider({ children }: { children: React.ReactNode })
     );
   }, []);
 
-  const value = useMemo(() => ({ mount, unmount }), [mount, unmount]);
+  const value = useMemo(() => ({ mount, unmount, enabled }), [mount, unmount, enabled]);
 
   return (
     <ModalPortalContext.Provider value={value}>
       {children}
-      {Platform.OS !== 'ios' && entries.length > 0 ? (
+      {enabled && entries.length > 0 ? (
         <View style={[StyleSheet.absoluteFill, styles.portalHost]} pointerEvents="box-none">
           {entries.map((entry) => (
             <View key={entry.id} style={StyleSheet.absoluteFill} pointerEvents="box-none">
@@ -69,13 +82,13 @@ export function ModalPortalProvider({ children }: { children: React.ReactNode })
 }
 
 /**
- * Renders an in-window portal on Android (preserving light status bar icons in Dark Mode
- * and LIFO hardware back support) while delegating to native React Native `<Modal>` on iOS.
+ * Renders inside the nearest enabled `ModalPortalProvider` (Android root window or nested iOS
+ * in-Modal portal), falling back to a top-level native `<Modal>` on iOS root surfaces.
  */
 export function AndroidSafeModal(props: ModalProps) {
   const { visible, children, onRequestClose } = props;
   const portal = useContext(ModalPortalContext);
-  const useAndroidPortal = Platform.OS !== 'ios' && portal !== null;
+  const usePortal = Boolean(portal?.enabled);
 
   const idRef = useRef<string | null>(null);
   if (!idRef.current) {
@@ -88,32 +101,32 @@ export function AndroidSafeModal(props: ModalProps) {
   onRequestCloseRef.current = onRequestClose;
 
   useEffect(() => {
-    if (!useAndroidPortal || !portal) return;
+    if (!usePortal || !portal) return;
     if (visible) {
       portal.mount(modalId, children);
     } else {
       portal.unmount(modalId);
     }
-  }, [useAndroidPortal, portal, modalId, visible, children]);
+  }, [usePortal, portal, modalId, visible, children]);
 
   useEffect(() => {
-    if (!useAndroidPortal || !portal) return;
+    if (!usePortal || !portal) return;
     return () => {
       portal.unmount(modalId);
     };
-  }, [useAndroidPortal, portal, modalId]);
+  }, [usePortal, portal, modalId]);
 
   useEffect(() => {
-    if (!useAndroidPortal || !visible) return;
+    if (!usePortal || Platform.OS === 'ios' || !visible) return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       const handler = onRequestCloseRef.current;
       handler?.({} as Parameters<NonNullable<ModalProps['onRequestClose']>>[0]);
       return true;
     });
     return () => sub.remove();
-  }, [useAndroidPortal, visible]);
+  }, [usePortal, visible]);
 
-  if (useAndroidPortal) {
+  if (usePortal) {
     return null;
   }
 

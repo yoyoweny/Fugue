@@ -6,6 +6,7 @@ import type {
 import type { UpdaterClient } from '../../services/updater-client';
 import type { StorageLike } from '../snapshot/types';
 import type { StreamDeltaBatcher } from '../stream-buffer';
+import { verifyOrRebindDaemonConnection } from './bootstrap-slice';
 import { dispatchPromptViaRemoteHost } from './cloud-remote-relay';
 import type { PendingDiffRefreshEntry, WorkbenchStoreContext } from './context';
 import { connectProjectStream, refreshLiveProject } from './live-sync-slice';
@@ -35,7 +36,7 @@ import {
 } from './store-initial-state';
 import { hydrateAgentHistory } from './stream-events-slice';
 import { refreshSwarmSession } from './swarm-slice';
-import type { NativeResourceCleanupPayload, WorkbenchState } from './types';
+import type { NativeResourceCleanupPayload, SystemAlertItem, WorkbenchState } from './types';
 import { openWorkbenchTab } from './workbench-tabs-slice';
 
 export interface StoreRuntimeHost {
@@ -52,6 +53,8 @@ export interface StoreRuntimeHost {
   nextUpdateNoticeNonce: () => number;
   getAcpMutationEpoch: () => number;
   bumpAcpMutationEpoch: () => number;
+  getUpdateChannelEpoch: () => number;
+  bumpUpdateChannelEpoch: () => number;
   isStaleHistoricalEnvelope: (envelope: EventEnvelope, prevSeq: number) => boolean;
   batcher: StreamDeltaBatcher;
   demoStreamTimers: Set<ReturnType<typeof setTimeout>>;
@@ -93,6 +96,8 @@ export interface StoreRuntimeHost {
   ) => void;
   resetConnectionTransport: () => void;
   ingestEnvelope: (envelope: EventEnvelope) => void;
+  upsertSystemAlert: (alert: SystemAlertItem) => void;
+  dismissSystemAlert: (id: SystemAlertItem['id']) => void;
 }
 
 export function createWorkbenchStoreContext(host: StoreRuntimeHost): WorkbenchStoreContext {
@@ -126,7 +131,8 @@ export function createWorkbenchStoreContext(host: StoreRuntimeHost): WorkbenchSt
     notifyInBackground: (title, body) => notifyInBackground(ctx, title, body),
     scheduleWorkspaceSnapshotPersist: () => scheduleWorkspaceSnapshotPersist(ctx),
     flushWorkspaceSnapshot: () => flushWorkspaceSnapshot(ctx),
-    initUpdaterOnBootstrap: () => initUpdaterOnBootstrap(ctx)
+    initUpdaterOnBootstrap: () => initUpdaterOnBootstrap(ctx),
+    verifyOrRebindDaemonConnection: () => verifyOrRebindDaemonConnection(ctx)
   };
   return ctx;
 }

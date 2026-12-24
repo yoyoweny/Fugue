@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { CloudDeviceSummary, CloudRelayFrame } from '@fugue/protocol';
 import { routeRelayFrame } from './relay/frame-router.js';
 import { handleRelayHello } from './relay/hello-handler.js';
+import { PreHelloGuard } from './relay/pre-hello-guard.js';
 import { RelaySseManager } from './relay/sse-stream.js';
 import type {
   CloudRelayHubOptions,
@@ -23,6 +24,7 @@ export class CloudRelayHub {
   private readonly heartbeatTimeoutMs: number;
   private readonly onPushError?: (err: unknown) => void;
   private readonly connectionsByUser = new Map<string, Set<ConnectedDeviceSession>>();
+  private readonly preHelloGuard: PreHelloGuard;
   private readonly sseManager = new RelaySseManager();
   private readonly heartbeatTimer: ReturnType<typeof setInterval>;
 
@@ -34,6 +36,12 @@ export class CloudRelayHub {
     this.store = store;
     this.pushSender = pushSender;
     this.maxDevicesPerUser = options.maxDevicesPerUser ?? 32;
+    this.preHelloGuard = new PreHelloGuard({
+      maxPerIp: options.maxPreHelloPerIp ?? 8,
+      maxGlobal: options.maxPreHelloGlobal ?? 256,
+      maxPerUser: this.maxDevicesPerUser,
+      helloTimeoutMs: options.preHelloTimeoutMs ?? 10_000
+    });
     const intervalMs = Math.max(10, options.heartbeatIntervalMs ?? 25_000);
     this.heartbeatTimeoutMs =
       options.heartbeatTimeoutMs ?? Math.max(intervalMs * 3, 75_000);
@@ -47,11 +55,15 @@ export class CloudRelayHub {
     this.heartbeatTimer.unref();
   }
 
+  canAcceptPreHello(userId: string, clientIp: string): { ok: true } | { ok: false; reason: string } {
+    return this.preHelloGuard.canAccept(userId, clientIp);
+  }
+
   getStats(): CloudRelayStats {
     let connectedDevices = 0;
     for (const pool of this.connectionsByUser.values()) {
       for (const session of pool) {
-        if (session.ws.isOpen) {
+        if (session.ws.isOpen && session.deviceId !== undefined) {
           connectedDevices += 1;
         }
       }
@@ -59,6 +71,7 @@ export class CloudRelayHub {
     return {
       activeUsers: this.connectionsByUser.size,
       connectedDevices,
+      pendingPreHello: this.preHelloGuard.totalPending,
       sseSubscribers: this.sseManager.totalSubscribers
     };
   }
@@ -82,14 +95,16 @@ export class CloudRelayHub {
       let evictedAny = false;
       for (const session of [...userPool]) {
         if (!session.ws.isOpen) {
+          this.preHelloGuard.release(session);
           userPool.delete(session);
           continue;
         }
         if (now - session.lastSeenAt > this.heartbeatTimeoutMs) {
+          this.preHelloGuard.release(session);
           session.replaced = true;
           userPool.delete(session);
           evictedAny = true;
-          session.ws.close(4009, 'Heartbeat timeout');
+          session.ws.close(4009, 'Heartbeat timeout', { forceDestroyGraceMs: 1_000 });
           if (session.deviceId) {
             this.store.touchDeviceLastSeen(userId, session.deviceId, now);
           }
@@ -111,8 +126,9 @@ export class CloudRelayHub {
   attachConnection(
     userId: string,
     ws: NativeWebSocket,
-    options: { afterSeq?: number } = {}
+    options: { afterSeq?: number; clientIp?: string } = {}
   ): void {
+    const clientIp = options.clientIp ?? 'unknown';
     const session: ConnectedDeviceSession = {
       userId,
       ws,
@@ -132,6 +148,21 @@ export class CloudRelayHub {
       this.connectionsByUser.set(userId, userPool);
     }
     userPool.add(session);
+
+    this.preHelloGuard.track(session, clientIp, () => {
+      if (session.deviceId !== undefined || session.replaced) {
+        return;
+      }
+      session.replaced = true;
+      const pool = this.connectionsByUser.get(userId);
+      if (pool) {
+        pool.delete(session);
+        if (pool.size === 0) {
+          this.connectionsByUser.delete(userId);
+        }
+      }
+      session.ws.close(4008, 'Relay hello timeout', { forceDestroyGraceMs: 1_000 });
+    });
 
     ws.onMessage((data, isBinary) => {
       if (isBinary || typeof data !== 'string') {
@@ -153,7 +184,7 @@ export class CloudRelayHub {
           connectionsByUser: this.connectionsByUser,
           findOnlineSession: (uid, did) => this.findOnlineSession(uid, did),
           isDeviceOnline: (uid, did) => this.isDeviceOnline(uid, did),
-          onHello: (sess, raw, now) =>
+          onHello: (sess, raw, now) => {
             handleRelayHello({
               store: this.store,
               maxDevicesPerUser: this.maxDevicesPerUser,
@@ -162,7 +193,11 @@ export class CloudRelayHub {
               raw,
               now,
               broadcastPresence: (uid) => this.broadcastPresence(uid)
-            }),
+            });
+            if (sess.deviceId !== undefined) {
+              this.preHelloGuard.release(sess);
+            }
+          },
           ...(this.onPushError ? { onPushError: this.onPushError } : {})
         },
         session,
@@ -175,6 +210,7 @@ export class CloudRelayHub {
     });
 
     ws.onClose(() => {
+      this.preHelloGuard.release(session);
       const pool = this.connectionsByUser.get(userId);
       if (pool) {
         pool.delete(session);
@@ -250,6 +286,7 @@ export class CloudRelayHub {
       this.connectionsByUser.delete(userId);
       for (const session of [...pool]) {
         disconnected += 1;
+        this.preHelloGuard.release(session);
         session.replaced = true;
         session.ws.close(4003, reason);
       }
@@ -299,6 +336,7 @@ export class CloudRelayHub {
     for (const session of pool) {
       if (
         session.ws.isOpen &&
+        session.deviceId !== undefined &&
         (excludeDeviceId === undefined || session.deviceId !== excludeDeviceId)
       ) {
         session.ws.sendText(serialized);
@@ -308,6 +346,7 @@ export class CloudRelayHub {
 
   closeAll(): void {
     clearInterval(this.heartbeatTimer);
+    this.preHelloGuard.clearAll();
     for (const pool of this.connectionsByUser.values()) {
       for (const session of pool) {
         session.replaced = true;

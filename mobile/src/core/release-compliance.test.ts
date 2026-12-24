@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { CloudApiClient } from './relay/cloud-api-client';
 import type { MobileFetchLike } from './relay/types';
@@ -59,11 +61,75 @@ describe('v0.8.4 Release Readiness — Android Signing Plugin, Cloud URL & Accou
     expect(secondRun.match(/signingConfigs\.release/g)).toHaveLength(1);
     expect(secondRun.match(/@fugue-release-signing-start/g)).toHaveLength(1);
 
-    // Missing env vars fall back cleanly to signingConfigs.debug without leaving release block
+    // Missing env vars fall back cleanly to signingConfigs.debug only in non-strict dev mode
     const fallback = plugin.applyAndroidReleaseSigning(secondRun, {});
     expect(fallback).not.toContain('FUGUE_ANDROID_STORE_FILE');
     expect(fallback).not.toContain('signingConfigs.release');
     expect(fallback.match(/signingConfig signingConfigs\.debug/g)?.length).toBeGreaterThanOrEqual(2);
+
+    // QA-P0-07: Strict release mode & partial env vars MUST fail-fast (never silently sign with debug keystore)
+    expect(() =>
+      plugin.applyAndroidReleaseSigning(secondRun, { FUGUE_REQUIRE_RELEASE_SIGNING: 'true' })
+    ).toThrow(/FUGUE_ANDROID_STORE_FILE/);
+    expect(() =>
+      plugin.applyAndroidReleaseSigning(secondRun, { EAS_BUILD_PROFILE: 'production' })
+    ).toThrow(/refusing silent debug keystore fallback/);
+    expect(() =>
+      plugin.applyAndroidReleaseSigning(secondRun, { FUGUE_ANDROID_STORE_FILE: 'release.keystore' })
+    ).toThrow(/incomplete/i);
+    expect(withEnv).toContain('GradleException');
+
+    // P2-3: Strict Groovy signing check accepts "true" / "1" and requires all 4 credentials
+    expect(withEnv).toContain('"1".equals(req)');
+    expect(withEnv).toContain('FUGUE_ANDROID_KEY_ALIAS');
+
+    const workflowYaml = readFileSync(
+      resolve(__dirname, '../../../.github/workflows/mobile.yml'),
+      'utf8'
+    );
+    expect(workflowYaml).toContain('FUGUE_ANDROID_KEYSTORE_BASE64');
+    expect(workflowYaml).toContain('FUGUE_REQUIRE_RELEASE_SIGNING=true');
+    expect(workflowYaml).toContain('sha256sum');
+    expect(workflowYaml).toContain('gh release upload');
+    expect(workflowYaml).toContain('CN=Android Debug');
+    expect(workflowYaml).toContain('|| gh release view');
+    expect(workflowYaml.indexOf('*.apk.sha256')).toBeLessThan(workflowYaml.lastIndexOf('*.apk --clobber'));
+
+    const settingsNavSource = readFileSync(
+      resolve(__dirname, '../screens/settings/SettingsNavigator.tsx'),
+      'utf8'
+    );
+    const androidSafeModalSource = readFileSync(
+      resolve(__dirname, '../components/AndroidSafeModal.tsx'),
+      'utf8'
+    );
+    const diagSheetSource = readFileSync(
+      resolve(__dirname, '../screens/settings/diagnostics/DiagnosticsPreviewSheet.tsx'),
+      'utf8'
+    );
+    expect(settingsNavSource).toContain('<ModalPortalProvider forcePortal');
+    expect(androidSafeModalSource).toContain('portal?.enabled');
+    expect(diagSheetSource).toContain('useIsInsideModalPortal');
+
+    // P2-2 (Re-audit): DiagnosticsPreviewSheet switches codeBox flex/maxHeight dynamically via useNativePageSheet
+    expect(diagSheetSource).toContain('useNativePageSheet ? styles.codeBoxNativePageSheet : styles.codeBoxBottomSheet');
+
+    // P2-3: foreground reconnect only clears whitelisted transient network/RPC errors
+    const reconnectSource = readFileSync(
+      resolve(__dirname, '../screens/chat/useForegroundReconnect.ts'),
+      'utf8'
+    );
+    expect(reconnectSource).toContain('isTransientReconnectErrorCode');
+    expect(reconnectSource).toContain("code === 'ERR_NETWORK'");
+    expect(reconnectSource).toContain('isTransientReconnectErrorCode(store.getSnapshot().lastUiError?.code)');
+
+    // P2-6: AboutUpdatesView cancels in-flight APK download and guards post-await updates on unmount
+    const aboutUpdatesSource = readFileSync(
+      resolve(__dirname, '../screens/settings/diagnostics/AboutUpdatesView.tsx'),
+      'utf8'
+    );
+    expect(aboutUpdatesSource).toContain('mountedRef.current = false');
+    expect(aboutUpdatesSource).toContain('void active.cancel()');
   });
 
   it('calls DELETE /v1/account (204 & 200), retries after 401 refresh, wipes account state, and preserves session on failure', async () => {

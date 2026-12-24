@@ -58,7 +58,7 @@ export function parseQueryInt(
   }
   const trimmed = raw.trim();
   const parsed = trimmed.length > 0 ? Number(trimmed) : Number.NaN;
-  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < options.min) {
+  if (!Number.isSafeInteger(parsed) || parsed < options.min) {
     throw new CloudHttpError(400, options.code, options.message);
   }
   return parsed;

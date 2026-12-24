@@ -119,7 +119,9 @@ export class GatewaySseHub {
     url: URL,
     corsHeaders: Record<string, string>
   ): Promise<void> {
-    const rawScope = url.searchParams.get('scope')?.trim().toLowerCase();
+    let registeredClient: SseClient | undefined;
+    try {
+      const rawScope = url.searchParams.get('scope')?.trim().toLowerCase();
     const isGlobalScope = rawScope === 'all';
     const rawClientId = url.searchParams.get('clientId')?.trim();
     const clientId = rawClientId && rawClientId.length > 0 ? rawClientId : undefined;
@@ -229,6 +231,7 @@ export class GatewaySseHub {
       closed: false
     };
     this.sseClients.add(client);
+    registeredClient = client;
     if (clientId) {
       this.sseClientsByClientId.set(clientId, client);
     }
@@ -313,6 +316,28 @@ export class GatewaySseHub {
         res.write(`: subscribed project=${targetProjectId} afterSeq=${lastSeenSeq}\n\n`);
       } catch {
         this.removeSseClient(client, true);
+      }
+    }
+    } catch (err) {
+      if (registeredClient) {
+        this.removeSseClient(registeredClient, true);
+      }
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        try {
+          writeJson(
+            res,
+            500,
+            {
+              error: 'SSE_INTERNAL_ERROR',
+              message: err instanceof Error ? err.message : 'Unexpected SSE stream error.'
+            },
+            corsHeaders
+          );
+        } catch {
+          try { res.destroy(); } catch { /* ignore */ }
+        }
+      } else if (!res.writableEnded && !res.destroyed) {
+        try { res.end(); } catch { /* ignore */ }
       }
     }
   }

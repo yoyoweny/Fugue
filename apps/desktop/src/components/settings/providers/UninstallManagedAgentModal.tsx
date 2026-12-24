@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { X } from '@phosphor-icons/react';
 import type { EffectiveLocale } from '../../../i18n';
 
@@ -7,6 +7,7 @@ export interface UninstallManagedAgentModalProps {
   locale: EffectiveLocale;
   displayName: string;
   managedSizeBytes?: number;
+  externalBinaryPath?: string;
   removableConfigPaths?: readonly string[];
   busy: boolean;
   onCancel: () => void;
@@ -21,25 +22,56 @@ export function formatManagedBytes(bytes?: number): string {
   return mb < 0.1 ? '< 0.1 MB' : `${mb.toFixed(1)} MB`;
 }
 
+export function invokeUninstallConfirmClick(
+  onConfirm: (purgeOfficialConfig: boolean) => Promise<void> | void,
+  purgeOfficialConfig: boolean
+): void {
+  void Promise.resolve(onConfirm(purgeOfficialConfig)).catch(() => undefined);
+}
+
+export async function executeUninstallModalConfirm(params: {
+  onUninstallAgent?: (purgeOfficialConfig: boolean) => Promise<void> | void;
+  purgeOfficialConfig: boolean;
+  busy: boolean;
+  setBusy: (next: boolean) => void;
+  setOpen: (next: boolean) => void;
+}): Promise<void> {
+  if (!params.onUninstallAgent || params.busy) return;
+  params.setBusy(true);
+  try {
+    await params.onUninstallAgent(params.purgeOfficialConfig);
+  } catch {
+    // Failure is already surfaced via parent error handler & lifecycle progress strip.
+  } finally {
+    params.setOpen(false);
+    params.setBusy(false);
+  }
+}
+
 export function UninstallManagedAgentModal({
   open,
   locale,
   displayName,
   managedSizeBytes,
+  externalBinaryPath,
   removableConfigPaths = [],
   busy,
   onCancel,
   onConfirm
 }: UninstallManagedAgentModalProps) {
   const zh = locale === 'zh-CN';
-  // Founder decision: default-checked (`true`) so uninstall leaves zero residue unless user opts to keep login state.
-  const [purgeOfficialConfig, setPurgeOfficialConfig] = useState(true);
+  const hasExternalCoexistence = Boolean(externalBinaryPath && externalBinaryPath.trim().length > 0);
+  // Default-checked (`true`) when no external installation exists so uninstall leaves zero residue;
+  // default-unchecked (`false`) when a coexisting external binary is detected to protect its auth/config.
+  const [purgeOfficialConfig, setPurgeOfficialConfig] = useState(!hasExternalCoexistence);
+  const prevOpenRef = useRef(false);
 
   useEffect(() => {
-    if (open) {
-      setPurgeOfficialConfig(true);
+    if (open && !prevOpenRef.current) {
+      setPurgeOfficialConfig(!hasExternalCoexistence);
     }
-  }, [open]);
+    prevOpenRef.current = open;
+  }, [open, hasExternalCoexistence]);
 
   useEffect(() => {
     if (!open) return;
@@ -125,9 +157,13 @@ export function UninstallManagedAgentModal({
                   : 'Also clear official sign-in state and local config directories'}
               </span>
               <span className="text-[12px] text-[var(--ink-muted)]">
-                {zh
-                  ? '取消勾选可保留账号登录态，重装后免登'
-                  : 'Uncheck to keep your account signed in if you reinstall later'}
+                {hasExternalCoexistence
+                  ? zh
+                    ? `检测到本机同时存在外部安装（${externalBinaryPath}），已默认取消勾选以保护其共享登录态与配置`
+                    : `Another system installation was detected (${externalBinaryPath}). Unchecked by default so its shared sign-in state and config remain intact.`
+                  : zh
+                    ? '取消勾选可保留账号登录态，重装后免登'
+                    : 'Uncheck to keep your account signed in if you reinstall later'}
               </span>
             </span>
           </label>
@@ -160,7 +196,7 @@ export function UninstallManagedAgentModal({
             type="button"
             data-testid="uninstall-confirm-btn"
             disabled={busy}
-            onClick={() => void onConfirm(purgeOfficialConfig)}
+            onClick={() => invokeUninstallConfirmClick(onConfirm, purgeOfficialConfig)}
             className="rounded-full bg-[#BE123C] px-4 py-2 text-[13px] font-medium text-white hover:bg-[#9F1239] disabled:opacity-55 transition-colors cursor-pointer"
           >
             {busy

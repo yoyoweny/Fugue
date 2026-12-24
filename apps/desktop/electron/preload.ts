@@ -17,6 +17,30 @@ const fugueDesktop = {
   // Daemon lifecycle
   getDaemonConnection: () => ipcRenderer.invoke('daemon:get-connection'),
   restartDaemon: () => ipcRenderer.invoke('daemon:restart'),
+  getVaultRecoveryNotice: () => ipcRenderer.invoke('daemon:get-vault-recovery-notice'),
+  onVaultRecoveryNotice: (
+    listener: (notice: {
+      kind: 'legacy_v2_migrated' | 'dpapi_decrypt_failed';
+      message: string;
+      backupFiles: string[];
+      detectedAt: number;
+    }) => void
+  ) =>
+    subscribeChannel<{
+      kind: 'legacy_v2_migrated' | 'dpapi_decrypt_failed';
+      message: string;
+      backupFiles: string[];
+      detectedAt: number;
+    }>('daemon:vault-recovery-notice', listener),
+  onDaemonConnectionChanged: (
+    listener: (info: { port: number; daemonToken: string; baseUrl: string }) => void
+  ) =>
+    subscribeChannel<{ port: number; daemonToken: string; baseUrl: string }>(
+      'daemon:connection-changed',
+      listener
+    ),
+  onDaemonRecoveryFailed: (listener: (payload: { message: string }) => void) =>
+    subscribeChannel<{ message: string }>('daemon:recovery-failed', listener),
 
   // App metadata & OS helpers
   getAppVersion: () => ipcRenderer.invoke('app:get-version'),
@@ -76,6 +100,8 @@ const fugueDesktop = {
     ipcRenderer.invoke('updater:set-channel', channel),
   onUpdateProgress: (listener: (payload: { downloaded: number; total?: number | null }) => void) =>
     subscribeChannel<{ downloaded: number; total?: number | null }>('updater:progress', listener),
+  onUpdaterInstallFailed: (listener: (payload: { message: string }) => void) =>
+    subscribeChannel<{ message: string }>('updater:install-failed', listener),
 
   // Native Chromium `WebContentsView` multi-tab browser
   browserTabOpen: (params: {

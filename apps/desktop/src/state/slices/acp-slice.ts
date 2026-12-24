@@ -71,6 +71,7 @@ export async function refreshAcpAgents(
         ? res.agents
         : defaultAcpAgentDescriptors();
     lastConvergentRefreshEpoch.set(ctx, startEpoch);
+    convergentRefreshSeq.set(ctx, (convergentRefreshSeq.get(ctx) ?? 0) + 1);
     pendingConvergentAcpRefresh.delete(ctx);
     ctx.setState((prev) => ({
       ...prev,
@@ -84,6 +85,7 @@ export async function refreshAcpAgents(
 
 const pendingConvergentAcpRefresh = new WeakSet<WorkbenchStoreContext>();
 const lastConvergentRefreshEpoch = new WeakMap<WorkbenchStoreContext, number>();
+const convergentRefreshSeq = new WeakMap<WorkbenchStoreContext, number>();
 
 export function scheduleConvergentAcpRefresh(ctx: WorkbenchStoreContext): void {
   if (ctx.isDisposed()) { pendingConvergentAcpRefresh.delete(ctx); return; }
@@ -91,10 +93,13 @@ export function scheduleConvergentAcpRefresh(ctx: WorkbenchStoreContext): void {
   const client = ctx.getClient();
   if (!client || typeof client.listAcpAgents !== 'function' || ctx.getState().connectionMode !== 'live') return;
   const refreshEpoch = ctx.getAcpMutationEpoch();
+  const mySeq = (convergentRefreshSeq.get(ctx) ?? 0) + 1;
+  convergentRefreshSeq.set(ctx, mySeq);
   void client
     .listAcpAgents({ probeNow: false })
     .then((refreshed) => {
       if (ctx.isDisposed() || ctx.getClient() !== client) { pendingConvergentAcpRefresh.delete(ctx); return; }
+      if (convergentRefreshSeq.get(ctx) !== mySeq) return;
       const currentEpoch = ctx.getAcpMutationEpoch();
       if (currentEpoch !== refreshEpoch) {
         if ((lastConvergentRefreshEpoch.get(ctx) ?? -1) < currentEpoch) pendingConvergentAcpRefresh.add(ctx);

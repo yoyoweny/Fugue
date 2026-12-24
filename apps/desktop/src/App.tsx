@@ -5,6 +5,7 @@ import { MainContentRouter } from './app/MainContentRouter';
 import { OverlaysHost } from './app/OverlaysHost';
 import { RightWorkbenchHost } from './app/RightWorkbenchHost';
 import { resolveProviderTargetForStage } from './app/selectors';
+import { StatusBannerBar } from './app/StatusBannerBar';
 import { TopBar, TopLeftWindowToolbar } from './app/TopBar';
 import { UpdateNoticeToast } from './app/UpdateNoticeToast';
 import { useAppKeyboardShortcuts } from './app/useAppKeyboardShortcuts';
@@ -224,6 +225,22 @@ export function App() {
             if (shell.isSwarmLive && !shell.showRightWorkbench) store.openRightPanel('swarm');
             else store.toggleInspector();
           }}
+        />
+
+        <StatusBannerBar
+          alerts={chrome.systemAlerts}
+          locale={locale}
+          m={m}
+          onOpenSettings={() => shell.openSettings('providers')}
+          onRestartDaemon={() => {
+            store.dismissSystemAlert('daemon-recovery');
+            void shell.handleRestartDaemon();
+          }}
+          onRetryHistory={(projectId, agentId) => {
+            store.dismissSystemAlert('history-error');
+            void store.retryLoadAgentHistory(projectId, agentId);
+          }}
+          onDismiss={(id) => store.dismissSystemAlert(id)}
         />
 
         <FindInPageBar

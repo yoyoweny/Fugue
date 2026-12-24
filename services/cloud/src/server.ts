@@ -59,11 +59,14 @@ function mergeConfig(overrides?: CloudServerConfigOverrides): CloudServerConfig 
     overrides.tls !== undefined
       ? { ...base.tls, ...overrides.tls }
       : base.tls;
+  const hasMergedTls = Boolean(mergedTls?.certPem && mergedTls?.keyPem);
+  const defaultTrustProxy =
+    hasMergedTls && !process.env.CLOUD_TRUST_PROXY?.trim() ? false : base.trustProxy;
 
   return {
     ...base,
     ...overrides,
-    trustProxy: overrides.trustProxy ?? base.trustProxy,
+    trustProxy: overrides.trustProxy ?? defaultTrustProxy,
     nodeEnv: mergedNodeEnv,
     allowDevCodeHint,
     ...(mergedTls ? { tls: mergedTls } : {}),
@@ -114,6 +117,15 @@ export class FugueCloudServer {
       heartbeatIntervalMs: this.config.wsHeartbeatIntervalMs,
       ...(resolvedHeartbeatTimeoutMs !== undefined
         ? { heartbeatTimeoutMs: resolvedHeartbeatTimeoutMs }
+        : {}),
+      ...(this.config.wsMaxPreHelloPerIp !== undefined
+        ? { maxPreHelloPerIp: this.config.wsMaxPreHelloPerIp }
+        : {}),
+      ...(this.config.wsMaxPreHelloGlobal !== undefined
+        ? { maxPreHelloGlobal: this.config.wsMaxPreHelloGlobal }
+        : {}),
+      ...(this.config.wsPreHelloTimeoutMs !== undefined
+        ? { preHelloTimeoutMs: this.config.wsPreHelloTimeoutMs }
         : {}),
       maxDevicesPerUser: this.config.maxDevicesPerUser,
       ...(options.onPushError ? { onPushError: options.onPushError } : {})

@@ -23,6 +23,7 @@ import type {
   NativeResourceCleanupPayload,
   RemoteHostDispatchInput,
   SendPromptOptions,
+  SystemAlertItem,
   WorkbenchState
 } from './types';
 
@@ -50,6 +51,8 @@ export interface WorkbenchStoreContext {
   nextUpdateNoticeNonce(): number;
   getAcpMutationEpoch(): number;
   bumpAcpMutationEpoch(): number;
+  getUpdateChannelEpoch(): number;
+  bumpUpdateChannelEpoch(): number;
   preferChineseLocale(): boolean;
   getDefaultChatTitle(): string;
   resolveDefaultAgentSpec(): { engineType: AgentEngineType; modelId: string };
@@ -90,6 +93,9 @@ export interface WorkbenchStoreContext {
   readonly snapshotDebounceMs: number;
 
   // Cross-slice orchestrator delegates bound on the facade
+  upsertSystemAlert(alert: SystemAlertItem): void;
+  dismissSystemAlert(id: SystemAlertItem['id']): void;
+  verifyOrRebindDaemonConnection(): Promise<void>;
   getProjectCursors(): Record<string, number>;
   hydrateAgentHistory(projectId: string, agentId: string): Promise<void>;
   connectProjectStream(projectId: string): void;

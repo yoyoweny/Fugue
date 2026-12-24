@@ -25,6 +25,7 @@ export interface ProgressiveXhrSseOptions {
   body?: string;
   signal?: AbortSignal;
   xhrFactory?: () => ProgressiveXhrLike;
+  onOpen?: () => void;
   onEvent: (event: ParsedSseEvent) => void;
   onError?: (error: Error) => void;
   onClose?: () => void;
@@ -105,6 +106,7 @@ export function openProgressiveXhrSse(
   options: ProgressiveXhrSseOptions
 ): { close: () => void } {
   let closed = false;
+  let opened = false;
   let settled = false;
   let consumedOffset = 0;
   const parser = createSseFrameParser();
@@ -163,6 +165,10 @@ export function openProgressiveXhrSse(
   const drainIncremental = (finalFlush: boolean): void => {
     if (closed || !xhr || xhr.readyState < 3) return;
     if (xhr.status < 200 || xhr.status >= 300) return;
+    if (!opened) {
+      opened = true;
+      options.onOpen?.();
+    }
     const text = typeof xhr.responseText === 'string' ? xhr.responseText : '';
     const delta = text.length > consumedOffset ? text.slice(consumedOffset) : '';
     if (text.length > consumedOffset) {

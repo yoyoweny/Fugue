@@ -46,6 +46,11 @@ export function consumeStoreRetractedQueueAssets(
   return hit;
 }
 
+/** Clears all retracted prompt attachment/peer snapshots cached for the given store. */
+export function clearAllRetractedQueueAssets(store: MobileStoreInternals): void {
+  retractedAssetsByStore.delete(store);
+}
+
 export function parseHostTargetKey(
   targetKey: string
 ): { deviceId: string; projectId: string; agentId: string } | null {

@@ -19,6 +19,7 @@ import {
   splitUserBlocksAndFileAttachments
 } from '../store.js';
 import { buildUserContentBlocksForHost, cloneCanonicalMessages } from './message-helpers.js';
+import { persistMessagesPreservingPendingRemoteSync } from './message-merge.js';
 import { resolveReferencedPeerAgents, toReferencedPeerSnapshots } from './peer-context-injection.js';
 import type { AgentSessionState, LaunchRunParams, RunContext } from './types.js';
 
@@ -300,10 +301,21 @@ export async function recordRunFailureFallback(params: {
       session.messages = [...priorCanonicalMessages];
       session.danglingFailedUserMessageId = undefined;
       try {
-        orchestrator.store.truncateAgentMessagesAfter({
-          agentId: agent.agentId,
-          keepCount: priorCanonicalMessages.length
-        });
+        if (
+          !persistMessagesPreservingPendingRemoteSync({
+            orchestrator,
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            session,
+            runId,
+            modelId: agent.modelId
+          })
+        ) {
+          orchestrator.store.truncateAgentMessagesAfter({
+            agentId: agent.agentId,
+            keepCount: priorCanonicalMessages.length
+          });
+        }
       } catch {
         // Best-effort rollback of pre-persisted user slot on pre-init failure/abort
       }

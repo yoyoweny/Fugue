@@ -13,10 +13,24 @@ export {
   HTTP_GZIP_THRESHOLD_BYTES
 } from './http-compression.js';
 export {
+  DEFAULT_SSE_MAX_CHUNK_BYTES,
+  DEFAULT_SSE_MAX_PENDING_BYTES,
+  getPendingWriteBytes,
+  RelaySseManager
+} from './relay/sse-stream.js';
+export {
   type CloudStorageStats,
   type CompactSyncEventsOptions,
   type CompactSyncEventsResult
 } from './store/sync-compaction.js';
+export {
+  CLOUD_SCHEMA_MIGRATIONS,
+  CloudSchemaVersionError,
+  LATEST_CLOUD_SCHEMA_VERSION,
+  runCloudSchemaMigrations,
+  type CloudMigrationResult,
+  type CloudSchemaMigration
+} from './store/schema.js';
 export {
   deflateWsPayload,
   inflateWsPayload,
@@ -113,8 +127,13 @@ export {
   type UpsertDeviceInput
 } from './types.js';
 export {
+  ChunkedByteBuffer
+} from './ws/chunk-buffer.js';
+export {
   computeWebSocketAcceptKey,
+  DEFAULT_WS_CLOSE_FORCE_DESTROY_MS,
   encodeWebSocketFrame,
+  MAX_WS_FRAGMENT_CHUNKS,
   NativeWebSocket,
   rejectUpgrade,
   upgradeToWebSocket

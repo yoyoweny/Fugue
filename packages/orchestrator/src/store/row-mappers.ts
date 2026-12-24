@@ -77,19 +77,20 @@ export function toProjectWorkspace(row: SqlRow): ProjectWorkspace {
 }
 
 export function toAgentInstanceSummary(row: SqlRow): AgentInstanceSummary {
-  const engineType = asString(row.engine_type, 'engine_type') as AgentEngineType;
-  const isolationMode = asString(row.isolation_mode, 'isolation_mode') as WorkspaceIsolationMode;
-  const lifecycleState = asString(row.lifecycle_state, 'lifecycle_state') as AgentLifecycleState;
+  const rawEngineType = asString(row.engine_type, 'engine_type');
+  const rawIsolationMode = asString(row.isolation_mode, 'isolation_mode') as WorkspaceIsolationMode;
+  const rawLifecycleState = asString(row.lifecycle_state, 'lifecycle_state') as AgentLifecycleState;
 
-  if (!isValidAgentEngineType(engineType)) {
-    throw new Error(`Invalid engine_type in agents table: ${engineType}`);
-  }
-  if (!VALID_ISOLATION_MODES.has(isolationMode)) {
-    throw new Error(`Invalid isolation_mode in agents table: ${isolationMode}`);
-  }
-  if (!VALID_LIFECYCLE_STATES.has(lifecycleState)) {
-    throw new Error(`Invalid lifecycle_state in agents table: ${lifecycleState}`);
-  }
+  // Gracefully degrade unknown future enum values (forward/downgrade compatibility).
+  const engineType: AgentEngineType = isValidAgentEngineType(rawEngineType)
+    ? (rawEngineType as AgentEngineType)
+    : 'native';
+  const isolationMode: WorkspaceIsolationMode = VALID_ISOLATION_MODES.has(rawIsolationMode)
+    ? rawIsolationMode
+    : 'shared_tree';
+  const lifecycleState: AgentLifecycleState = VALID_LIFECYCLE_STATES.has(rawLifecycleState)
+    ? rawLifecycleState
+    : 'WAITING';
 
   const providerId = asOptionalString(row.provider_id);
   const baseBranch = asOptionalString(row.base_branch);
@@ -124,10 +125,8 @@ export function toAgentInstanceSummary(row: SqlRow): AgentInstanceSummary {
 }
 
 export function toCollabGroup(row: SqlRow): CollabGroup {
-  const status = asString(row.status, 'status') as 'active' | 'archived';
-  if (!VALID_GROUP_STATUSES.has(status)) {
-    throw new Error(`Invalid status in collab_groups table: ${status}`);
-  }
+  const rawStatus = asString(row.status, 'status') as 'active' | 'archived';
+  const status: 'active' | 'archived' = VALID_GROUP_STATUSES.has(rawStatus) ? rawStatus : 'active';
   const leadAgentId = asOptionalString(row.lead_agent_id);
   const group: CollabGroup = {
     groupId: asString(row.group_id, 'group_id'),
@@ -155,10 +154,8 @@ export function toCollabGroupMember(row: SqlRow): CollabGroupMember {
 }
 
 export function toBlackboardTask(row: SqlRow): BlackboardTask {
-  const status = asString(row.status, 'status') as TaskStatus;
-  if (!VALID_TASK_STATUSES.has(status)) {
-    throw new Error(`Invalid status in blackboard_tasks table: ${status}`);
-  }
+  const rawStatus = asString(row.status, 'status') as TaskStatus;
+  const status: TaskStatus = VALID_TASK_STATUSES.has(rawStatus) ? rawStatus : 'pending';
   const assigneeAgentId = asOptionalString(row.assignee_agent_id);
   const deliverableSummary = asOptionalString(row.deliverable_summary);
 
@@ -220,10 +217,8 @@ export function normalizeStoredOriginEngineType(
 }
 
 export function toStoredSessionMessage(row: SqlRow): StoredSessionMessage {
-  const role = asString(row.role, 'role') as MessageRole;
-  if (!VALID_MESSAGE_ROLES.has(role)) {
-    throw new Error(`Invalid role in session_messages table: ${role}`);
-  }
+  const rawRole = asString(row.role, 'role') as MessageRole;
+  const role: MessageRole = VALID_MESSAGE_ROLES.has(rawRole) ? rawRole : 'assistant';
   const blocks = JSON.parse(asString(row.blocks_json, 'blocks_json')) as ContentBlock[];
   const runId = asOptionalString(row.run_id);
   const modelId = asOptionalString(row.model_id);

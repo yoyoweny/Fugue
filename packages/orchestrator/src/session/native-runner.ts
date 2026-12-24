@@ -1,9 +1,10 @@
-import type {
-  AgentRunInput,
-  AgentRuntime,
-  ApprovalDecision,
-  DynamicTokenEstimator,
-  RuntimeKernelOptions
+import {
+  SessionProjectionCache,
+  type AgentRunInput,
+  type AgentRuntime,
+  type ApprovalDecision,
+  type DynamicTokenEstimator,
+  type RuntimeKernelOptions
 } from '@fugue/core';
 import type { TemporalKnowledgeEngine } from '@fugue/knowledge';
 import type {
@@ -33,6 +34,10 @@ import {
 } from './clearance-guard.js';
 import { updateDeterministicStateCard } from './deterministic-state-card.js';
 import { cloneCanonicalMessages } from './message-helpers.js';
+import {
+  flushPendingRemoteSyncMessagesIntoSession,
+  persistMessagesPreservingPendingRemoteSync
+} from './message-merge.js';
 import {
   detectProviderAuthHttpStatus,
   reconcileReasoningEffortForModel
@@ -269,7 +274,11 @@ export async function executeNativeRun(
     },
     ...(shareCrossEngineMemory
       ? { projectionCache: session.projectionCache }
-      : { disableSharedStateCard: true })
+      : {
+          disableSharedStateCard: true,
+          isolatedProjectionCache:
+            (session.isolatedProjectionCache ??= new SessionProjectionCache())
+        })
   };
 
   await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WORKING');
@@ -311,6 +320,14 @@ export async function executeNativeRun(
       stream: runtime.runTurnLoop(runInput),
       onProviderAuthError: deps.onProviderAuthError,
       beforeRecordRunFinished: async (status) => {
+        flushPendingRemoteSyncMessagesIntoSession({
+          orchestrator: deps.orchestrator,
+          projectId: project.projectId,
+          agentId: agent.agentId,
+          session,
+          runId,
+          modelId: model.id
+        });
         if (status === 'completed') await persistStateCardOnce();
       }
     });
@@ -360,14 +377,33 @@ export async function executeNativeRun(
       context.prePersistedUserMessageId
     ) {
       try {
-        deps.orchestrator.store.truncateAgentMessagesAfter({
-          agentId: agent.agentId,
-          keepCount: priorLen
-        });
+        if (
+          !persistMessagesPreservingPendingRemoteSync({
+            orchestrator: deps.orchestrator,
+            projectId: project.projectId,
+            agentId: agent.agentId,
+            session,
+            runId,
+            modelId: model.id
+          })
+        ) {
+          deps.orchestrator.store.truncateAgentMessagesAfter({
+            agentId: agent.agentId,
+            keepCount: priorLen
+          });
+        }
       } catch {
         // Best-effort rollback of failed/aborted pre-persisted user slot
       }
     }
+    flushPendingRemoteSyncMessagesIntoSession({
+      orchestrator: deps.orchestrator,
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      session,
+      runId,
+      modelId: model.id
+    });
     if (!endedPaused) {
       finalState = 'WAITING';
       await deps.orchestrator.updateAgentLifecycleState(agent.agentId, 'WAITING').catch((err) => {

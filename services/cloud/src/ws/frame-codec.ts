@@ -3,6 +3,21 @@ import type { Duplex } from 'node:stream';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
+export interface InspectedWebSocketFrameHeader {
+  fin: boolean;
+  rsv1: boolean;
+  opcode: number;
+  masked: boolean;
+  payloadOffset: number;
+  payloadLen: number;
+  totalFrameLen: number;
+}
+
+export type InspectFrameHeaderResult =
+  | { status: 'incomplete' }
+  | { status: 'error'; closeCode: number; reason: string }
+  | { status: 'header'; header: InspectedWebSocketFrameHeader };
+
 export interface DecodedWebSocketFrame {
   fin: boolean;
   rsv1: boolean;
@@ -67,10 +82,10 @@ export function encodeWebSocketFrame(
   return Buffer.concat([header, masked]);
 }
 
-export function tryDecodeWebSocketFrame(
+export function tryInspectWebSocketFrameHeader(
   buffer: Buffer,
   options: { maxPayloadBytes: number; requireClientMask: boolean; allowRsv1?: boolean }
-): DecodeFrameResult {
+): InspectFrameHeaderResult {
   if (buffer.length < 2) {
     return { status: 'incomplete' };
   }
@@ -148,32 +163,61 @@ export function tryDecodeWebSocketFrame(
   }
 
   const maskLen = masked ? 4 : 0;
-  const totalFrameLen = offset + maskLen + payloadLen;
-  if (buffer.length < totalFrameLen) {
-    return { status: 'incomplete' };
-  }
+  const payloadOffset = offset + maskLen;
+  return {
+    status: 'header',
+    header: {
+      fin,
+      rsv1,
+      opcode,
+      masked,
+      payloadOffset,
+      payloadLen,
+      totalFrameLen: payloadOffset + payloadLen
+    }
+  };
+}
 
+export function decodeWebSocketFramePayload(
+  frameBuf: Buffer,
+  header: InspectedWebSocketFrameHeader
+): DecodedWebSocketFrame {
+  const { fin, rsv1, opcode, masked, payloadOffset, payloadLen, totalFrameLen } = header;
   let payload: Buffer;
   if (masked) {
-    const maskKey = buffer.subarray(offset, offset + 4);
-    const rawPayload = buffer.subarray(offset + 4, totalFrameLen);
+    const maskKey = frameBuf.subarray(payloadOffset - 4, payloadOffset);
+    const rawPayload = frameBuf.subarray(payloadOffset, totalFrameLen);
     payload = Buffer.allocUnsafe(payloadLen);
     for (let i = 0; i < payloadLen; i += 1) {
       payload[i] = (rawPayload[i] ?? 0) ^ (maskKey[i & 3] ?? 0);
     }
   } else {
-    payload = Buffer.from(buffer.subarray(offset, totalFrameLen));
+    payload = Buffer.from(frameBuf.subarray(payloadOffset, totalFrameLen));
   }
 
   return {
+    fin,
+    rsv1,
+    opcode,
+    payload,
+    consumedBytes: totalFrameLen
+  };
+}
+
+export function tryDecodeWebSocketFrame(
+  buffer: Buffer,
+  options: { maxPayloadBytes: number; requireClientMask: boolean; allowRsv1?: boolean }
+): DecodeFrameResult {
+  const inspected = tryInspectWebSocketFrameHeader(buffer, options);
+  if (inspected.status !== 'header') {
+    return inspected;
+  }
+  if (buffer.length < inspected.header.totalFrameLen) {
+    return { status: 'incomplete' };
+  }
+  return {
     status: 'frame',
-    frame: {
-      fin,
-      rsv1,
-      opcode,
-      payload,
-      consumedBytes: totalFrameLen
-    }
+    frame: decodeWebSocketFramePayload(buffer, inspected.header)
   };
 }
 

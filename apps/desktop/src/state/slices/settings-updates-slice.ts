@@ -12,7 +12,16 @@ import type { WorkbenchStoreContext } from './context';
 import { checkForUpdate } from './settings-updater';
 import { DEFAULT_STALE_UPDATE_CHECK_MS } from './types';
 
-export { checkForUpdate, downloadUpdate, installAndRestartUpdate } from './settings-updater';
+export {
+  checkForUpdate,
+  downloadUpdate,
+  installAndRestartUpdate,
+  resetUpdateStateForChannelSwitch
+} from './settings-updater';
+
+export function setStatusBanner(ctx: WorkbenchStoreContext, banner: string | undefined): void {
+  ctx.setState((prev) => ({ ...prev, statusBanner: banner }));
+}
 
 export function setUpdaterClient(ctx: WorkbenchStoreContext, client: UpdaterClient): void {
   ctx.setUpdaterClientRef(client);
@@ -89,14 +98,20 @@ export async function initUpdaterOnBootstrap(ctx: WorkbenchStoreContext): Promis
   }
   scheduleUpdateChecks(ctx);
   try {
-    const version = await updater.getAppVersion();
-    if (!ctx.isDisposed() && version.trim().length > 0) {
+    const [version, channel] = await Promise.all([
+      updater.getAppVersion().catch(() => ''),
+      typeof updater.getUpdateChannel === 'function'
+        ? updater.getUpdateChannel().catch(() => undefined)
+        : Promise.resolve(undefined)
+    ]);
+    if (!ctx.isDisposed() && (version.trim().length > 0 || channel !== undefined)) {
       ctx.setState((prev) => ({
         ...prev,
         updateState: {
           ...prev.updateState,
           supported: ctx.getUpdaterClient().supported,
-          currentVersion: version.trim()
+          ...(version.trim().length > 0 ? { currentVersion: version.trim() } : {}),
+          ...(channel !== undefined && prev.updateState.channel === undefined ? { channel } : {})
         }
       }));
     }

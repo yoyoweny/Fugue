@@ -102,7 +102,7 @@ export function reconcileHostE2eeLocksFromPresence(
     if (!device.isHostNode) continue;
     if (device.e2eeEnabled === false) {
       delete nextLockedByDeviceId[device.deviceId];
-    } else if (device.e2eeEnabled === true && !store.e2eePassphrase) {
+    } else if (device.e2eeEnabled === true && !(store.snapshot.e2eeUnlocked && store.e2eePassphrase)) {
       if (nextLockedByDeviceId[device.deviceId] !== 'decrypt_failed') {
         nextLockedByDeviceId[device.deviceId] = 'locked';
       }
@@ -134,7 +134,7 @@ export function handleStoreHostE2eeState(
       delete nextLocked[sourceDeviceId];
       lockChanged = true;
     }
-  } else if (!store.e2eePassphrase && nextLocked[sourceDeviceId] !== 'decrypt_failed') {
+  } else if (!(store.snapshot.e2eeUnlocked && store.e2eePassphrase) && nextLocked[sourceDeviceId] !== 'decrypt_failed') {
     if (nextLocked[sourceDeviceId] !== 'locked') {
       nextLocked[sourceDeviceId] = 'locked';
       lockChanged = true;

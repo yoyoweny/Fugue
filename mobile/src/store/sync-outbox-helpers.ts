@@ -1,6 +1,7 @@
 import {
   decryptE2eeEnvelope,
   deriveE2eeKeyMaterial,
+  E2eeCryptoError,
   type DerivedE2eeKeyMaterial
 } from '@fugue/client-core';
 import type {
@@ -18,9 +19,13 @@ import type { LwwItemTimestampEntry, MobileStoreInternals } from './types';
 export async function calibrateStoreClockWithServer(
   store: MobileStoreInternals
 ): Promise<{ serverTimeMs: number; clockOffsetMs: number; rttMs: number }> {
+  const startEpoch = store.authEpoch;
   const sample = await store.cloudApi.getServerTime(store.nowFn);
   const clockOffsetMs = Math.round(sample.serverTimeMs - sample.midpointLocalMs);
-  store.updateSnapshot({ clockOffsetMs });
+  if (store.authEpoch !== startEpoch) {
+    return { serverTimeMs: sample.serverTimeMs, clockOffsetMs, rttMs: sample.rttMs };
+  }
+  store.updateSnapshot({ clockOffsetMs }, false);
   store.recordLog(
     'sync',
     'info',
@@ -125,7 +130,7 @@ export function recordStoreLocalLwwAndEnqueue(
     pendingOutboxCount: store.computeOutboxCount()
   };
 
-  if (store.snapshot.authSession && store.e2eePassphrase) {
+  if (store.snapshot.authSession && store.snapshot.e2eeUnlocked && store.e2eePassphrase) {
     void store.pushOutboxDeltas().catch(() => undefined);
   }
   return entry;
@@ -160,7 +165,7 @@ export function enqueueStoreConversationEvent(
     pendingOutboxCount: store.computeOutboxCount()
   };
 
-  if (store.snapshot.authSession && store.e2eePassphrase) {
+  if (store.snapshot.authSession && store.snapshot.e2eeUnlocked && store.e2eePassphrase) {
     void store.pushOutboxDeltas().catch(() => undefined);
   }
 }
@@ -192,22 +197,33 @@ const inFlightKeyMaterialByStore = new WeakMap<MobileStoreInternals, Map<string,
 export async function getOrDeriveStoreKeyMaterial(
   store: MobileStoreInternals,
   passphrase: string,
-  kdfSaltBase64?: string
+  kdfSaltBase64?: string,
+  allowCache?: () => boolean,
+  tempCache?: Map<string, DerivedE2eeKeyMaterial>
 ): Promise<DerivedE2eeKeyMaterial> {
+  const startEpoch = store.authEpoch;
+  const shouldCache = (derivedKey: string, derived: DerivedE2eeKeyMaterial): void => {
+    if (tempCache) tempCache.set(derivedKey, derived);
+    const canPersist = allowCache
+      ? allowCache()
+      : store.authEpoch === startEpoch && store.snapshot.e2eeUnlocked && store.e2eePassphrase === passphrase;
+    if (canPersist) store.derivedKeyCache.set(derivedKey, derived);
+  };
   if (kdfSaltBase64) {
-    const cached = store.derivedKeyCache.get(kdfSaltBase64);
+    const cacheKey = `${passphrase}\0${kdfSaltBase64}`;
+    const cached = tempCache?.get(cacheKey) ?? store.derivedKeyCache.get(cacheKey);
     if (cached) return cached;
     let map = inFlightKeyMaterialByStore.get(store);
     if (!map) {
       map = new Map<string, Promise<DerivedE2eeKeyMaterial>>();
       inFlightKeyMaterialByStore.set(store, map);
     }
-    const flightKey = `${passphrase}\0${kdfSaltBase64}`;
+    const flightKey = `${startEpoch}\0${cacheKey}`;
     const existing = map.get(flightKey);
     if (existing) return existing;
     const promise = deriveE2eeKeyMaterial(passphrase, kdfSaltBase64)
       .then((derived) => {
-        store.derivedKeyCache.set(derived.kdfSaltBase64, derived);
+        shouldCache(`${passphrase}\0${derived.kdfSaltBase64}`, derived);
         return derived;
       })
       .finally(() => {
@@ -217,11 +233,15 @@ export async function getOrDeriveStoreKeyMaterial(
     return promise;
   }
   const derived = await deriveE2eeKeyMaterial(passphrase, kdfSaltBase64);
-  store.derivedKeyCache.set(derived.kdfSaltBase64, derived);
+  shouldCache(`${passphrase}\0${derived.kdfSaltBase64}`, derived);
   return derived;
 }
 
-export async function enqueuePreLoginStateIntoOutbox(store: MobileStoreInternals): Promise<void> {
+export async function enqueuePreLoginStateIntoOutbox(
+  store: MobileStoreInternals,
+  isSyncActive?: () => boolean
+): Promise<void> {
+  if (isSyncActive && !isSyncActive()) return;
   const ts = store.calibratedNowMs();
 
   for (const [slotId, cred] of Object.entries(store.snapshot.directCredentials)) {
@@ -269,9 +289,11 @@ export async function enqueuePreLoginStateIntoOutbox(store: MobileStoreInternals
     if (store.deletedConversationIds.has(sessMeta.sessionId)) continue;
     if (sessMeta.transcriptLoaded === false && (sessMeta.messageCount ?? 0) > 0) {
       await store.ensureConversationLoaded(sessMeta.sessionId);
+      if (isSyncActive && !isSyncActive()) return;
     }
   }
 
+  if (isSyncActive && !isSyncActive()) return;
   for (const session of store.snapshot.standaloneSessions) {
     if (store.deletedConversationIds.has(session.sessionId)) continue;
     if (session.messages.length === 0) continue;
@@ -335,7 +357,9 @@ export async function decryptAndHydrateDeltaBatch(
   passphrase: string,
   items: readonly CloudSyncItemRecord[],
   events: readonly CloudSyncEventRecord[],
-  isSyncActive: () => boolean
+  isSyncActive: () => boolean,
+  allowCache?: () => boolean,
+  tempCache?: Map<string, DerivedE2eeKeyMaterial>
 ): Promise<{
   decryptedItems: Array<{ record: CloudSyncItemRecord; payload: unknown }>;
   decryptedEvents: Array<{ record: CloudSyncEventRecord; payload: unknown }>;
@@ -347,7 +371,13 @@ export async function decryptAndHydrateDeltaBatch(
   let canonicalFingerprint: string | undefined;
 
   const decryptRecord = async <T extends CloudSyncItemRecord | CloudSyncEventRecord>(record: T): Promise<unknown> => {
-    const keyMat = await getOrDeriveStoreKeyMaterial(store, passphrase, record.envelope.kdfSaltBase64);
+    const keyMat = await getOrDeriveStoreKeyMaterial(
+      store,
+      passphrase,
+      record.envelope.kdfSaltBase64,
+      allowCache,
+      tempCache
+    );
     const payload = await decryptE2eeEnvelope<unknown>(record.envelope, passphrase, { cachedKey: keyMat });
     if (!isSyncActive()) return undefined;
     canonicalSaltBase64 ??= record.envelope.kdfSaltBase64;
@@ -376,4 +406,41 @@ export async function decryptAndHydrateDeltaBatch(
     if (!isSyncActive()) return null;
   }
   return isSyncActive() ? { decryptedItems, decryptedEvents, canonicalSaltBase64, canonicalFingerprint } : null;
+}
+
+export async function verifyZeroDeltaUnlockPassphrase(
+  store: MobileStoreInternals,
+  passphrase: string,
+  expectedSalt: string | undefined,
+  expectedFingerprint: string | undefined,
+  isUnlockActive: () => boolean,
+  tempCache: Map<string, DerivedE2eeKeyMaterial>,
+  fetchProbePage: () => Promise<{ items?: CloudSyncItemRecord[]; events?: CloudSyncEventRecord[] }>
+): Promise<{ salt?: string; fingerprint?: string } | null> {
+  if (expectedSalt && expectedFingerprint) {
+    const verifyMat = await getOrDeriveStoreKeyMaterial(store, passphrase, expectedSalt, () => false, tempCache);
+    if (!isUnlockActive()) return null;
+    if (verifyMat.keyFingerprint !== expectedFingerprint) {
+      throw new E2eeCryptoError('DECRYPTION_FAILED', 'PASSPHRASE_MISMATCH: Sync passphrase does not match existing encrypted data');
+    }
+    return { salt: expectedSalt, fingerprint: expectedFingerprint };
+  }
+  const probe = await fetchProbePage();
+  if (!isUnlockActive()) return null;
+  const probeRecord = probe.items?.[0] ?? probe.events?.[0];
+  if (!probeRecord) return { salt: expectedSalt, fingerprint: expectedFingerprint };
+  const probeKeyMat = await getOrDeriveStoreKeyMaterial(
+    store,
+    passphrase,
+    probeRecord.envelope.kdfSaltBase64,
+    () => false,
+    tempCache
+  );
+  if (!isUnlockActive()) return null;
+  try {
+    await decryptE2eeEnvelope<unknown>(probeRecord.envelope, passphrase, { cachedKey: probeKeyMat });
+  } catch {
+    throw new E2eeCryptoError('DECRYPTION_FAILED', 'PASSPHRASE_MISMATCH: Sync passphrase failed to decrypt cloud probe');
+  }
+  return { salt: probeRecord.envelope.kdfSaltBase64, fingerprint: probeRecord.envelope.keyFingerprint };
 }

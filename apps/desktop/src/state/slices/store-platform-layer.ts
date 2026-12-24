@@ -321,7 +321,13 @@ export class WorkbenchStorePlatformLayer extends WorkbenchStoreWorkspaceLayer {
   dismissUpdateNotice(): void {
     settingsSlice.dismissUpdateNotice(this.ctx);
   }
-  checkForUpdate(options?: { silent?: boolean; source?: UpdateCheckSource }): Promise<void> {
+  resetUpdateStateForChannelSwitch(nextChannel?: 'stable' | 'beta'): void {
+    settingsSlice.resetUpdateStateForChannelSwitch(this.ctx, nextChannel);
+  }
+  setStatusBanner(banner: string | undefined): void {
+    settingsSlice.setStatusBanner(this.ctx, banner);
+  }
+  checkForUpdate(options?: { silent?: boolean; source?: UpdateCheckSource; force?: boolean }): Promise<void> {
     return settingsSlice.checkForUpdate(this.ctx, options);
   }
   downloadUpdate(options?: { silent?: boolean }): Promise<void> {

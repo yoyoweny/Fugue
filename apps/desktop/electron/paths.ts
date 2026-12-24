@@ -247,3 +247,21 @@ export function buildEnrichedHostPath(extraDirs: readonly string[] = []): string
     ? buildEnrichedWindowsPath(extraDirs)
     : buildEnrichedUnixPath(extraDirs);
 }
+
+export function isAllowedAppNavigation(
+  navUrl: string,
+  options: { isPackaged: boolean; devUrl?: string }
+): boolean {
+  const allowedTarget =
+    !options.isPackaged && options.devUrl?.trim() ? options.devUrl.trim() : FUGUE_APP_ORIGIN;
+  try {
+    const candidate = new URL(navUrl);
+    const allowed = new URL(allowedTarget);
+    if (allowed.origin !== 'null' && candidate.origin !== 'null') {
+      return candidate.origin === allowed.origin;
+    }
+    return candidate.protocol === allowed.protocol && candidate.host === allowed.host;
+  } catch {
+    return false;
+  }
+}

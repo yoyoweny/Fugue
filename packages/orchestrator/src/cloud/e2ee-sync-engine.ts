@@ -7,7 +7,7 @@ import { OrchestratorValidationError } from '../orchestrator.js';
 import { observeLocalStandaloneConversationEvent, type ActiveStandaloneRunEntry } from './delta-event-observer.js';
 import { enqueueLocalStateDiffs, type DeltaOutboxBuffers } from './delta-local-diff.js';
 import {
-  markMissingSyncedConversationsDeleted, scrubDeletedOutboxEntries, stageDeletedConversationTombstones
+  clearOversizedSkipCaches, markMissingSyncedConversationsDeleted, scrubDeletedOutboxEntries, stageDeletedConversationTombstones
 } from './delta-outbox-scrub.js';
 import { analyzeIncomingSyncDeltaFrame, decryptAndApplyDeltaBatch, flushDeltaOutboxBatch } from './delta-transport.js';
 import { deriveE2eeKey } from './e2ee-helpers.js';
@@ -35,7 +35,7 @@ export class CloudE2eeSyncEngine {
   clearUnlockedOnClose(): void { this.unlockedE2ee = undefined; this.unlockedAuthEpoch = undefined; this.unlockedUserId = undefined; this.pendingUnlock = false; this.rewindEpochs.clear(); }
   resetDeltaSupport(): void { this.deltaEndpointSupported = undefined; }
   clearOutboxOnLogin(): void {
-    this.outbox.pendingItemOutbox.clear(); this.outbox.pendingEventOutbox.length = 0; this.outbox.pendingOutboxEventIds.clear(); this.rewindEpochs.clear();
+    this.outbox.pendingItemOutbox.clear(); this.outbox.pendingEventOutbox.length = 0; this.outbox.pendingOutboxEventIds.clear(); clearOversizedSkipCaches(this.outbox); this.rewindEpochs.clear();
   }
   clearOnLogout(): void { this.clearUnlockedOnClose(); this.clearOutboxOnLogin(); }
   getPendingOutboxCount(): number { return this.outbox.pendingItemOutbox.size + this.outbox.pendingEventOutbox.length; }
@@ -208,7 +208,7 @@ export class CloudE2eeSyncEngine {
     this.assertActiveSync();
     await this.enqueueDiffsAndPersistDeletedTombstones(canPersistActive);
     this.assertActiveSync();
-    await this.flushOutboxInternal();
+    const oversizedDiagnostic = await this.flushOutboxInternal();
     this.assertActiveSync();
     await this.pullAndApplyDeltasInternal();
     this.assertActiveSync();
@@ -216,7 +216,7 @@ export class CloudE2eeSyncEngine {
     await this.persistDeltaSyncMetadata();
     this.assertActiveSync();
     this.pendingUnlock = false;
-    this.deps.setLastError(undefined);
+    this.deps.setLastError(oversizedDiagnostic);
     const status = await this.deps.buildStatusSnapshot();
     this.assertActiveSync();
     return { status, syncedDomains: [...ALL_CLOUD_SYNC_DOMAINS] };
@@ -232,12 +232,19 @@ export class CloudE2eeSyncEngine {
 
   private async pullAndApplyDeltasInternal(): Promise<void> {
     this.assertActiveSync();
-    let safetyPages = 0;
-    while (safetyPages < 50) {
-      safetyPages += 1;
+    const MAX_DELTA_PULL_PAGES = 10_000;
+    let pagesPulled = 0;
+    while (true) {
+      if (pagesPulled >= MAX_DELTA_PULL_PAGES) {
+        const msg = `CLOUD_SYNC_PULL_LIMIT_EXCEEDED: Exceeded ${MAX_DELTA_PULL_PAGES} delta pull pages without completion.`;
+        this.deps.setLastError(msg);
+        throw new Error(msg);
+      }
+      pagesPulled += 1;
+      const cursorBefore = this.deps.stateStore.current.syncCursorSeq;
       const prevSalt = this.deps.stateStore.current.kdfSaltBase64;
       const pullRes = await this.deps.httpClient.requestJson<CloudDeltaPullResponse>({
-        path: `/v1/delta/pull?afterSeq=${this.deps.stateStore.current.syncCursorSeq}`, method: 'GET', authenticated: true
+        path: `/v1/delta/pull?afterSeq=${cursorBefore}`, method: 'GET', authenticated: true
       });
       this.assertActiveSync();
       this.deltaEndpointSupported = true;
@@ -254,10 +261,32 @@ export class CloudE2eeSyncEngine {
         throw new Error(msg);
       }
       const liveMeta = this.deps.stateStore.current;
+      let maxBatchSeq = liveMeta.syncCursorSeq;
+      for (const item of items) {
+        if (typeof item.seq === 'number' && Number.isSafeInteger(item.seq) && item.seq > maxBatchSeq) {
+          maxBatchSeq = item.seq;
+        }
+      }
+      for (const ev of events) {
+        if (typeof ev.seq === 'number' && Number.isSafeInteger(ev.seq) && ev.seq > maxBatchSeq) {
+          maxBatchSeq = ev.seq;
+        }
+      }
+      if (typeof pullRes.latestSeq === 'number' && Number.isSafeInteger(pullRes.latestSeq) && pullRes.latestSeq > maxBatchSeq) {
+        maxBatchSeq = pullRes.latestSeq;
+      }
       let shouldPersist = liveMeta.kdfSaltBase64 !== prevSalt;
-      if (typeof pullRes.latestSeq === 'number' && pullRes.latestSeq > liveMeta.syncCursorSeq) { liveMeta.syncCursorSeq = pullRes.latestSeq; shouldPersist = true; }
+      if (maxBatchSeq > liveMeta.syncCursorSeq) {
+        liveMeta.syncCursorSeq = maxBatchSeq;
+        shouldPersist = true;
+      }
       if (shouldPersist) { await this.persistDeltaSyncMetadata(); this.assertActiveSync(); }
       if (!pullRes.hasMore || (items.length === 0 && events.length === 0)) break;
+      if (liveMeta.syncCursorSeq <= cursorBefore) {
+        const msg = `CLOUD_SYNC_CURSOR_STALLED: Delta pull reported hasMore=true without advancing cursor (seq=${cursorBefore}).`;
+        this.deps.setLastError(msg);
+        throw new Error(msg);
+      }
     }
   }
 
@@ -281,7 +310,7 @@ export class CloudE2eeSyncEngine {
     }, items, events);
   }
 
-  private async flushOutboxInternal(): Promise<void> {
+  private async flushOutboxInternal(): Promise<string | undefined> {
     this.assertActiveSync();
     const prevDelMutations = this.deps.stateStore.getDeletedMutationCount();
     const { ackedDeletedConvIds } = scrubDeletedOutboxEntries({
@@ -295,13 +324,16 @@ export class CloudE2eeSyncEngine {
       });
       this.assertActiveSync();
     }
+    let lastOversizedError: string | undefined;
     const { sawLwwRejection } = await flushDeltaOutboxBatch({
       isClosed: this.deps.isClosed, stateStore: this.deps.stateStore, httpClient: this.deps.httpClient,
       outbox: this.outbox, getUnlockedE2ee: () => this.getActiveE2ee(),
-      markDeltaSupported: () => { this.deltaEndpointSupported = true; }
+      markDeltaSupported: () => { this.deltaEndpointSupported = true; },
+      onOversizedEntrySkipped: (detail) => { lastOversizedError = detail; this.deps.setLastError(detail); }
     });
     this.assertActiveSync();
     if (sawLwwRejection) await this.pullAndApplyDeltasInternal();
+    return lastOversizedError;
   }
 
   notifyLocalMutation(): void {

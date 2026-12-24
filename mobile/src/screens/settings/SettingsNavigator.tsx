@@ -19,6 +19,7 @@ import {
   useSafeAreaInsets
 } from 'react-native-safe-area-context';
 import { AdaptiveSheetModal } from '../../components/AdaptiveSheetModal';
+import { ModalPortalProvider } from '../../components/AndroidSafeModal';
 import type {
   DirectVendorSlotId,
   MobileStore,
@@ -303,7 +304,9 @@ export function SettingsNavigator({
         backgroundColor={activeRootBg}
       >
         <View style={[styles.root, { backgroundColor: activeRootBg }]}>
-          {navigatorInnerContent}
+          <ModalPortalProvider forcePortal={Platform.OS === 'ios'}>
+            {navigatorInnerContent}
+          </ModalPortalProvider>
         </View>
       </AdaptiveSheetModal>
     );
@@ -344,12 +347,14 @@ export function SettingsNavigator({
     >
       <GestureHandlerRootView style={styles.flexOne}>
         <SafeAreaProvider initialMetrics={initialWindowMetrics}>
-          <SafeAreaView
-            edges={['top', 'bottom', 'left', 'right']}
-            style={[styles.root, { backgroundColor: activeRootBg }]}
-          >
-            {navigatorInnerContent}
-          </SafeAreaView>
+          <ModalPortalProvider forcePortal>
+            <SafeAreaView
+              edges={['top', 'bottom', 'left', 'right']}
+              style={[styles.root, { backgroundColor: activeRootBg }]}
+            >
+              {navigatorInnerContent}
+            </SafeAreaView>
+          </ModalPortalProvider>
         </SafeAreaProvider>
       </GestureHandlerRootView>
     </Modal>

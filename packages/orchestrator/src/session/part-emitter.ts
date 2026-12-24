@@ -10,6 +10,7 @@ import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import { extractNativePeerHandoffFromEvent } from '../peer-tools/helpers.js';
 import { prePersistPendingSteeredInbox } from './inbox-steerer.js';
 import { cloneCanonicalBlock, cloneCanonicalMessages } from './message-helpers.js';
+import { persistMessagesPreservingPendingRemoteSync } from './message-merge.js';
 import { detectProviderAuthHttpStatus } from './model-helpers.js';
 import type { ProviderAuthErrorContext, RunContext } from './types.js';
 
@@ -100,10 +101,9 @@ export function createIncrementalMessageUpdater(params: {
     session.messages[idx] = upgraded;
     upgradedCompactedHandoff = true;
     try {
-      orchestrator.store.appendOrUpdateAgentMessages({
-        projectId: project.projectId, agentId: agent.agentId, startIndex: idx,
-        messages: [upgraded], runId, modelId: model.id
-      });
+      if (!persistMessagesPreservingPendingRemoteSync({ orchestrator, projectId: project.projectId, agentId: agent.agentId, session, runId, modelId: model.id })) {
+        orchestrator.store.appendOrUpdateAgentMessages({ projectId: project.projectId, agentId: agent.agentId, startIndex: idx, messages: [upgraded], runId, modelId: model.id });
+      }
     } catch { /* best-effort */ }
   };
 
@@ -154,14 +154,13 @@ export function createIncrementalMessageUpdater(params: {
       const dirtyTail = newFromRun.map((m) => annotateMessage(m, false));
       if (dirtyTail.length > 0) session.messages.push(...dirtyTail);
       try {
-        if (dirtyTail.length > 0) {
-          orchestrator.store.appendOrUpdateAgentMessages({
-            projectId: project.projectId, agentId: agent.agentId, startIndex: appendAt,
-            messages: dirtyTail, runId, modelId: model.id
-          });
-        }
-        if (targetTotal < lastPersistedTotal) {
-          orchestrator.store.truncateAgentMessagesAfter({ agentId: agent.agentId, keepCount: targetTotal });
+        if (!persistMessagesPreservingPendingRemoteSync({ orchestrator, projectId: project.projectId, agentId: agent.agentId, session, runId, modelId: model.id })) {
+          if (dirtyTail.length > 0) {
+            orchestrator.store.appendOrUpdateAgentMessages({ projectId: project.projectId, agentId: agent.agentId, startIndex: appendAt, messages: dirtyTail, runId, modelId: model.id });
+          }
+          if (targetTotal < lastPersistedTotal) {
+            orchestrator.store.truncateAgentMessagesAfter({ agentId: agent.agentId, keepCount: targetTotal });
+          }
         }
       } catch { /* best-effort */ }
       isolatedRunTailCursor = Math.max(outboundBaseLen, updatedMessages.length - 1);
@@ -183,16 +182,10 @@ export function createIncrementalMessageUpdater(params: {
       );
       session.messages = fullClone;
       try {
-        orchestrator.store.replaceAgentMessages({
-          projectId: project.projectId,
-          agentId: agent.agentId,
-          messages: fullClone,
-          runId,
-          modelId: model.id
-        });
-      } catch {
-        // Best-effort persistence if agent/project was concurrently deleted.
-      }
+        if (!persistMessagesPreservingPendingRemoteSync({ orchestrator, projectId: project.projectId, agentId: agent.agentId, session, runId, modelId: model.id })) {
+          orchestrator.store.replaceAgentMessages({ projectId: project.projectId, agentId: agent.agentId, messages: fullClone, runId, modelId: model.id });
+        }
+      } catch { /* Best-effort persistence if agent/project was concurrently deleted. */ }
       incrementalTailCursor = Math.max(0, fullClone.length - 1);
       lastPersistedTotal = fullClone.length;
       return;
@@ -217,25 +210,15 @@ export function createIncrementalMessageUpdater(params: {
     }
 
     try {
-      if (dirtyTail.length > 0) {
-        orchestrator.store.appendOrUpdateAgentMessages({
-          projectId: project.projectId,
-          agentId: agent.agentId,
-          startIndex: startIdx,
-          messages: dirtyTail,
-          runId,
-          modelId: model.id
-        });
+      if (!persistMessagesPreservingPendingRemoteSync({ orchestrator, projectId: project.projectId, agentId: agent.agentId, session, runId, modelId: model.id })) {
+        if (dirtyTail.length > 0) {
+          orchestrator.store.appendOrUpdateAgentMessages({ projectId: project.projectId, agentId: agent.agentId, startIndex: startIdx, messages: dirtyTail, runId, modelId: model.id });
+        }
+        if (updatedMessages.length < lastPersistedTotal) {
+          orchestrator.store.truncateAgentMessagesAfter({ agentId: agent.agentId, keepCount: updatedMessages.length });
+        }
       }
-      if (updatedMessages.length < lastPersistedTotal) {
-        orchestrator.store.truncateAgentMessagesAfter({
-          agentId: agent.agentId,
-          keepCount: updatedMessages.length
-        });
-      }
-    } catch {
-      // Best-effort persistence if agent/project was concurrently deleted.
-    }
+    } catch { /* Best-effort persistence if agent/project was concurrently deleted. */ }
 
     incrementalTailCursor = Math.max(priorLen, updatedMessages.length - 1);
     lastPersistedTotal = updatedMessages.length;

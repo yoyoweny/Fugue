@@ -16,9 +16,9 @@ import {
 } from '../orchestrator.js';
 import { withStateCardLock } from '../session/deterministic-state-card.js';
 import {
-  isInternalSystemUserPromptText,
-  splitUserBlocksAndFileAttachments
-} from '../store.js';
+  isTurnAdvancingUserMessage,
+  mergeConversationMessageSorted
+} from '../session/message-merge.js';
 import { sanitizeRemoteHandoffSummary } from './delta-clearance.js';
 import { isSafeCloudPathSegment } from './delta-state-plan-validation.js';
 import type { CloudStateStore } from './state-store.js';
@@ -29,96 +29,18 @@ import {
   type StandaloneAgentConfigSyncEvent
 } from './types.js';
 
-const MESSAGE_ROLE_SORT_RANK: Record<CanonicalMessage['role'], number> = {
-  system: 0,
-  user: 1,
-  assistant: 2,
-  tool: 3
-};
-
-function isToolResultOnlyMessage(msg: CanonicalMessage): boolean {
-  return msg.role === 'tool' || (msg.role === 'user' && msg.blocks.length > 0 && msg.blocks.every((b) => b.type === 'tool_result'));
-}
-
-function hasToolCallBlock(msg: CanonicalMessage): boolean {
-  return msg.role === 'assistant' && msg.blocks.some((block) => block.type === 'tool_call');
-}
-
-export function isTurnAdvancingUserMessage(msg: CanonicalMessage): boolean {
-  if (msg.role !== 'user' || isToolResultOnlyMessage(msg)) {
-    return false;
-  }
-  const { userText } = splitUserBlocksAndFileAttachments(msg.blocks);
-  return !isInternalSystemUserPromptText(userText);
-}
-
-function mergeConversationMessageSorted(
-  currentMessages: readonly CanonicalMessage[],
-  incoming: CanonicalMessage
-): CanonicalMessage[] {
-  // Preserve indivisible causal groups for local tool-call exchanges (`assistant(tool_call)` ->
-  // `tool(tool_result)` regardless of timestamp delta, plus same-ms trailing `assistant` answers),
-  // then apply a strict total-order lexicographic sort `(createdAt, roleRank, id)` across groups.
-  const groups: CanonicalMessage[][] = [];
-  for (const msg of currentMessages) {
-    const prevGroup = groups[groups.length - 1];
-    const prevMsg = prevGroup?.[prevGroup.length - 1];
-    const attachToolResult =
-      prevMsg !== undefined &&
-      isToolResultOnlyMessage(msg) &&
-      (hasToolCallBlock(prevMsg) || isToolResultOnlyMessage(prevMsg));
-    const attachSameMsFollowup =
-      prevMsg !== undefined &&
-      prevMsg.createdAt === msg.createdAt &&
-      msg.role === 'assistant' &&
-      isToolResultOnlyMessage(prevMsg);
-    if ((attachToolResult || attachSameMsFollowup) && prevGroup) {
-      prevGroup.push(msg);
-    } else {
-      groups.push([msg]);
-    }
-  }
-  groups.push([incoming]);
-
-  const safeCreatedAt = (ts: number): number => (Number.isFinite(ts) ? ts : 0);
-  groups.sort((groupA, groupB) => {
-    const a = groupA[0]!;
-    const b = groupB[0]!;
-    const tsA = safeCreatedAt(a.createdAt);
-    const tsB = safeCreatedAt(b.createdAt);
-    if (tsA !== tsB) {
-      return tsA - tsB;
-    }
-    const rankDiff = MESSAGE_ROLE_SORT_RANK[a.role] - MESSAGE_ROLE_SORT_RANK[b.role];
-    if (rankDiff !== 0) {
-      return rankDiff;
-    }
-    if (a.id === b.id) {
-      return 0;
-    }
-    return a.id > b.id ? 1 : -1;
-  });
-
-  let turnCursor = 0;
-  return groups.flat().map((msg) => {
-    if (isTurnAdvancingUserMessage(msg)) {
-      turnCursor += 1;
-    } else if (turnCursor === 0) {
-      turnCursor = 1;
-    }
-    return {
-      ...msg,
-      turnIndex: turnCursor
-    };
-  });
-}
+export { isTurnAdvancingUserMessage };
 
 export interface DeltaApplyEventsContext {
   orchestrator: LocalWorkspaceOrchestrator;
   anchors?: CloudStateCardAnchorAccess;
   stateStore: CloudStateStore;
   assertActive?: () => void;
-  onStandaloneSessionSynced?: (agentId: string, messages: CanonicalMessage[]) => void;
+  onStandaloneSessionSynced?: (
+    agentId: string,
+    messages: CanonicalMessage[],
+    newlySyncedRemoteMessages?: readonly CanonicalMessage[]
+  ) => void;
   onStandaloneAgentDeleted?: (agentId: string) => Promise<void> | void;
   onStandaloneAgentConfigSynced?: (event: StandaloneAgentConfigSyncEvent) => Promise<void> | void;
 }
@@ -388,7 +310,7 @@ export async function applyIncomingConversationEvent(
   const liveMeta = ctx.stateStore.current;
   if (!liveMeta.syncedConversationIds.includes(conversationId)) liveMeta.syncedConversationIds.push(conversationId);
   if (!ctx.stateStore.markEventAppliedInMemory(record.eventId)) return;
-  ctx.onStandaloneSessionSynced?.(conversationId, merged);
+  ctx.onStandaloneSessionSynced?.(conversationId, merged, [newCanonical]);
 
   const remoteRunId = `${REMOTE_SYNC_EVENT_RUN_PREFIX}${record.eventId}`;
   const turnNumber = merged.length;

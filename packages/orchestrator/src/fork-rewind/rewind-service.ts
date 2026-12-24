@@ -173,6 +173,7 @@ export async function executeRewindToMessage(
   session.pendingSteeringFollowup = false;
   session.pendingSteeringOptions = undefined;
   session.projectionCache.clearSession(agent.agentId);
+  session.isolatedProjectionCache?.clearSession(agent.agentId);
 
   await withStateCardLock(agent.projectId, agent.agentId, async () => {
     const anchorExt = anchors as Tier0AnchorStore & {

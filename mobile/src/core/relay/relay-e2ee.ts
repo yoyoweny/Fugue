@@ -20,9 +20,16 @@ export async function resolveEncryptedRelayRpcResponse(
   encryptedPayload: E2eeEncryptedEnvelope,
   pending: PendingRelayRpc,
   getPassphrase?: () => string | undefined,
-  resolveE2eeKey?: RelayE2eeKeyResolver
+  resolveE2eeKey?: RelayE2eeKeyResolver,
+  isConnectionActive?: () => boolean
 ): Promise<void> {
+  const assertActive = (): void => {
+    if (isConnectionActive && !isConnectionActive()) {
+      throw new Error('Relay connection switched or disconnected during RPC decryption');
+    }
+  };
   try {
+    assertActive();
     const passphrase = getPassphrase?.();
     if (!passphrase) {
       throw new Error('Received E2EE relay frame before unlocking sync passphrase');
@@ -31,6 +38,7 @@ export async function resolveEncryptedRelayRpcResponse(
       resolveE2eeKey && encryptedPayload.kdfSaltBase64
         ? await resolveE2eeKey(passphrase, encryptedPayload.kdfSaltBase64)
         : undefined;
+    assertActive();
     if (getPassphrase?.() !== passphrase) {
       throw new Error('E2EE session locked or switched during relay key derivation');
     }
@@ -39,6 +47,7 @@ export async function resolveEncryptedRelayRpcResponse(
       result?: unknown;
       error?: { code: number; message: string };
     }>(encryptedPayload, passphrase, cachedKey ? { cachedKey } : undefined);
+    assertActive();
     if (getPassphrase?.() !== passphrase) {
       throw new Error('E2EE session locked or switched during relay response decryption');
     }
@@ -66,18 +75,22 @@ export async function dispatchEncryptedRelayEvent(
   getPassphrase?: () => string | undefined,
   onRemoteEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void,
   onError?: (sourceDeviceId: string, reason: 'locked' | 'decrypt_failed', error?: Error) => void,
-  resolveE2eeKey?: RelayE2eeKeyResolver
+  resolveE2eeKey?: RelayE2eeKeyResolver,
+  isConnectionActive?: () => boolean
 ): Promise<void> {
+  const isActive = (): boolean => !isConnectionActive || isConnectionActive();
   try {
+    if (!isActive()) return;
     const passphrase = getPassphrase?.();
     if (!passphrase) {
-      onError?.(sourceDeviceId, 'locked');
+      if (isActive()) onError?.(sourceDeviceId, 'locked');
       return;
     }
     const cachedKey =
       resolveE2eeKey && encryptedPayload.kdfSaltBase64
         ? await resolveE2eeKey(passphrase, encryptedPayload.kdfSaltBase64)
         : undefined;
+    if (!isActive()) return;
     if (getPassphrase?.() !== passphrase) {
       onError?.(sourceDeviceId, 'locked');
       return;
@@ -87,6 +100,7 @@ export async function dispatchEncryptedRelayEvent(
       passphrase,
       cachedKey ? { cachedKey } : undefined
     );
+    if (!isActive()) return;
     if (getPassphrase?.() !== passphrase) {
       onError?.(sourceDeviceId, 'locked');
       return;
@@ -95,10 +109,11 @@ export async function dispatchEncryptedRelayEvent(
       rawEvt && typeof rawEvt === 'object' && 'envelope' in rawEvt && rawEvt.envelope
         ? rawEvt.envelope
         : (rawEvt as EventEnvelope | undefined);
-    if (envelope) {
+    if (envelope && isActive()) {
       onRemoteEvent?.(sourceDeviceId, envelope);
     }
   } catch (err) {
+    if (!isActive()) return;
     onError?.(
       sourceDeviceId,
       'decrypt_failed',
@@ -111,10 +126,22 @@ export function handleInboundRelayRpcResponse(
   frame: Extract<CloudRelayFrame, { type: 'relay.rpc_response' }>,
   pending: PendingRelayRpc,
   getPassphrase?: () => string | undefined,
-  resolveE2eeKey?: RelayE2eeKeyResolver
+  resolveE2eeKey?: RelayE2eeKeyResolver,
+  isConnectionActive?: () => boolean
 ): void {
+  if (isConnectionActive && !isConnectionActive()) {
+    pending.reject(new Error('Relay connection switched or disconnected before handling RPC response'));
+    return;
+  }
   if (frame.encryptedPayload) {
-    void resolveEncryptedRelayRpcResponse(frame, frame.encryptedPayload, pending, getPassphrase, resolveE2eeKey);
+    void resolveEncryptedRelayRpcResponse(
+      frame,
+      frame.encryptedPayload,
+      pending,
+      getPassphrase,
+      resolveE2eeKey,
+      isConnectionActive
+    );
     return;
   }
   if (!frame.ok) {
@@ -134,10 +161,12 @@ export function handleInboundRelayEvent(
   options: {
     getPassphrase?: () => string | undefined;
     resolveE2eeKey?: RelayE2eeKeyResolver;
+    isConnectionActive?: () => boolean;
     onRemoteEvent?: (sourceDeviceId: string, envelope: EventEnvelope) => void;
     onEncryptedEventError?: (sourceDeviceId: string, reason: 'locked' | 'decrypt_failed', error?: Error) => void;
   }
 ): void {
+  if (options.isConnectionActive && !options.isConnectionActive()) return;
   if (frame.encryptedPayload) {
     void dispatchEncryptedRelayEvent(
       frame.sourceDeviceId,
@@ -145,7 +174,8 @@ export function handleInboundRelayEvent(
       options.getPassphrase,
       options.onRemoteEvent,
       options.onEncryptedEventError,
-      options.resolveE2eeKey
+      options.resolveE2eeKey,
+      options.isConnectionActive
     );
     return;
   }

@@ -49,6 +49,11 @@ export function clearHostRetryBinding(
   bindingsByStore.get(store)?.delete(`${sourceDeviceId}\0${agentId}`);
 }
 
+/** Clears all per-store retry bindings on logout, account switch, or cache reset. */
+export function clearAllHostRetryBindings(store: MobileStoreInternals): void {
+  bindingsByStore.delete(store);
+}
+
 /**
  * Applies `run.finished` onto an in-place host retry turn, restoring the prior working
  * reply on 0-char abort or appending the new/failed response version cleanly.

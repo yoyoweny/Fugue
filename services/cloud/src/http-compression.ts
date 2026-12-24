@@ -4,6 +4,27 @@ import { CloudHttpError } from './types.js';
 
 export const HTTP_GZIP_THRESHOLD_BYTES = 1024;
 
+function createPayloadTooLargeError(message: string, maxBytes: number): CloudHttpError {
+  return new CloudHttpError(413, 'payload_too_large', message, {
+    code: 'PAYLOAD_TOO_LARGE',
+    maxBytes
+  });
+}
+
+function parseContentLengthHeader(req: IncomingMessage): number | null {
+  const raw = req.headers['content-length'];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
 /**
  * Checks whether the request's `Accept-Encoding` header permits `gzip` responses.
  */
@@ -84,6 +105,13 @@ export function maybeCompressJsonResponse(
 }
 
 function readPlainBodyWithLimit(req: IncomingMessage, maxBytes: number): Promise<string> {
+  const declaredLength = parseContentLengthHeader(req);
+  if (declaredLength !== null && declaredLength > maxBytes) {
+    req.pause();
+    return Promise.reject(
+      createPayloadTooLargeError('Request body exceeds maximum allowed size', maxBytes)
+    );
+  }
   return new Promise<string>((resolve, reject) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
@@ -93,12 +121,15 @@ function readPlainBodyWithLimit(req: IncomingMessage, maxBytes: number): Promise
       req.off('data', onData);
       req.off('end', onEnd);
       req.off('error', onError);
+      req.off('aborted', onAborted);
+      req.off('close', onClose);
     };
 
     const fail = (err: unknown) => {
       if (settled) return;
       settled = true;
       cleanup();
+      chunks.length = 0;
       req.pause();
       reject(err);
     };
@@ -107,13 +138,7 @@ function readPlainBodyWithLimit(req: IncomingMessage, maxBytes: number): Promise
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.length;
       if (totalBytes > maxBytes) {
-        fail(
-          new CloudHttpError(
-            413,
-            'payload_too_large',
-            'Request body exceeds maximum allowed size'
-          )
-        );
+        fail(createPayloadTooLargeError('Request body exceeds maximum allowed size', maxBytes));
         return;
       }
       chunks.push(buf);
@@ -127,14 +152,37 @@ function readPlainBodyWithLimit(req: IncomingMessage, maxBytes: number): Promise
     };
 
     const onError = (err: Error) => fail(err);
+    const onAborted = () => {
+      fail(new CloudHttpError(400, 'request_aborted', 'Request body stream aborted'));
+    };
+    const onClose = () => {
+      if (!req.complete) {
+        fail(
+          new CloudHttpError(
+            400,
+            'request_aborted',
+            'Request body stream closed before completion'
+          )
+        );
+      }
+    };
 
     req.on('data', onData);
     req.on('end', onEnd);
     req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
   });
 }
 
 function readGzipBodyWithLimit(req: IncomingMessage, maxBytes: number): Promise<string> {
+  const declaredLength = parseContentLengthHeader(req);
+  if (declaredLength !== null && declaredLength > maxBytes) {
+    req.pause();
+    return Promise.reject(
+      createPayloadTooLargeError('Compressed request body exceeds maximum allowed size', maxBytes)
+    );
+  }
   return new Promise<string>((resolve, reject) => {
     const gunzip = createGunzip({ chunkSize: 16 * 1024 });
     const outChunks: Buffer[] = [];
@@ -146,20 +194,30 @@ function readGzipBodyWithLimit(req: IncomingMessage, maxBytes: number): Promise<
       req.off('data', onReqData);
       req.off('end', onReqEnd);
       req.off('error', onReqError);
+      req.off('aborted', onReqAborted);
+      req.off('close', onReqClose);
       gunzip.off('data', onGunzipData);
       gunzip.off('end', onGunzipEnd);
       gunzip.off('error', onGunzipError);
+      gunzip.off('drain', onGunzipDrain);
     };
 
     const fail = (err: unknown) => {
       if (settled) return;
       settled = true;
       cleanup();
+      outChunks.length = 0;
       req.pause();
       if (!gunzip.destroyed) {
         gunzip.destroy();
       }
       reject(err);
+    };
+
+    const onGunzipDrain = () => {
+      if (!settled) {
+        req.resume();
+      }
     };
 
     const onReqData = (chunk: Buffer | string) => {
@@ -168,21 +226,16 @@ function readGzipBodyWithLimit(req: IncomingMessage, maxBytes: number): Promise<
       compressedBytes += buf.length;
       if (compressedBytes > maxBytes) {
         fail(
-          new CloudHttpError(
-            413,
-            'payload_too_large',
-            'Compressed request body exceeds maximum allowed size'
+          createPayloadTooLargeError(
+            'Compressed request body exceeds maximum allowed size',
+            maxBytes
           )
         );
         return;
       }
       if (!gunzip.write(buf)) {
         req.pause();
-        gunzip.once('drain', () => {
-          if (!settled) {
-            req.resume();
-          }
-        });
+        gunzip.once('drain', onGunzipDrain);
       }
     };
 
@@ -193,16 +246,29 @@ function readGzipBodyWithLimit(req: IncomingMessage, maxBytes: number): Promise<
     };
 
     const onReqError = (err: Error) => fail(err);
+    const onReqAborted = () => {
+      fail(new CloudHttpError(400, 'request_aborted', 'Compressed request body stream aborted'));
+    };
+    const onReqClose = () => {
+      if (!req.complete) {
+        fail(
+          new CloudHttpError(
+            400,
+            'request_aborted',
+            'Compressed request body stream closed before completion'
+          )
+        );
+      }
+    };
 
     const onGunzipData = (chunk: Buffer) => {
       if (settled) return;
       decompressedBytes += chunk.length;
       if (decompressedBytes > maxBytes) {
         fail(
-          new CloudHttpError(
-            413,
-            'payload_too_large',
-            'Decompressed request body exceeds maximum allowed size'
+          createPayloadTooLargeError(
+            'Decompressed request body exceeds maximum allowed size',
+            maxBytes
           )
         );
         return;
@@ -224,6 +290,8 @@ function readGzipBodyWithLimit(req: IncomingMessage, maxBytes: number): Promise<
     req.on('data', onReqData);
     req.on('end', onReqEnd);
     req.on('error', onReqError);
+    req.on('aborted', onReqAborted);
+    req.on('close', onReqClose);
     gunzip.on('data', onGunzipData);
     gunzip.on('end', onGunzipEnd);
     gunzip.on('error', onGunzipError);

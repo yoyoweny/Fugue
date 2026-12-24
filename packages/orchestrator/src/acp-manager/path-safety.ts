@@ -1,4 +1,5 @@
 import * as fsSync from 'node:fs';
+import { lstat, readdir, rm } from 'node:fs/promises';
 import * as os from 'node:os';
 import path from 'node:path';
 import type { AcpOfficialConfigRelPaths, AcpPresetId } from '@fugue/protocol';
@@ -181,6 +182,73 @@ export function computePathSizeBytes(targetPath: string, depth = 0): number {
     }
   }
   return total;
+}
+
+/**
+ * Non-blocking async disk footprint calculator using `fs/promises`, avoiding
+ * event-loop stalls on large `node_modules` trees (`10,000+` files).
+ */
+export async function computePathSizeBytesAsync(targetPath: string, depth = 0): Promise<number> {
+  if (depth > MAX_DIR_WALK_DEPTH) return 0;
+  let st: fsSync.Stats;
+  try {
+    st = await lstat(targetPath);
+  } catch {
+    return 0;
+  }
+  if (st.isSymbolicLink()) return 0;
+  if (st.isFile()) return st.size;
+  if (!st.isDirectory()) return 0;
+
+  let entries: fsSync.Dirent[];
+  try {
+    entries = await readdir(targetPath, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let total = 0;
+  for (const entry of entries) {
+    const child = path.join(targetPath, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isFile()) {
+      try {
+        total += (await lstat(child)).size;
+      } catch {
+        // Ignore transient race
+      }
+    } else if (entry.isDirectory()) {
+      total += await computePathSizeBytesAsync(child, depth + 1);
+    }
+  }
+  return total;
+}
+
+/**
+ * Async variant of `removeSafeOfficialConfigPaths` keeping official config purge non-blocking.
+ */
+export async function removeSafeOfficialConfigPathsAsync(params: {
+  presetId: string;
+  relPaths?: AcpOfficialConfigRelPaths;
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+}): Promise<{ removedPaths: string[]; freedBytes: number }> {
+  const homeDir = params.homeDir?.trim() || os.homedir();
+  const safePaths = resolveSafeRemovableConfigPaths(params);
+  const removedPaths: string[] = [];
+  let freedBytes = 0;
+
+  for (const target of safePaths) {
+    if (!isSafeRemovableHomeDescendant(homeDir, target)) continue;
+    const size = await computePathSizeBytesAsync(target);
+    try {
+      await rm(target, { recursive: true, force: true });
+      removedPaths.push(target);
+      freedBytes += size;
+    } catch {
+      // Best-effort skip locked file
+    }
+  }
+  return { removedPaths, freedBytes };
 }
 
 /**

@@ -19,12 +19,8 @@ import type {
   SwarmSessionSnapshot,
   WorkspaceGitDiffRpcResult
 } from '@fugue/protocol';
-import {
-  openProgressiveXhrSse,
-  readUniversalSseEvents,
-  type ParsedSseEvent
-} from '../direct/sse-parser';
 import type { LanHostRecord } from '../mobile-types';
+import { createLanProjectEventSubscription } from './lan-event-stream';
 import type {
   LanDirectClientOptions,
   LanEndpointTarget,
@@ -289,150 +285,23 @@ export class LanDirectClient {
 
   subscribeProjectEvents(
     endpoint: LanEndpointTarget,
-    params: { projectId: string; scope?: 'all'; lastSeenSeq?: number; clientId?: string },
+    params: {
+      projectId: string;
+      scope?: 'all';
+      lastSeenSeq?: number;
+      clientId?: string;
+      onGiveUp?: () => void;
+    },
     onEvent: (envelope: EventEnvelope) => void
   ): { close: () => void } {
-    const controller = new AbortController();
-    let closed = false;
-    let pollTimer: ReturnType<typeof setTimeout> | null = null;
-    let xhrHandle: { close: () => void } | null = null;
-    let cursorSeq = Math.max(0, params.lastSeenSeq ?? 0);
-
-    const handleSseFrame = (frame: ParsedSseEvent): void => {
-      if (!frame.data || frame.data === '[DONE]') return;
-      try {
-        const parsed = JSON.parse(frame.data) as
-          | EventEnvelope
-          | { type?: string; progress?: unknown };
-        if (parsed && typeof parsed === 'object' && 'seq' in parsed && typeof parsed.seq === 'number') {
-          if (parsed.seq > cursorSeq) cursorSeq = parsed.seq;
-          onEvent(parsed as EventEnvelope);
-        } else if (
-          parsed &&
-          typeof parsed === 'object' &&
-          'type' in parsed &&
-          parsed.type === 'acp.lifecycle.progress' &&
-          'progress' in parsed &&
-          parsed.progress
-        ) {
-          onEvent({
-            projectId: params.projectId,
-            agentId: '__acp__',
-            runId: '',
-            seq: cursorSeq,
-            timestamp: Date.now(),
-            payload: parsed as unknown as EventEnvelope['payload']
-          });
-        }
-      } catch {
-        // Skip keepalive or non-envelope frames.
-      }
-    };
-
-    const startRpcFallback = (): void => {
-      if (closed || pollTimer !== null) return;
-      if (params.scope === 'all') {
-        pollTimer = setTimeout(() => {
-          pollTimer = null;
-          if (!closed) void runSse();
-        }, 2_000);
-        return;
-      }
-      const pollOnce = async (): Promise<void> => {
-        if (closed) return;
-        try {
-          const res = await this.callRpc<{ events?: EventEnvelope[]; latestSeq?: number }>(
-            endpoint,
-            'session.subscribe',
-            { projectId: params.projectId, afterSeq: cursorSeq },
-            controller.signal
-          );
-          for (const ev of res?.events ?? []) {
-            if (ev.seq > cursorSeq) {
-              cursorSeq = ev.seq;
-              onEvent(ev);
-            }
-          }
-          if (typeof res?.latestSeq === 'number' && res.latestSeq > cursorSeq) {
-            cursorSeq = res.latestSeq;
-          }
-        } catch {
-          return;
-        }
-        if (!closed) {
-          pollTimer = setTimeout(() => void pollOnce(), 1_200);
-        }
-      };
-      void pollOnce();
-    };
-
-    const runSse = async (): Promise<void> => {
-      const baseUrl = this.buildBaseUrl(endpoint);
-      const query = new URLSearchParams();
-      if (params.scope === 'all') query.set('scope', 'all');
-      else query.set('projectId', params.projectId);
-      query.set('lastSeenSeq', String(cursorSeq));
-      if (params.clientId) query.set('clientId', params.clientId);
-      const headers: Record<string, string> = { Accept: 'text/event-stream' };
-      if (endpoint.token.trim()) {
-        headers.Authorization = `Bearer ${endpoint.token.trim()}`;
-      }
-      const eventsUrl = `${baseUrl}/events?${query.toString()}`;
-
-      if (!this.hasCustomFetch && typeof XMLHttpRequest !== 'undefined') {
-        xhrHandle = openProgressiveXhrSse(eventsUrl, {
-          headers,
-          signal: controller.signal,
-          onEvent: (frame) => {
-            if (!closed) handleSseFrame(frame);
-          },
-          onError: () => {
-            if (!closed && !controller.signal.aborted) startRpcFallback();
-          },
-          onClose: () => {
-            if (!closed && !controller.signal.aborted) startRpcFallback();
-          }
-        });
-        return;
-      }
-
-      try {
-        const res = await this.fetchImpl(eventsUrl, {
-          method: 'GET',
-          headers,
-          signal: controller.signal
-        });
-        if (!res.ok || !res.body || typeof res.body.getReader !== 'function') {
-          startRpcFallback();
-          return;
-        }
-        for await (const frame of readUniversalSseEvents(res, controller.signal)) {
-          if (closed) break;
-          handleSseFrame(frame);
-        }
-        if (!closed && !controller.signal.aborted && params.scope === 'all') {
-          startRpcFallback();
-        }
-      } catch {
-        if (!closed && !controller.signal.aborted) {
-          startRpcFallback();
-        }
-      }
-    };
-
-    void runSse();
-
-    return {
-      close: () => {
-        closed = true;
-        xhrHandle?.close();
-        xhrHandle = null;
-        if (pollTimer !== null) {
-          clearTimeout(pollTimer);
-          pollTimer = null;
-        }
-        controller.abort();
-      }
-    };
+    return createLanProjectEventSubscription({
+      endpoint,
+      baseUrl: this.buildBaseUrl(endpoint),
+      params,
+      hasCustomFetch: this.hasCustomFetch,
+      fetchImpl: this.fetchImpl,
+      callRpc: (ep, method, rpcParams, sig) => this.callRpc(ep, method, rpcParams, sig),
+      onEvent
+    });
   }
 }

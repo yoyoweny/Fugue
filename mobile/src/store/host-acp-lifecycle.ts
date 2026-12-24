@@ -78,17 +78,23 @@ export function ensureStoreHostLifecycleEventStream(
   for (const key of store.lanSubscriptions.keys()) {
     if (key.startsWith(prefix)) return;
   }
+  const subKey = `${deviceId}:__lifecycle__`;
   const sub = store.lanClient.subscribeProjectEvents(
     lan,
     {
       projectId: 'proj-general',
       scope: 'all',
       lastSeenSeq: 0,
-      clientId: store.snapshot.deviceId
+      clientId: store.snapshot.deviceId,
+      onGiveUp: () => {
+        if (store.lanSubscriptions.get(subKey) === sub) {
+          store.lanSubscriptions.delete(subKey);
+        }
+      }
     },
     (envelope) => store.ingestRemoteEvent(deviceId, envelope)
   );
-  store.lanSubscriptions.set(`${deviceId}:__lifecycle__`, sub);
+  store.lanSubscriptions.set(subKey, sub);
 }
 
 function clearProgressEntry(
@@ -225,23 +231,23 @@ export function applyHostAcpLifecycleProgressEvent(
   );
 }
 
-export async function listStoreHostAcpAgents(
-  store: MobileStoreInternals,
-  deviceId: string
-): Promise<AcpAgentDescriptor[]> {
+function isAuthScopeStale(store: MobileStoreInternals, epoch: number, userId: string | undefined): boolean {
+  return store.authEpoch !== epoch || store.snapshot.authSession?.user?.userId !== userId;
+}
+
+export async function listStoreHostAcpAgents(store: MobileStoreInternals, deviceId: string): Promise<AcpAgentDescriptor[]> {
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
   const lan = store.getLanEndpoint(deviceId);
-  const list = lan
-    ? await store.lanClient.listAcpAgents(lan)
-    : await store.relayClient.listAcpAgents(deviceId);
+  const list = lan ? await store.lanClient.listAcpAgents(lan) : await store.relayClient.listAcpAgents(deviceId);
+  if (isAuthScopeStale(store, startEpoch, startUserId)) return [];
   setCachedHostAcpAgents(store, deviceId, list);
   return store.snapshot.hostWorkspaces[deviceId]?.acpAgents ?? list;
 }
 
-export async function installStoreHostAcpAgent(
-  store: MobileStoreInternals,
-  deviceId: string,
-  params: AcpInstallAgentRpcParams
-): Promise<AcpInstallAgentRpcResult> {
+export async function installStoreHostAcpAgent(store: MobileStoreInternals, deviceId: string, params: AcpInstallAgentRpcParams): Promise<AcpInstallAgentRpcResult> {
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
   ensureStoreHostLifecycleEventStream(store, deviceId);
   const payload: AcpInstallAgentRpcParams = {
     id: params.id,
@@ -249,78 +255,61 @@ export async function installStoreHostAcpAgent(
     enableOnComplete: params.enableOnComplete ?? true
   };
   applyHostAcpLifecycleProgressEvent(store, deviceId, {
-    agentId: params.id,
-    operation: 'install',
-    phase: 'bootstrapping_runtime',
-    percent: 0,
-    updatedAt: store.nowFn()
+    agentId: params.id, operation: 'install', phase: 'bootstrapping_runtime', percent: 0, updatedAt: store.nowFn()
   });
   try {
-    const res = await callHostAcpRpc<AcpInstallAgentRpcResult>(
-      store, deviceId, 'acp.installAgent', payload, LONG_LIFECYCLE_RPC_TIMEOUT_MS
-    );
+    const res = await callHostAcpRpc<AcpInstallAgentRpcResult>(store, deviceId, 'acp.installAgent', payload, LONG_LIFECYCLE_RPC_TIMEOUT_MS);
+    if (isAuthScopeStale(store, startEpoch, startUserId)) return res;
     upsertCachedHostAcpDescriptor(store, deviceId, res.agent, true);
     return res;
   } catch (err) {
+    if (isAuthScopeStale(store, startEpoch, startUserId)) throw err;
     return handleLifecycleFailure(store, deviceId, params.id, 'install', err);
   }
 }
 
-export async function updateStoreHostAcpAgent(
-  store: MobileStoreInternals,
-  deviceId: string,
-  params: AcpUpdateAgentRpcParams
-): Promise<AcpUpdateAgentRpcResult> {
+export async function updateStoreHostAcpAgent(store: MobileStoreInternals, deviceId: string, params: AcpUpdateAgentRpcParams): Promise<AcpUpdateAgentRpcResult> {
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
   ensureStoreHostLifecycleEventStream(store, deviceId);
   applyHostAcpLifecycleProgressEvent(store, deviceId, {
     agentId: params.id, operation: 'update', phase: 'downloading', percent: 0, updatedAt: store.nowFn()
   });
   try {
-    const res = await callHostAcpRpc<AcpUpdateAgentRpcResult>(
-      store, deviceId, 'acp.updateAgent', params, LONG_LIFECYCLE_RPC_TIMEOUT_MS
-    );
+    const res = await callHostAcpRpc<AcpUpdateAgentRpcResult>(store, deviceId, 'acp.updateAgent', params, LONG_LIFECYCLE_RPC_TIMEOUT_MS);
+    if (isAuthScopeStale(store, startEpoch, startUserId)) return res;
     upsertCachedHostAcpDescriptor(store, deviceId, res.agent, true);
     return res;
   } catch (err) {
+    if (isAuthScopeStale(store, startEpoch, startUserId)) throw err;
     return handleLifecycleFailure(store, deviceId, params.id, 'update', err);
   }
 }
 
-export async function uninstallStoreHostAcpAgent(
-  store: MobileStoreInternals,
-  deviceId: string,
-  params: AcpUninstallAgentRpcParams
-): Promise<AcpUninstallAgentRpcResult> {
+export async function uninstallStoreHostAcpAgent(store: MobileStoreInternals, deviceId: string, params: AcpUninstallAgentRpcParams): Promise<AcpUninstallAgentRpcResult> {
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
   ensureStoreHostLifecycleEventStream(store, deviceId);
-  const payload: AcpUninstallAgentRpcParams = {
-    id: params.id,
-    purgeOfficialConfig: params.purgeOfficialConfig ?? true
-  };
+  const payload: AcpUninstallAgentRpcParams = { id: params.id, purgeOfficialConfig: params.purgeOfficialConfig ?? true };
   applyHostAcpLifecycleProgressEvent(store, deviceId, {
     agentId: params.id, operation: 'uninstall', phase: 'cleaning', percent: 0, updatedAt: store.nowFn()
   });
   try {
-    const res = await callHostAcpRpc<AcpUninstallAgentRpcResult>(
-      store, deviceId, 'acp.uninstallAgent', payload, MEDIUM_LIFECYCLE_RPC_TIMEOUT_MS
-    );
+    const res = await callHostAcpRpc<AcpUninstallAgentRpcResult>(store, deviceId, 'acp.uninstallAgent', payload, MEDIUM_LIFECYCLE_RPC_TIMEOUT_MS);
+    if (isAuthScopeStale(store, startEpoch, startUserId)) return res;
     upsertCachedHostAcpDescriptor(store, deviceId, res.agent, true);
     return res;
   } catch (err) {
+    if (isAuthScopeStale(store, startEpoch, startUserId)) throw err;
     return handleLifecycleFailure(store, deviceId, params.id, 'uninstall', err);
   }
 }
 
-export async function cancelStoreHostAcpTask(
-  store: MobileStoreInternals,
-  deviceId: string,
-  params: AcpCancelAgentTaskRpcParams
-): Promise<AcpCancelAgentTaskRpcResult> {
-  const res = await callHostAcpRpc<AcpCancelAgentTaskRpcResult>(
-    store,
-    deviceId,
-    'acp.cancelAgentTask',
-    params
-  );
+export async function cancelStoreHostAcpTask(store: MobileStoreInternals, deviceId: string, params: AcpCancelAgentTaskRpcParams): Promise<AcpCancelAgentTaskRpcResult> {
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const res = await callHostAcpRpc<AcpCancelAgentTaskRpcResult>(store, deviceId, 'acp.cancelAgentTask', params);
+  if (isAuthScopeStale(store, startEpoch, startUserId)) return res;
   if (res.cancelled) {
     const current = store.snapshot.hostWorkspaces[deviceId];
     if (current) {
@@ -357,78 +346,39 @@ export async function cancelStoreHostAcpTask(
   return res;
 }
 
-export async function checkStoreHostAcpUpdates(
-  store: MobileStoreInternals,
-  deviceId: string,
-  params: AcpCheckAgentUpdatesRpcParams = {}
-): Promise<AcpCheckAgentUpdatesRpcResult> {
-  const res = await callHostAcpRpc<AcpCheckAgentUpdatesRpcResult>(
-    store,
-    deviceId,
-    'acp.checkAgentUpdates',
-    params,
-    MEDIUM_LIFECYCLE_RPC_TIMEOUT_MS
-  );
-  if (Array.isArray(res.agents)) {
-    setCachedHostAcpAgents(store, deviceId, res.agents);
-  }
+export async function checkStoreHostAcpUpdates(store: MobileStoreInternals, deviceId: string, params: AcpCheckAgentUpdatesRpcParams = {}): Promise<AcpCheckAgentUpdatesRpcResult> {
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const res = await callHostAcpRpc<AcpCheckAgentUpdatesRpcResult>(store, deviceId, 'acp.checkAgentUpdates', params, MEDIUM_LIFECYCLE_RPC_TIMEOUT_MS);
+  if (isAuthScopeStale(store, startEpoch, startUserId)) return res;
+  if (Array.isArray(res.agents)) setCachedHostAcpAgents(store, deviceId, res.agents);
   const latest = store.snapshot.hostWorkspaces[deviceId];
   if (latest && res.registryMirror) {
-    store.updateSnapshot(
-      {
-        hostWorkspaces: {
-          ...store.snapshot.hostWorkspaces,
-          [deviceId]: { ...latest, acpRegistryMirror: res.registryMirror }
-        }
-      },
-      false
-    );
+    store.updateSnapshot({ hostWorkspaces: { ...store.snapshot.hostWorkspaces, [deviceId]: { ...latest, acpRegistryMirror: res.registryMirror } } }, false);
   }
   return res;
 }
 
-export async function setStoreHostAcpRegistryMirror(
-  store: MobileStoreInternals,
-  deviceId: string,
-  params: AcpSetRegistryMirrorRpcParams
-): Promise<AcpSetRegistryMirrorRpcResult> {
-  const res = await callHostAcpRpc<AcpSetRegistryMirrorRpcResult>(
-    store,
-    deviceId,
-    'acp.setRegistryMirror',
-    params
-  );
+export async function setStoreHostAcpRegistryMirror(store: MobileStoreInternals, deviceId: string, params: AcpSetRegistryMirrorRpcParams): Promise<AcpSetRegistryMirrorRpcResult> {
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const res = await callHostAcpRpc<AcpSetRegistryMirrorRpcResult>(store, deviceId, 'acp.setRegistryMirror', params);
+  if (isAuthScopeStale(store, startEpoch, startUserId)) return res;
   const current = store.snapshot.hostWorkspaces[deviceId] ?? createEmptyHostCache(deviceId);
   const nextAgents = current.acpAgents?.map((a) => ({ ...a, registryMirror: res.mirror }));
-  store.updateSnapshot(
-    {
-      hostWorkspaces: {
-        ...store.snapshot.hostWorkspaces,
-        [deviceId]: {
-          ...current,
-          acpRegistryMirror: res.mirror,
-          ...(nextAgents ? { acpAgents: nextAgents } : {})
-        }
-      }
-    },
-    false
-  );
+  store.updateSnapshot({
+    hostWorkspaces: {
+      ...store.snapshot.hostWorkspaces,
+      [deviceId]: { ...current, acpRegistryMirror: res.mirror, ...(nextAgents ? { acpAgents: nextAgents } : {}) }
+    }
+  }, false);
   return res;
 }
 
-export async function toggleStoreHostAcpAgentEnabled(
-  store: MobileStoreInternals,
-  deviceId: string,
-  params: AcpConfigureAgentRpcParams
-): Promise<AcpConfigureAgentRpcResult> {
-  const res = await callHostAcpRpc<AcpConfigureAgentRpcResult>(
-    store,
-    deviceId,
-    'acp.configureAgent',
-    params
-  );
-  if (res?.agent) {
-    upsertCachedHostAcpDescriptor(store, deviceId, res.agent, false);
-  }
+export async function toggleStoreHostAcpAgentEnabled(store: MobileStoreInternals, deviceId: string, params: AcpConfigureAgentRpcParams): Promise<AcpConfigureAgentRpcResult> {
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const res = await callHostAcpRpc<AcpConfigureAgentRpcResult>(store, deviceId, 'acp.configureAgent', params);
+  if (!isAuthScopeStale(store, startEpoch, startUserId) && res?.agent) upsertCachedHostAcpDescriptor(store, deviceId, res.agent, false);
   return res;
 }

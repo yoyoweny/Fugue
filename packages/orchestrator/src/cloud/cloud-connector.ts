@@ -55,14 +55,19 @@ export class CloudConnector {
     const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     const webSocketFactory =
       options.webSocketFactory ??
-      ((url) => {
+      ((url, headers) => {
         const GlobalWs = (
-          globalThis as unknown as { WebSocket?: new (u: string) => RelayWebSocketLike }
+          globalThis as unknown as {
+            WebSocket?: new (
+              u: string,
+              opts?: { headers?: Record<string, string> }
+            ) => RelayWebSocketLike;
+          }
         ).WebSocket;
         if (!GlobalWs) {
           throw new Error('Global WebSocket runtime is unavailable in this Node.js process.');
         }
-        return new GlobalWs(url);
+        return Object.keys(headers).length > 0 ? new GlobalWs(url, { headers }) : new GlobalWs(url);
       });
 
     this.appVersion = options.appVersion ?? '0.10.0';

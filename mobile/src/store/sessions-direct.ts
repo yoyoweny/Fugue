@@ -46,7 +46,15 @@ export async function sendStorePocketDirectPrompt(
   explicitSessionId?: string
 ): Promise<void> {
   const resolvedId = explicitSessionId ?? store.snapshot.activeStandaloneSessionId;
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const isPromptScopeStale = (): boolean =>
+    store.authEpoch !== startEpoch ||
+    store.snapshot.authSession?.user?.userId !== startUserId ||
+    store.deletedConversationIds.has(resolvedId);
+
   await store.ensureConversationLoaded(resolvedId);
+  if (isPromptScopeStale()) return;
   const session =
     store.snapshot.standaloneSessions.find((s) => s.sessionId === resolvedId) ??
     store.getActiveStandaloneSession();
@@ -234,7 +242,7 @@ export async function sendStorePocketDirectPrompt(
 
   const deltaBatcher = new StreamingDeltaBatcher<{ text: string; thinking: string }>(
     (_key, payload) => {
-      if (abortController.signal.aborted || store.deletedConversationIds.has(session.sessionId)) return;
+      if (abortController.signal.aborted || isPromptScopeStale()) return;
       const extracted = extractArtifactsFromMarkdown(payload.text, assistantMsgId, store.nowFn());
       store.updateStandaloneSession(session.sessionId, (s) => {
         const otherArtifacts = s.artifacts.filter((a) => a.messageId !== assistantMsgId);
@@ -271,7 +279,7 @@ export async function sendStorePocketDirectPrompt(
       reasoningEffort: options?.reasoningEffort ?? session.reasoningEffort,
       signal: abortController.signal
     })) {
-      if (abortController.signal.aborted || store.deletedConversationIds.has(session.sessionId)) break;
+      if (abortController.signal.aborted || isPromptScopeStale()) break;
       if (chunk.type === 'delta') {
         if (chunk.channel === 'thinking') {
           if (thinkingStartedAt === undefined) thinkingStartedAt = store.nowFn();
@@ -290,7 +298,7 @@ export async function sendStorePocketDirectPrompt(
 
     deltaBatcher.flushAll();
 
-    if (!abortController.signal.aborted && !store.deletedConversationIds.has(session.sessionId)) {
+    if (!abortController.signal.aborted && !isPromptScopeStale()) {
       completedNaturally = true;
       const wallEnd = store.nowFn();
       const doneCalibratedTs = Math.max(userTs + 1, store.calibratedNowMs());
@@ -375,7 +383,7 @@ export async function sendStorePocketDirectPrompt(
               sourceDeviceId: store.snapshot.deviceId
             }
       });
-    } else if (!store.deletedConversationIds.has(session.sessionId)) {
+    } else if (!isPromptScopeStale()) {
       store.updateStandaloneSession(session.sessionId, (s) => ({
         ...s,
         messages: s.messages.map((m) =>
@@ -386,7 +394,7 @@ export async function sendStorePocketDirectPrompt(
       }));
     }
   } catch (err) {
-    if (abortController.signal.aborted || store.deletedConversationIds.has(session.sessionId)) return;
+    if (abortController.signal.aborted || isPromptScopeStale()) return;
     const rawDetail = err instanceof Error ? err.message : String(err);
     const errDetail = redactDiagnosticText(rawDetail);
     const code = store.classifyErrorCode(err, 'ERR_NETWORK');
@@ -407,8 +415,10 @@ export async function sendStorePocketDirectPrompt(
     deltaBatcher.cancelAll();
     if (store.activeDirectAbortController === abortController) {
       store.activeDirectAbortController = null;
-      store.updateSnapshot({ activeDirectStreaming: false }, false);
-      if (completedNaturally) store.tryAutoDequeueForTarget(savedTargetKey);
+      if (!isPromptScopeStale()) {
+        store.updateSnapshot({ activeDirectStreaming: false }, false);
+        if (completedNaturally) store.tryAutoDequeueForTarget(savedTargetKey);
+      }
     }
   }
 }

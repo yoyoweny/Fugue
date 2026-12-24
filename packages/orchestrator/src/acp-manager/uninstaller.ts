@@ -9,11 +9,12 @@ import type {
 import {
   getManagedAgentDir,
   getManagedAgentsRootDir,
+  invalidateManagedDirSizeCache,
   MANAGED_RECEIPT_FILENAME
 } from './managed-detection.js';
 import {
-  computePathSizeBytes,
-  removeSafeOfficialConfigPaths
+  computePathSizeBytesAsync,
+  removeSafeOfficialConfigPathsAsync
 } from './path-safety.js';
 
 export interface UninstallManagedAgentParams {
@@ -25,6 +26,7 @@ export interface UninstallManagedAgentParams {
   beforeDelete: () => Promise<void>;
   clearFugueState: () => Promise<void>;
   onProgress: (progress: AcpAgentInstallProgress) => void;
+  signal?: AbortSignal;
   homeDir?: string;
   platform?: NodeJS.Platform;
   now?: () => number;
@@ -89,15 +91,27 @@ export async function runManagedAgentUninstall(
     });
   };
 
+  const throwIfAborted = (): void => {
+    if (params.signal?.aborted) {
+      throw new Error('Operation cancelled by user.');
+    }
+  };
+
   try {
+    throwIfAborted();
+    const managedDir = getManagedAgentDir(params.dataDir, params.id);
+    const hasManagedDir = isStrictManagedAgentDir(params.dataDir, params.id, managedDir);
+    const dirSize = hasManagedDir ? await computePathSizeBytesAsync(managedDir) : 0;
+    throwIfAborted();
+
     emit('stopping', 15, `Stopping ${params.manifestEntry?.displayName ?? params.id}...`);
     await params.beforeDelete();
+    throwIfAborted();
 
     emit('cleaning', 45, `Removing Fugue-managed files for ${params.id}...`);
-    const managedDir = getManagedAgentDir(params.dataDir, params.id);
-    if (isStrictManagedAgentDir(params.dataDir, params.id, managedDir)) {
-      const dirSize = computePathSizeBytes(managedDir);
+    if (hasManagedDir) {
       await rm(managedDir, { recursive: true, force: true });
+      invalidateManagedDirSizeCache(managedDir);
       removedPaths.push(managedDir);
       freedBytes += dirSize;
     }
@@ -107,7 +121,7 @@ export async function runManagedAgentUninstall(
 
     if (params.purgeOfficialConfig !== false && params.manifestEntry?.officialConfigRelPaths) {
       emit('cleaning', 85, 'Removing official local configuration and auth caches...');
-      const purged = removeSafeOfficialConfigPaths({
+      const purged = await removeSafeOfficialConfigPathsAsync({
         presetId: params.id,
         relPaths: params.manifestEntry.officialConfigRelPaths,
         homeDir,
@@ -125,7 +139,11 @@ export async function runManagedAgentUninstall(
     };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    emit('failed', 0, errMsg, errMsg);
+    if (params.signal?.aborted) {
+      emit('cancelled', 0, 'Cancelled by user.');
+    } else {
+      emit('failed', 0, errMsg, errMsg);
+    }
     throw err;
   }
 }

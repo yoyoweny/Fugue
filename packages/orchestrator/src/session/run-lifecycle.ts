@@ -13,6 +13,7 @@ import type { LocalWorkspaceOrchestrator } from '../orchestrator.js';
 import type { AdaptiveResourceGovernor } from '../resource-governor.js';
 import type { SwarmEngine } from '../swarm-engine.js';
 import { triggerQueuedWakeupRun } from './inbox-steerer.js';
+import { flushPendingRemoteSyncMessagesIntoSession } from './message-merge.js';
 import {
   prepareAndPrePersistUserTurn,
   recordRunFailureFallback,
@@ -164,6 +165,9 @@ export function launchAgentRun(
     throw err;
   }
   const { priorCanonicalMessages, prePersistedUserMessageId, referencedPeers } = preflight;
+  if (prePersistedUserMessageId) {
+    activeState.prePersistedUserMessageId = prePersistedUserMessageId;
+  }
   const releaseRunTrack = deps.resourceGovernor.trackRunStart();
 
   const promise = executeAgentRun(
@@ -178,6 +182,14 @@ export function launchAgentRun(
     prePersistedUserMessageId,
     referencedPeers
   ).finally(() => {
+    flushPendingRemoteSyncMessagesIntoSession({
+      orchestrator: deps.orchestrator,
+      projectId: project.projectId,
+      agentId: agent.agentId,
+      session,
+      runId,
+      modelId: agent.modelId
+    });
     persistAgentSessionAllowRules(deps.orchestrator, agent.agentId, session);
     releaseRunTrack();
     if (session.activeRun === activeState) {

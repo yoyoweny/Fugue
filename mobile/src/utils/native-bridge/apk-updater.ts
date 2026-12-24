@@ -1,6 +1,14 @@
 import { Linking, Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system';
 import * as IntentLauncher from 'expo-intent-launcher';
+import { computeFileSha256Hex } from './apk-sha256';
+
+export interface ApkDownloadVerifyOptions {
+  expectedSizeBytes?: number;
+  expectedSha256?: string;
+}
+
+let apkDownloadAttemptCounter = 0;
 
 export interface ApkDownloadCancelHandle {
   cancelled: boolean;
@@ -21,6 +29,9 @@ export function createApkDownloadCancelHandle(): ApkDownloadCancelHandle {
   Object.defineProperty(handle, '__bindPause', {
     value: (fn: () => Promise<void>) => {
       pauseFn = fn;
+      if (handle.cancelled) {
+        void fn().catch(() => undefined);
+      }
     },
     enumerable: false
   });
@@ -48,22 +59,39 @@ const MIN_VALID_APK_BYTES = 65_536;
 const APK_ZIP_MAGIC_BASE64_PREFIX = 'UEsD';
 
 /**
- * Downloads a release APK on Android with real-time `0..1` progress reporting, validates
- * minimum archive size (`> 64 KiB`) and `PK\x03\x04` ZIP/APK magic bytes before launching
- * the system package installer via FileProvider `content://` URI (`§7.3` & `§9.2`).
+ * Downloads a release APK on Android over strictly verified HTTPS with unique temporary file paths,
+ * checking archive size (`> 64 KiB` plus optional exact `expectedSizeBytes`), optional SHA-256 digest,
+ * and `PK\x03\x04` magic bytes before launching the system package installer.
  */
 export async function downloadAndInstallAndroidApk(
   apkUrl: string,
   onProgress?: (progress: number) => void,
-  cancelHandle?: ApkDownloadCancelHandle
+  cancelHandle?: ApkDownloadCancelHandle,
+  verifyOptions?: ApkDownloadVerifyOptions
 ): Promise<ApkDownloadInstallResult> {
   const trimmedUrl = apkUrl.trim();
-  if (!trimmedUrl || !/^https?:\/\/\S+$/i.test(trimmedUrl)) {
+  if (!trimmedUrl || !/^https:\/\/\S+$/i.test(trimmedUrl)) {
     return {
       ok: false,
       launchedInstaller: false,
-      error: 'Invalid APK download URL (expected http:// or https://)'
+      error: 'Invalid APK download URL (expected https://)'
     };
+  }
+
+  if (cancelHandle?.cancelled) {
+    return { ok: false, launchedInstaller: false, cancelled: true };
+  }
+
+  let preflightSha = '';
+  if (Platform.OS === 'android') {
+    preflightSha = (verifyOptions?.expectedSha256 ?? '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(preflightSha)) {
+      return {
+        ok: false,
+        launchedInstaller: false,
+        error: 'Missing or invalid APK SHA-256 checksum metadata'
+      };
+    }
   }
 
   if (Platform.OS !== 'android' || !FileSystem.cacheDirectory) {
@@ -83,10 +111,10 @@ export async function downloadAndInstallAndroidApk(
     }
   }
 
-  const targetFileUri = `${FileSystem.cacheDirectory}fugue-go-update.apk`;
+  apkDownloadAttemptCounter += 1;
+  const targetFileUri = `${FileSystem.cacheDirectory}fugue-go-update-${Date.now()}-${apkDownloadAttemptCounter}.apk`;
 
   try {
-    await FileSystem.deleteAsync(targetFileUri, { idempotent: true }).catch(() => undefined);
     onProgress?.(0);
 
     const resumable = FileSystem.createDownloadResumable(
@@ -138,29 +166,65 @@ export async function downloadAndInstallAndroidApk(
       );
     }
 
-    // Verify downloaded file exists, exceeds 64 KiB, and starts with ZIP/APK magic header PK\x03\x04 ('UEsD')
-    const fileInfo = await FileSystem.getInfoAsync(downloadResult.uri);
-    const fileSize =
-      fileInfo.exists && 'size' in fileInfo && typeof fileInfo.size === 'number'
-        ? fileInfo.size
-        : 0;
-    if (!fileInfo.exists || fileSize <= MIN_VALID_APK_BYTES) {
-      await FileSystem.deleteAsync(downloadResult.uri, { idempotent: true }).catch(() => undefined);
-      throw new ApkArchiveIntegrityError(
-        `Downloaded APK failed size check (${fileSize} bytes)`
+    // Verify downloaded file exists, matches expected size (> 64 KiB), ZIP/APK magic header, and SHA-256
+    try {
+      const fileInfo = await FileSystem.getInfoAsync(downloadResult.uri);
+      const fileSize =
+        fileInfo.exists && 'size' in fileInfo && typeof fileInfo.size === 'number'
+          ? fileInfo.size
+          : 0;
+      const expectedSize =
+        typeof verifyOptions?.expectedSizeBytes === 'number' && verifyOptions.expectedSizeBytes > 0
+          ? verifyOptions.expectedSizeBytes
+          : undefined;
+      if (!fileInfo.exists || fileSize <= MIN_VALID_APK_BYTES || (expectedSize !== undefined && fileSize !== expectedSize)) {
+        throw new ApkArchiveIntegrityError(
+          `Downloaded APK failed size check (${fileSize} bytes${expectedSize !== undefined ? `, expected ${expectedSize}` : ''})`
+        );
+      }
+
+      const headerBase64 = await FileSystem.readAsStringAsync(downloadResult.uri, {
+        encoding: FileSystem.EncodingType.Base64,
+        position: 0,
+        length: 4
+      });
+      if (!headerBase64.startsWith(APK_ZIP_MAGIC_BASE64_PREFIX)) {
+        throw new ApkArchiveIntegrityError(
+          'Downloaded file is not a valid APK package (magic header mismatch)'
+        );
+      }
+
+      const expectedSha = (verifyOptions?.expectedSha256 ?? '').trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(expectedSha)) {
+        throw new ApkArchiveIntegrityError('Missing or invalid APK SHA-256 checksum metadata');
+      }
+      const actualSha = await computeFileSha256Hex(
+        downloadResult.uri,
+        fileSize,
+        undefined,
+        () => Boolean(cancelHandle?.cancelled)
       );
+      if (actualSha !== expectedSha) {
+        throw new ApkArchiveIntegrityError(
+          `Downloaded APK SHA-256 mismatch (expected ${expectedSha.slice(0, 12)}..., got ${actualSha.slice(0, 12)}...)`
+        );
+      }
+    } catch (verifyErr) {
+      await FileSystem.deleteAsync(downloadResult.uri, { idempotent: true }).catch(() => undefined);
+      if (verifyErr instanceof ApkArchiveIntegrityError) {
+        throw verifyErr;
+      }
+      const detail = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+      throw new ApkArchiveIntegrityError(`Downloaded APK integrity verification failed: ${detail}`);
     }
 
-    const headerBase64 = await FileSystem.readAsStringAsync(downloadResult.uri, {
-      encoding: FileSystem.EncodingType.Base64,
-      position: 0,
-      length: 4
-    });
-    if (!headerBase64.startsWith(APK_ZIP_MAGIC_BASE64_PREFIX)) {
+    if (cancelHandle?.cancelled) {
       await FileSystem.deleteAsync(downloadResult.uri, { idempotent: true }).catch(() => undefined);
-      throw new ApkArchiveIntegrityError(
-        'Downloaded file is not a valid APK package (magic header mismatch)'
-      );
+      return {
+        ok: false,
+        launchedInstaller: false,
+        cancelled: true
+      };
     }
 
     onProgress?.(1);
@@ -178,6 +242,7 @@ export async function downloadAndInstallAndroidApk(
       localUri: downloadResult.uri
     };
   } catch (err) {
+    await FileSystem.deleteAsync(targetFileUri, { idempotent: true }).catch(() => undefined);
     if (cancelHandle?.cancelled) {
       return {
         ok: false,

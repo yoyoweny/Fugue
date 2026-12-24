@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
-import * as fsSync from 'node:fs';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import path from 'node:path';
 import {
@@ -18,8 +17,16 @@ import type {
 } from '@fugue/protocol';
 import { OrchestratorValidationError } from '../orchestrator.js';
 import {
+  assertNotPostinstallStubFile,
+  sanitizeInstallLogLine,
+  swapDirectoryAtomic,
+  sweepOrphanManagedStagingDirs,
+  verifyRealManagedBinaryNotStub
+} from './installer-helpers.js';
+import {
   getManagedAgentDir,
   getManagedAgentsRootDir,
+  invalidateManagedDirSizeCache,
   MANAGED_RECEIPT_FILENAME,
   readInstalledNpmPackageMeta,
   readManagedAgentReceipt,
@@ -30,82 +37,17 @@ import {
 import { resolveRegistryMirrorUrl } from './registry-manifest.js';
 import { ensureNpmRuntime, type EnsureNpmRuntimeOptions } from './runtime-bootstrap.js';
 
+export {
+  DEFAULT_ORPHAN_SWEEP_MIN_AGE_MS,
+  sanitizeInstallLogLine,
+  sweepOrphanManagedStagingDirs,
+  verifyRealManagedBinaryNotStub
+} from './installer-helpers.js';
+
 const MAX_LOG_TAIL_LINES = 40;
-const MAX_LINE_CHARS = 240;
-const MAX_STUB_INSPECT_BYTES = 8_192;
-const POSTINSTALL_STUB_RE = /postinstall\s+script\s+was\s+not\s+run/i;
-
-function assertNotPostinstallStubFile(filePath: string | undefined, pkgName: string): void {
-  if (!filePath) return;
-  let text: string;
-  try {
-    const real = fsSync.realpathSync(filePath);
-    const st = fsSync.statSync(real);
-    if (!st.isFile() || st.size === 0 || st.size > MAX_STUB_INSPECT_BYTES) return;
-    text = fsSync.readFileSync(real, 'utf8');
-  } catch {
-    return;
-  }
-  if (POSTINSTALL_STUB_RE.test(text)) {
-    throw new Error(`Installed package "${pkgName}" postinstall script did not run (broken placeholder stub detected).`);
-  }
-}
-
-async function verifyRealManagedBinaryNotStub(params: {
-  stagedBin?: string;
-  stagedJs?: string;
-  pkgName: string;
-  execPath: string;
-  env: NodeJS.ProcessEnv;
-  platform: NodeJS.Platform;
-  killGroup: ProcessGroupKiller;
-}): Promise<void> {
-  const { stagedBin, stagedJs, pkgName, execPath, env, platform, killGroup } = params;
-  const cmd = stagedBin ?? execPath;
-  const args = stagedBin ? ['--version'] : [stagedJs!, '--version'];
-  await new Promise<void>((resolve, reject) => {
-    let settled = false;
-    let output = '';
-    const finish = (err?: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      err ? reject(err) : resolve();
-    };
-    const child = spawnBridgeProcess(
-      (c, a, o) => spawn(c, a, o),
-      cmd,
-      args,
-      { env, stdio: ['ignore', 'pipe', 'pipe'], detached: platform !== 'win32', windowsHide: true },
-      platform
-    );
-    const timer = setTimeout(() => { killGroup(child.pid); finish(); }, 8_000);
-    const onData = (chunk: Buffer | string) => {
-      if (output.length < 4_096) output += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-    };
-    child.stdout?.on('data', onData);
-    child.stderr?.on('data', onData);
-    child.once('error', () => finish());
-    child.once('close', () => {
-      if (POSTINSTALL_STUB_RE.test(output)) {
-        finish(new Error(`Installed package "${pkgName}" postinstall script did not run (broken placeholder stub detected).`));
-        return;
-      }
-      finish();
-    });
-  });
-}
-
-export function sanitizeInstallLogLine(line: string, homeDir: string): string {
-  let clean = line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/[\r\0]/g, '').trim();
-  if (!clean) return '';
-  if (homeDir && homeDir.length > 2) {
-    const normalizedHome = homeDir.replace(/\\/g, '/');
-    clean = clean.split(homeDir).join('~').split(normalizedHome).join('~');
-  }
-  clean = clean.replace(/(?:Bearer|token|password|secret|apikey|api_key)[=:\s]+\S+/gi, '[REDACTED]');
-  return clean.length > MAX_LINE_CHARS ? `${clean.slice(0, MAX_LINE_CHARS - 1)}…` : clean;
-}
+export const DEFAULT_NPM_INSTALL_STALL_TIMEOUT_MS = 120_000;
+export const DEFAULT_NPM_INSTALL_TOTAL_TIMEOUT_MS = 14 * 60 * 1_000;
+const CANCEL_EXIT_WAIT_CAP_MS = 3_000;
 
 export interface InstallManagedAgentParams {
   id: string;
@@ -125,6 +67,9 @@ export interface InstallManagedAgentParams {
   forceManagedRuntime?: boolean;
   spawnImpl?: SpawnLike;
   killProcessGroupImpl?: ProcessGroupKiller;
+  stallTimeoutMs?: number;
+  totalTimeoutMs?: number;
+  cancelExitWaitCapMs?: number;
   now?: () => number;
 }
 
@@ -134,25 +79,6 @@ export interface InstallManagedAgentOutcome {
   managedDir: string;
   resolvedBinaryPath: string;
   receipt: ManagedAgentReceipt;
-}
-
-async function swapDirectoryAtomic(stagingDir: string, targetDir: string): Promise<void> {
-  const backupDir = `${targetDir}.backup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const hadExisting = fsSync.existsSync(targetDir);
-  if (hadExisting) {
-    await rename(targetDir, backupDir);
-  }
-  try {
-    await rename(stagingDir, targetDir);
-  } catch (err) {
-    if (hadExisting && fsSync.existsSync(backupDir) && !fsSync.existsSync(targetDir)) {
-      await rename(backupDir, targetDir).catch(() => undefined);
-    }
-    throw err;
-  }
-  if (hadExisting) {
-    await rm(backupDir, { recursive: true, force: true }).catch(() => undefined);
-  }
 }
 
 export async function runManagedNpmInstall(
@@ -228,7 +154,7 @@ export async function runManagedNpmInstall(
       ...(params.fetchImpl !== undefined ? { fetchImpl: params.fetchImpl } : {}),
       ...(params.resolveRegistryUrl !== undefined ? { resolveRegistryUrl: params.resolveRegistryUrl } : {}),
       ...(params.forceManagedRuntime !== undefined ? { forceManagedRuntime: params.forceManagedRuntime } : {}),
-      onLog: (line) => { pushLog(line); emit('bootstrapping_runtime', 18, line); }
+      onLog: (line) => { if (params.signal.aborted) return; pushLog(line); emit('bootstrapping_runtime', 18, line); }
     };
     const runtime = await ensureNpmRuntime(runtimeOpts);
     throwIfAborted();
@@ -252,6 +178,7 @@ export async function runManagedNpmInstall(
     );
     const npmCacheDir = path.join(path.resolve(params.dataDir), 'managed-runtime', 'npm-cache');
     await mkdir(npmCacheDir, { recursive: true });
+    throwIfAborted();
 
     const installArgs = [
       ...runtime.prefixArgs,
@@ -279,9 +206,17 @@ export async function runManagedNpmInstall(
       NO_COLOR: '1'
     };
 
+    const stallTimeoutMs = params.stallTimeoutMs ?? DEFAULT_NPM_INSTALL_STALL_TIMEOUT_MS;
+    const totalTimeoutMs = params.totalTimeoutMs ?? DEFAULT_NPM_INSTALL_TOTAL_TIMEOUT_MS;
+    const cancelWaitCapMs = params.cancelExitWaitCapMs ?? CANCEL_EXIT_WAIT_CAP_MS;
+
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       let progressPct = 35;
+      let terminationReason: Error | undefined;
+      let stallTimer: ReturnType<typeof setTimeout> | undefined;
+      let totalTimer: ReturnType<typeof setTimeout> | undefined;
+      let cancelWaitTimer: ReturnType<typeof setTimeout> | undefined;
       const isWin = platform === 'win32';
       const child = spawnBridgeProcess(
         spawnImpl,
@@ -297,25 +232,65 @@ export async function runManagedNpmInstall(
         platform
       );
 
-      const onAbort = (): void => {
-        killGroup(child.pid);
-        if (!settled) {
-          settled = true;
-          reject(new Error('Operation cancelled by user.'));
-        }
-      };
-
-      if (params.signal.aborted) {
-        onAbort();
-        return;
-      }
-      params.signal.addEventListener('abort', onAbort, { once: true });
-
       const cleanup = (): void => {
         params.signal.removeEventListener('abort', onAbort);
+        if (stallTimer !== undefined) { clearTimeout(stallTimer); stallTimer = undefined; }
+        if (totalTimer !== undefined) { clearTimeout(totalTimer); totalTimer = undefined; }
+        if (cancelWaitTimer !== undefined) { clearTimeout(cancelWaitTimer); cancelWaitTimer = undefined; }
       };
 
+      const finish = (err?: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        err ? reject(err) : resolve();
+      };
+
+      const terminateAndAwaitClose = (reason: Error): void => {
+        if (settled || terminationReason) return;
+        terminationReason = reason;
+        if (stallTimer !== undefined) { clearTimeout(stallTimer); stallTimer = undefined; }
+        if (totalTimer !== undefined) { clearTimeout(totalTimer); totalTimer = undefined; }
+        killGroup(child.pid);
+        if (child.exitCode !== null || child.signalCode !== null) {
+          finish(reason);
+          return;
+        }
+        cancelWaitTimer = setTimeout(() => {
+          killGroup(child.pid);
+          finish(reason);
+        }, cancelWaitCapMs);
+        cancelWaitTimer.unref?.();
+      };
+
+      const resetStallTimer = (): void => {
+        if (stallTimeoutMs <= 0 || settled || terminationReason) return;
+        if (stallTimer !== undefined) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          terminateAndAwaitClose(
+            new Error(`Package installation stalled with no output for ${Math.round(stallTimeoutMs / 1000)}s.`)
+          );
+        }, stallTimeoutMs);
+        stallTimer.unref?.();
+      };
+
+      const onAbort = (): void => {
+        terminateAndAwaitClose(new Error('Operation cancelled by user.'));
+      };
+
+      if (totalTimeoutMs > 0) {
+        totalTimer = setTimeout(() => {
+          terminateAndAwaitClose(
+            new Error(`Package installation timed out after ${Math.round(totalTimeoutMs / 1000)}s.`)
+          );
+        }, totalTimeoutMs);
+        totalTimer.unref?.();
+      }
+      resetStallTimer();
+
       const onChunk = (chunk: Buffer | string): void => {
+        if (settled || terminationReason) return;
+        resetStallTimer();
         const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
         pushLog(text);
         const phase: AcpAgentLifecyclePhase = progressPct < 55 ? 'downloading' : 'installing';
@@ -332,27 +307,30 @@ export async function runManagedNpmInstall(
       child.stdout?.on('data', onChunk);
       child.stderr?.on('data', onChunk);
       child.once('error', (err) => {
-        cleanup();
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
+        finish(terminationReason ?? err);
       });
       child.once('close', (code) => {
-        cleanup();
-        if (settled) return;
-        settled = true;
+        if (terminationReason) {
+          finish(terminationReason);
+          return;
+        }
         if (params.signal.aborted) {
-          reject(new Error('Operation cancelled by user.'));
+          finish(new Error('Operation cancelled by user.'));
           return;
         }
         if (code !== 0) {
           const tailMsg = logTail[logTail.length - 1] ?? `exit code ${code}`;
-          reject(new Error(`Package installation failed (code ${code}): ${tailMsg}`));
+          finish(new Error(`Package installation failed (code ${code}): ${tailMsg}`));
           return;
         }
-        resolve();
+        finish();
       });
+
+      if (params.signal.aborted) {
+        onAbort();
+        return;
+      }
+      params.signal.addEventListener('abort', onAbort, { once: true });
     });
 
     throwIfAborted();
@@ -375,7 +353,8 @@ export async function runManagedNpmInstall(
         execPath: params.execPath ?? process.execPath,
         env: childEnv,
         platform,
-        killGroup
+        killGroup,
+        signal: params.signal
       });
     }
     const installedMeta = readInstalledNpmPackageMeta(stagingDir, source.primaryPackage);
@@ -405,6 +384,7 @@ export async function runManagedNpmInstall(
     }
     throwIfAborted();
     await swapDirectoryAtomic(stagingDir, targetDir);
+    invalidateManagedDirSizeCache(targetDir);
 
     const finalBin =
       resolveManagedBinPath(targetDir, source.binName, platform) ??

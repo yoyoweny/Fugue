@@ -85,9 +85,9 @@ export function UpdatesSection({
         }
       }
     } catch (err) {
-      setLocalChannelOverride(null);
       onError(err instanceof Error ? err.message : String(err));
     } finally {
+      setLocalChannelOverride(null);
       setSwitchingChannel(false);
     }
   };

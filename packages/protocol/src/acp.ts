@@ -374,6 +374,8 @@ export interface AcpAgentDescriptor {
   managedSizeBytes?: number;
   /** Resolved executable path (managed binary first, then external PATH/well-known binary). */
   resolvedBinaryPath?: string;
+  /** Detected external system binary coexisting alongside a Fugue-managed installation. */
+  externalBinaryPath?: string;
   /** Validated existing official CLI config/auth paths that uninstall can optionally purge. */
   removableConfigPaths?: string[];
   /** Live installation/update/uninstall progress snapshot when an operation is active or recently ended. */

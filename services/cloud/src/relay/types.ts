@@ -23,11 +23,15 @@ export interface CloudRelayHubOptions {
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
   maxDevicesPerUser?: number;
+  maxPreHelloPerIp?: number;
+  maxPreHelloGlobal?: number;
+  preHelloTimeoutMs?: number;
   onPushError?: (err: unknown) => void;
 }
 
 export interface CloudRelayStats {
   activeUsers: number;
   connectedDevices: number;
+  pendingPreHello?: number;
   sseSubscribers: number;
 }

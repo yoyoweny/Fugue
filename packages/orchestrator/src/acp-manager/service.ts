@@ -21,8 +21,17 @@ import {
   type RuntimeSettingsStore,
   type StoredAcpAgentConfig
 } from '../runtime-config.js';
-import { runManagedNpmInstall, type InstallManagedAgentOutcome } from './installer.js';
-import { detectAgentInstallState, readManagedAgentReceipt } from './managed-detection.js';
+import {
+  runManagedNpmInstall,
+  sweepOrphanManagedStagingDirs,
+  type InstallManagedAgentOutcome
+} from './installer.js';
+import {
+  detectAgentInstallState,
+  detectAgentInstallStateAsync,
+  readManagedAgentReceipt,
+  type DetectedAgentInstallInfo
+} from './managed-detection.js';
 import {
   resolveManagedAcpLaunch,
   type ManagedAcpLaunchResolution
@@ -41,7 +50,7 @@ export type { ManagedAcpLaunchResolution };
 export interface ManagedAcpLifecycleCallbacks {
   getDescriptor: (id: string) => Promise<AcpAgentDescriptor>;
   listDescriptors: () => Promise<AcpAgentDescriptor[]>;
-  evictAndUnregister: (cfg: StoredAcpAgentConfig) => Promise<void>;
+  unregisterBridge?: (cfg: StoredAcpAgentConfig) => Promise<void>;
   evictRunning: (cfg: StoredAcpAgentConfig) => Promise<void>;
   onInstallCompleteEnable: (id: string, enableOnComplete: boolean) => Promise<AcpAgentDescriptor>;
   onUpdateCompleteRefresh: (id: string, wasEnabled: boolean) => Promise<AcpAgentDescriptor>;
@@ -78,6 +87,7 @@ export class ManagedAcpLifecycleService {
   private readonly activeTasks = new Map<string, ActiveLifecycleTask>();
   private readonly terminalProgress = new Map<string, AcpAgentInstallProgress>();
   private readonly cachedLatestById = new Map<string, string>();
+  private readonly startupSweepPromise: Promise<number>;
 
   constructor(private readonly options: ManagedAcpLifecycleServiceOptions) {
     this.manifestStore = new AcpManifestStore({
@@ -90,6 +100,10 @@ export class ManagedAcpLifecycleService {
       ...(options.resolveRegistryUrl ? { resolveRegistryUrl: options.resolveRegistryUrl } : {}),
       ...(options.now ? { now: options.now } : {})
     });
+    const nowMs = options.now ? options.now() : Date.now();
+    this.startupSweepPromise = sweepOrphanManagedStagingDirs(options.dataDir, { nowMs }).catch(
+      () => 0
+    );
   }
 
   getRegistryMirror(): AcpRegistryMirrorId {
@@ -120,28 +134,28 @@ export class ManagedAcpLifecycleService {
     });
   }
 
-  enrichDescriptor(base: AcpAgentDescriptor): AcpAgentDescriptor {
-    const mirror = this.getRegistryMirror();
-    const manifestEntry = this.manifestStore.getEntry(base.id);
-    const detected = detectAgentInstallState({
-      id: base.id,
-      command: base.command,
+  private buildDetectParams(id: string, command: string, manifestEntry?: AcpRemoteManifestEntry) {
+    return {
+      id,
+      command,
       dataDir: this.options.dataDir,
       ...(manifestEntry ? { manifestEntry } : {}),
       ...(this.options.env ? { env: this.options.env } : {}),
       ...(this.options.homeDir ? { homeDir: this.options.homeDir } : {}),
       ...(this.options.platform ? { platform: this.options.platform } : {})
-    });
+    };
+  }
 
+  private mergeDetectedDescriptor(
+    base: AcpAgentDescriptor,
+    detected: DetectedAgentInstallInfo,
+    mirror: AcpRegistryMirrorId,
+    manifestEntry: AcpRemoteManifestEntry | undefined
+  ): AcpAgentDescriptor {
     const activeTask = this.activeTasks.get(base.id);
     const installState: AcpAgentInstallState = activeTask
-      ? activeTask.operation === 'install'
-        ? 'installing'
-        : activeTask.operation === 'update'
-          ? 'updating'
-          : 'uninstalling'
+      ? activeTask.operation === 'install' ? 'installing' : activeTask.operation === 'update' ? 'updating' : 'uninstalling'
       : detected.installState;
-
     const latestVersion =
       this.cachedLatestById.get(base.id) ??
       (manifestEntry?.installSource.kind === 'npm'
@@ -150,29 +164,36 @@ export class ManagedAcpLifecycleService {
     const updateAvailable =
       detected.installState === 'installed_managed' &&
       isNewerVersion(latestVersion, detected.installedVersion);
-
     const progress = activeTask?.progress ?? this.terminalProgress.get(base.id);
-
     return {
       ...base,
       installState,
       installable: detected.installable,
-      ...(detected.installedVersion !== undefined
-        ? { installedVersion: detected.installedVersion }
-        : {}),
+      ...(detected.installedVersion !== undefined ? { installedVersion: detected.installedVersion } : {}),
       ...(latestVersion !== undefined ? { latestVersion } : {}),
       updateAvailable,
       ...(detected.managedDir !== undefined ? { managedDir: detected.managedDir } : {}),
-      ...(detected.managedSizeBytes !== undefined
-        ? { managedSizeBytes: detected.managedSizeBytes }
-        : {}),
-      ...(detected.resolvedBinaryPath !== undefined
-        ? { resolvedBinaryPath: detected.resolvedBinaryPath }
-        : {}),
+      ...(detected.managedSizeBytes !== undefined ? { managedSizeBytes: detected.managedSizeBytes } : {}),
+      ...(detected.resolvedBinaryPath !== undefined ? { resolvedBinaryPath: detected.resolvedBinaryPath } : {}),
+      ...(detected.externalBinaryPath !== undefined ? { externalBinaryPath: detected.externalBinaryPath } : {}),
       removableConfigPaths: detected.removableConfigPaths,
       ...(progress !== undefined ? { installProgress: progress } : {}),
       registryMirror: mirror
     };
+  }
+
+  enrichDescriptor(base: AcpAgentDescriptor): AcpAgentDescriptor {
+    const mirror = this.getRegistryMirror();
+    const manifestEntry = this.manifestStore.getEntry(base.id);
+    const detected = detectAgentInstallState(this.buildDetectParams(base.id, base.command, manifestEntry));
+    return this.mergeDetectedDescriptor(base, detected, mirror, manifestEntry);
+  }
+
+  async enrichDescriptorAsync(base: AcpAgentDescriptor): Promise<AcpAgentDescriptor> {
+    const mirror = this.getRegistryMirror();
+    const manifestEntry = this.manifestStore.getEntry(base.id);
+    const detected = await detectAgentInstallStateAsync(this.buildDetectParams(base.id, base.command, manifestEntry));
+    return this.mergeDetectedDescriptor(base, detected, mirror, manifestEntry);
   }
 
   cancelAgentTask(rawId: string): { ok: boolean; id: string; cancelled: boolean } {
@@ -217,12 +238,14 @@ export class ManagedAcpLifecycleService {
     };
     this.terminalProgress.delete(id);
     this.activeTasks.set(id, { operation, controller, progress: initial });
-
+    let terminalEmitted = false;
     const forwardProgress = (progress: AcpAgentInstallProgress): void => {
       const current = this.activeTasks.get(id);
-      if (current) current.progress = progress;
-      if (progress.phase === 'failed') this.terminalProgress.set(id, progress);
+      if (terminalEmitted || current?.controller !== controller) return;
+      current.progress = progress;
+      if (progress.phase === 'failed') { terminalEmitted = true; this.terminalProgress.set(id, progress); }
       else if (progress.phase === 'done' || progress.phase === 'cancelled') {
+        terminalEmitted = true;
         this.terminalProgress.delete(id);
       }
       onProgress?.(progress);
@@ -230,50 +253,49 @@ export class ManagedAcpLifecycleService {
     return { controller, forwardProgress };
   }
 
-  private async executeInstallOrUpdate(params: {
+  private async runReservedInstallOrUpdate(params: {
     id: string;
     operation: 'install' | 'update';
-    mirror: AcpRegistryMirrorId;
+    registryMirror?: AcpRegistryMirrorId;
     entry: AcpRemoteManifestEntry;
-    beforeSwap?: () => Promise<void>;
-    onProgress?: (progress: AcpAgentInstallProgress) => void;
+    controller: AbortController;
+    forwardProgress: (p: AcpAgentInstallProgress) => void;
+    beforeSwap: () => Promise<void>;
   }): Promise<InstallManagedAgentOutcome> {
-    const { controller, forwardProgress } = this.beginTask(
-      params.id,
-      params.operation,
-      `${params.operation === 'install' ? 'Starting installation' : 'Starting update'} for ${params.entry.displayName}...`,
-      params.onProgress
-    );
-    try {
-      return await runManagedNpmInstall({
-        id: params.id,
-        operation: params.operation,
-        mirror: params.mirror,
-        dataDir: this.options.dataDir,
-        manifestEntry: params.entry,
-        ...(params.beforeSwap ? { beforeSwap: params.beforeSwap } : {}),
-        onProgress: forwardProgress,
-        signal: controller.signal,
-        ...(this.options.env ? { env: this.options.env } : {}),
-        ...(this.options.homeDir ? { homeDir: this.options.homeDir } : {}),
-        ...(this.options.platform ? { platform: this.options.platform } : {}),
-        ...(this.options.execPath ? { execPath: this.options.execPath } : {}),
-        ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
-        ...(this.options.resolveRegistryUrl
-          ? { resolveRegistryUrl: this.options.resolveRegistryUrl }
-          : {}),
-        ...(this.options.forceManagedRuntime !== undefined
-          ? { forceManagedRuntime: this.options.forceManagedRuntime }
-          : {}),
-        ...(this.options.spawnImpl ? { spawnImpl: this.options.spawnImpl } : {}),
-        ...(this.options.killProcessGroupImpl
-          ? { killProcessGroupImpl: this.options.killProcessGroupImpl }
-          : {}),
-        ...(this.options.now ? { now: this.options.now } : {})
+    const cancelIfAborted = (): void => {
+      if (!params.controller.signal.aborted) return;
+      params.forwardProgress({
+        agentId: params.id, operation: params.operation, phase: 'cancelled', percent: 0,
+        message: 'Cancelled by user.', updatedAt: (this.options.now ?? Date.now)()
       });
-    } finally {
-      this.activeTasks.delete(params.id);
-    }
+      throw new Error('Operation cancelled by user.');
+    };
+    await this.startupSweepPromise;
+    cancelIfAborted();
+    const mirror = params.registryMirror
+      ? await this.setRegistryMirror(params.registryMirror)
+      : this.getRegistryMirror();
+    cancelIfAborted();
+    return runManagedNpmInstall({
+      id: params.id,
+      operation: params.operation,
+      mirror,
+      dataDir: this.options.dataDir,
+      manifestEntry: params.entry,
+      beforeSwap: params.beforeSwap,
+      onProgress: params.forwardProgress,
+      signal: params.controller.signal,
+      ...(this.options.env ? { env: this.options.env } : {}),
+      ...(this.options.homeDir ? { homeDir: this.options.homeDir } : {}),
+      ...(this.options.platform ? { platform: this.options.platform } : {}),
+      ...(this.options.execPath ? { execPath: this.options.execPath } : {}),
+      ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
+      ...(this.options.resolveRegistryUrl ? { resolveRegistryUrl: this.options.resolveRegistryUrl } : {}),
+      ...(this.options.forceManagedRuntime !== undefined ? { forceManagedRuntime: this.options.forceManagedRuntime } : {}),
+      ...(this.options.spawnImpl ? { spawnImpl: this.options.spawnImpl } : {}),
+      ...(this.options.killProcessGroupImpl ? { killProcessGroupImpl: this.options.killProcessGroupImpl } : {}),
+      ...(this.options.now ? { now: this.options.now } : {})
+    });
   }
 
   async installAgent(
@@ -282,69 +304,50 @@ export class ManagedAcpLifecycleService {
   ): Promise<AcpInstallAgentRpcResult> {
     const cfg = this.resolveTargetAgent(params.id);
     this.assertNotBusy(cfg.id);
-    void this.manifestStore.refreshIfNeeded(false);
-
     const entry = this.manifestStore.getEntry(cfg.id);
     if (!entry || !isManifestEntryInstallable(entry)) {
-      throw new OrchestratorValidationError(
-        `ACP agent "${cfg.displayName}" does not support one-click managed installation.`
-      );
+      throw new OrchestratorValidationError(`ACP agent "${cfg.displayName}" does not support one-click managed installation.`);
     }
-    const mirror = params.registryMirror
-      ? await this.setRegistryMirror(params.registryMirror)
-      : this.getRegistryMirror();
-
-    const outcome = await this.executeInstallOrUpdate({
-      id: cfg.id,
-      operation: 'install',
-      mirror,
-      entry,
-      ...(callbacks.onProgress ? { onProgress: callbacks.onProgress } : {})
-    });
+    const { controller, forwardProgress } = this.beginTask(cfg.id, 'install', `Starting installation for ${entry.displayName}...`, callbacks.onProgress);
+    void this.manifestStore.refreshIfNeeded(false);
+    let outcome: InstallManagedAgentOutcome;
+    try {
+      outcome = await this.runReservedInstallOrUpdate({
+        id: cfg.id, operation: 'install', ...(params.registryMirror ? { registryMirror: params.registryMirror } : {}),
+        entry, controller, forwardProgress, beforeSwap: () => callbacks.evictRunning(cfg)
+      });
+    } finally { this.activeTasks.delete(cfg.id); }
     this.terminalProgress.delete(cfg.id);
     const agent = await callbacks.onInstallCompleteEnable(cfg.id, params.enableOnComplete !== false);
     callbacks.onCapabilitiesChanged();
-    return { agent: this.enrichDescriptor(agent), installedVersion: outcome.version };
+    return { agent: await this.enrichDescriptorAsync(agent), installedVersion: outcome.version };
   }
 
-  async updateAgent(
-    params: AcpUpdateAgentRpcParams,
-    callbacks: ManagedAcpLifecycleCallbacks
-  ): Promise<AcpUpdateAgentRpcResult> {
+  async updateAgent(params: AcpUpdateAgentRpcParams, callbacks: ManagedAcpLifecycleCallbacks): Promise<AcpUpdateAgentRpcResult> {
     const cfg = this.resolveTargetAgent(params.id);
     this.assertNotBusy(cfg.id);
     if (!readManagedAgentReceipt(this.options.dataDir, cfg.id)) {
-      throw new OrchestratorValidationError(
-        `ACP agent "${cfg.displayName}" is not managed by Fugue and cannot be updated here.`
-      );
+      throw new OrchestratorValidationError(`ACP agent "${cfg.displayName}" is not managed by Fugue and cannot be updated here.`);
     }
     const entry = this.manifestStore.getEntry(cfg.id);
     if (!entry || !isManifestEntryInstallable(entry)) {
-      throw new OrchestratorValidationError(
-        `ACP agent "${cfg.displayName}" does not support managed updates.`
-      );
+      throw new OrchestratorValidationError(`ACP agent "${cfg.displayName}" does not support managed updates.`);
     }
-    const mirror = params.registryMirror
-      ? await this.setRegistryMirror(params.registryMirror)
-      : this.getRegistryMirror();
     const wasEnabled = cfg.enabled;
-
-    const outcome = await this.executeInstallOrUpdate({
-      id: cfg.id,
-      operation: 'update',
-      mirror,
-      entry,
-      beforeSwap: () => callbacks.evictRunning(cfg),
-      ...(callbacks.onProgress ? { onProgress: callbacks.onProgress } : {})
-    });
+    const { controller, forwardProgress } = this.beginTask(cfg.id, 'update', `Starting update for ${entry.displayName}...`, callbacks.onProgress);
+    let outcome: InstallManagedAgentOutcome;
+    try {
+      outcome = await this.runReservedInstallOrUpdate({
+        id: cfg.id, operation: 'update', ...(params.registryMirror ? { registryMirror: params.registryMirror } : {}),
+        entry, controller, forwardProgress, beforeSwap: () => callbacks.evictRunning(cfg)
+      });
+    } finally { this.activeTasks.delete(cfg.id); }
     this.terminalProgress.delete(cfg.id);
     const agent = await callbacks.onUpdateCompleteRefresh(cfg.id, wasEnabled);
     callbacks.onCapabilitiesChanged();
     return {
-      agent: this.enrichDescriptor(agent),
-      ...(outcome.previousVersion !== undefined
-        ? { previousVersion: outcome.previousVersion }
-        : {}),
+      agent: await this.enrichDescriptorAsync(agent),
+      ...(outcome.previousVersion !== undefined ? { previousVersion: outcome.previousVersion } : {}),
       installedVersion: outcome.version
     };
   }
@@ -361,7 +364,12 @@ export class ManagedAcpLifecycleService {
       );
     }
     const entry = this.manifestStore.getEntry(cfg.id);
-    const { forwardProgress } = this.beginTask(
+    const detected = detectAgentInstallState(this.buildDetectParams(cfg.id, cfg.command, entry));
+    const effectivePurgeOfficialConfig =
+      params.purgeOfficialConfig !== undefined
+        ? params.purgeOfficialConfig
+        : !detected.externalBinaryPath;
+    const { controller, forwardProgress } = this.beginTask(
       cfg.id,
       'uninstall',
       `Uninstalling ${cfg.displayName}...`,
@@ -373,13 +381,15 @@ export class ManagedAcpLifecycleService {
         id: cfg.id,
         dataDir: this.options.dataDir,
         ...(entry ? { manifestEntry: entry } : {}),
-        purgeOfficialConfig: params.purgeOfficialConfig !== false,
-        beforeDelete: () => callbacks.evictAndUnregister(cfg),
+        purgeOfficialConfig: effectivePurgeOfficialConfig,
+        beforeDelete: () => callbacks.evictRunning(cfg),
         clearFugueState: async () => {
+          await callbacks.unregisterBridge?.(cfg);
           await this.options.runtimeSettings.resetStoredAcpAgent(cfg.id);
           callbacks.deleteEngineHandles?.(cfg.engineType);
         },
         onProgress: forwardProgress,
+        signal: controller.signal,
         homeDir: this.options.homeDir ?? os.homedir(),
         platform: this.options.platform ?? process.platform,
         now: this.options.now ?? Date.now
@@ -390,7 +400,7 @@ export class ManagedAcpLifecycleService {
       const updated = await callbacks.getDescriptor(cfg.id);
       return {
         ok: outcome.ok,
-        agent: this.enrichDescriptor(updated),
+        agent: await this.enrichDescriptorAsync(updated),
         removedPaths: outcome.removedPaths,
         freedBytes: outcome.freedBytes
       };
@@ -431,7 +441,7 @@ export class ManagedAcpLifecycleService {
 
     const baseDescriptors = await callbacks.listDescriptors();
     return {
-      agents: baseDescriptors.map((d) => this.enrichDescriptor(d)),
+      agents: await Promise.all(baseDescriptors.map((d) => this.enrichDescriptorAsync(d))),
       checkedAt: (this.options.now ?? Date.now)(),
       registryMirror: mirror
     };

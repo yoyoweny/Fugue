@@ -15,6 +15,69 @@ export interface DeltaOutboxBuffers {
   pendingItemOutbox: Map<string, PendingOutboxItemEntry>;
   pendingEventOutbox: PendingOutboxEventEntry[];
   pendingOutboxEventIds: Set<string>;
+  /** Digest table of single-item 413 oversized entries skipped until local content changes (`P2-1`). */
+  oversizedItemDigests?: Map<string, string>;
+  /** Event IDs of single-event 413 oversized entries skipped from repeated upload retries (`P2-1`). */
+  oversizedEventIds?: Set<string>;
+}
+
+const fallbackOversizedItemsByOutbox = new WeakMap<DeltaOutboxBuffers, Map<string, string>>();
+const fallbackOversizedEventsByOutbox = new WeakMap<DeltaOutboxBuffers, Set<string>>();
+
+function getOversizedItemDigests(outbox: DeltaOutboxBuffers): Map<string, string> {
+  if (outbox.oversizedItemDigests) return outbox.oversizedItemDigests;
+  let map = fallbackOversizedItemsByOutbox.get(outbox);
+  if (!map) {
+    map = new Map<string, string>();
+    fallbackOversizedItemsByOutbox.set(outbox, map);
+  }
+  return map;
+}
+
+function getOversizedEventIds(outbox: DeltaOutboxBuffers): Set<string> {
+  if (outbox.oversizedEventIds) return outbox.oversizedEventIds;
+  let set = fallbackOversizedEventsByOutbox.get(outbox);
+  if (!set) {
+    set = new Set<string>();
+    fallbackOversizedEventsByOutbox.set(outbox, set);
+  }
+  return set;
+}
+
+export function markOversizedItemSkipped(
+  outbox: DeltaOutboxBuffers,
+  composite: string,
+  digest: string
+): void {
+  getOversizedItemDigests(outbox).set(composite, digest);
+}
+
+export function markOversizedEventSkipped(outbox: DeltaOutboxBuffers, eventId: string): void {
+  getOversizedEventIds(outbox).add(eventId);
+}
+
+export function isOversizedItemSkipped(
+  outbox: DeltaOutboxBuffers,
+  composite: string,
+  digest: string
+): boolean {
+  const skipped = getOversizedItemDigests(outbox);
+  const prev = skipped.get(composite);
+  if (prev === undefined) return false;
+  if (prev === digest) return true;
+  skipped.delete(composite);
+  return false;
+}
+
+export function isOversizedEventSkipped(outbox: DeltaOutboxBuffers, eventId: string): boolean {
+  return getOversizedEventIds(outbox).has(eventId);
+}
+
+export function clearOversizedSkipCaches(outbox: DeltaOutboxBuffers): void {
+  outbox.oversizedItemDigests?.clear();
+  outbox.oversizedEventIds?.clear();
+  fallbackOversizedItemsByOutbox.get(outbox)?.clear();
+  fallbackOversizedEventsByOutbox.get(outbox)?.clear();
 }
 
 export interface ScrubDeletedOutboxParams {
@@ -73,6 +136,9 @@ export function stageItemIfChanged(
     if (convId && stateStore.hasDeletedConversationId(convId)) return;
   }
   const digest = deleted ? '__deleted__' : computePayloadDigest(payload);
+  if (!deleted && isOversizedItemSkipped(outbox, composite, digest)) {
+    return;
+  }
   const pending = outbox.pendingItemOutbox.get(composite);
   const ackedDigest = Object.hasOwn(meta.itemDigests, composite) ? meta.itemDigests[composite] : undefined;
   const ackedStamp = Object.hasOwn(meta.itemVersions, composite) ? meta.itemVersions[composite] : undefined;
@@ -124,7 +190,8 @@ export function stageConversationEvent(
   }
   if (
     stateStore.hasAppliedEventId(entry.eventId) ||
-    outbox.pendingOutboxEventIds.has(entry.eventId)
+    outbox.pendingOutboxEventIds.has(entry.eventId) ||
+    isOversizedEventSkipped(outbox, entry.eventId)
   ) {
     return;
   }

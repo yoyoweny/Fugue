@@ -1,18 +1,55 @@
 import * as fsSync from 'node:fs';
 import * as os from 'node:os';
 import path from 'node:path';
-import { discoverAcpBinary } from '@fugue/bridges';
+import { discoverAcpBinary, getAcpPresetSpec } from '@fugue/bridges';
 import type {
   AcpAgentInstallState,
   AcpRegistryMirrorId,
   AcpRemoteManifestEntry
 } from '@fugue/protocol';
-import { computePathSizeBytes, resolveSafeRemovableConfigPaths } from './path-safety.js';
+import {
+  computePathSizeBytesAsync,
+  resolveSafeRemovableConfigPaths
+} from './path-safety.js';
 import { isManifestEntryInstallable } from './registry-manifest.js';
 
 export const MANAGED_AGENTS_DIR_NAME = 'managed-agents';
 export const MANAGED_RECEIPT_FILENAME = '.fugue-managed.json';
 const MAX_RECEIPT_BYTES = 16_384;
+
+const managedDirSizeCache = new Map<string, { receiptUpdatedAt: number; sizeBytes: number }>();
+const inFlightSizeReads = new Map<string, Promise<number>>();
+
+function getCachedManagedDirSize(managedDir: string, receiptUpdatedAt: number): number | undefined {
+  const cached = managedDirSizeCache.get(managedDir);
+  return cached && cached.receiptUpdatedAt === receiptUpdatedAt ? cached.sizeBytes : undefined;
+}
+
+export async function resolveManagedDirSizeBytesAsync(
+  managedDir: string,
+  receiptUpdatedAt: number
+): Promise<number> {
+  const cached = getCachedManagedDirSize(managedDir, receiptUpdatedAt);
+  if (cached !== undefined) return cached;
+  const cacheKey = `${managedDir}::${receiptUpdatedAt}`;
+  let pending = inFlightSizeReads.get(cacheKey);
+  if (!pending) {
+    pending = computePathSizeBytesAsync(managedDir)
+      .then((sizeBytes) => {
+        managedDirSizeCache.set(managedDir, { receiptUpdatedAt, sizeBytes });
+        return sizeBytes;
+      })
+      .finally(() => {
+        inFlightSizeReads.delete(cacheKey);
+      });
+    inFlightSizeReads.set(cacheKey, pending);
+  }
+  return pending;
+}
+
+export function invalidateManagedDirSizeCache(managedDir: string): void {
+  managedDirSizeCache.delete(managedDir);
+}
 
 export interface ManagedAgentReceipt {
   schemaVersion: 1;
@@ -35,6 +72,7 @@ export interface DetectedAgentInstallInfo {
   managedDir?: string;
   managedSizeBytes?: number;
   resolvedBinaryPath?: string;
+  externalBinaryPath?: string;
   resolvedAcpBinaryPath?: string;
   resolvedJsEntrypoint?: string;
   resolvedAcpJsEntrypoint?: string;
@@ -186,9 +224,34 @@ function tryReadExternalPackageVersion(binaryPath: string): string | undefined {
   return undefined;
 }
 
+function detectExternalCoexistingBinary(params: {
+  command: string;
+  managedDir: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir: string;
+  platform: NodeJS.Platform;
+}): string | undefined {
+  const found = discoverAcpBinary(params.command, {
+    ...(params.env !== undefined ? { env: params.env } : {}),
+    homeDir: params.homeDir,
+    platform: params.platform
+  });
+  if (!found) return undefined;
+  const rel = path.relative(path.resolve(params.managedDir), path.resolve(found));
+  if (!rel || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+    return undefined;
+  }
+  return found;
+}
+
+function hasCustomPresetCommandOverride(id: string, command: string): boolean {
+  const preset = getAcpPresetSpec(id);
+  return Boolean(preset && command.trim() !== preset.command);
+}
+
 /**
- * Zero-exec passive detection (< 5 ms, ZERO subprocesses):
- * 1. Checks `<dataDir>/managed-agents/<id>/.fugue-managed.json` + primary binary -> `installed_managed`
+ * Zero-exec passive detection (< 5 ms, ZERO subprocesses, ZERO sync recursive `node_modules` walks):
+ * 1. When NOT overridden with a custom command, checks `<dataDir>/managed-agents/<id>` -> `installed_managed`
  * 2. Else checks PATH & well-known CLI install dirs via pure `fs.stat`/`fs.access` -> `installed_external`
  * 3. Else -> `not_installed`
  */
@@ -213,7 +276,7 @@ export function detectAgentInstallState(params: {
     platform
   });
 
-  if (params.dataDir) {
+  if (params.dataDir && !hasCustomPresetCommandOverride(params.id, params.command)) {
     const receipt = readManagedAgentReceipt(params.dataDir, params.id);
     if (receipt) {
       const managedDir = getManagedAgentDir(params.dataDir, params.id);
@@ -228,13 +291,25 @@ export function detectAgentInstallState(params: {
             ? resolveManagedJsEntrypoint(managedDir, receipt.acpPackage, receipt.acpBinName)
             : undefined;
         const pkgVersion = readInstalledNpmPackageMeta(managedDir, receipt.primaryPackage).version;
+        const cachedSize = getCachedManagedDirSize(managedDir, receipt.updatedAt);
+        if (cachedSize === undefined) {
+          void resolveManagedDirSizeBytesAsync(managedDir, receipt.updatedAt).catch(() => undefined);
+        }
+        const externalBinaryPath = detectExternalCoexistingBinary({
+          command: params.command,
+          managedDir,
+          ...(params.env !== undefined ? { env: params.env } : {}),
+          homeDir,
+          platform
+        });
         return {
           installState: 'installed_managed',
           installable,
           installedVersion: pkgVersion ?? receipt.version,
           managedDir,
-          managedSizeBytes: computePathSizeBytes(managedDir),
+          ...(cachedSize !== undefined ? { managedSizeBytes: cachedSize } : {}),
           resolvedBinaryPath: binPath ?? jsEntry,
+          ...(externalBinaryPath !== undefined ? { externalBinaryPath } : {}),
           ...(acpBinPath ? { resolvedAcpBinaryPath: acpBinPath } : {}),
           ...(jsEntry ? { resolvedJsEntrypoint: jsEntry } : {}),
           ...(acpJsEntry ? { resolvedAcpJsEntrypoint: acpJsEntry } : {}),
@@ -265,4 +340,34 @@ export function detectAgentInstallState(params: {
     installable,
     removableConfigPaths
   };
+}
+
+/**
+ * Async variant that awaits non-blocking disk footprint computation (`computePathSizeBytesAsync`)
+ * without ever stalling the Node event loop on 10,000+ file `node_modules` directories.
+ */
+export async function detectAgentInstallStateAsync(params: {
+  id: string;
+  command: string;
+  dataDir?: string;
+  manifestEntry?: AcpRemoteManifestEntry;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+}): Promise<DetectedAgentInstallInfo> {
+  const detected = detectAgentInstallState(params);
+  if (
+    detected.installState === 'installed_managed' &&
+    detected.managedDir &&
+    detected.managedSizeBytes === undefined &&
+    params.dataDir
+  ) {
+    const receipt = readManagedAgentReceipt(params.dataDir, params.id);
+    const managedSizeBytes = await resolveManagedDirSizeBytesAsync(
+      detected.managedDir,
+      receipt?.updatedAt ?? 0
+    );
+    return { ...detected, managedSizeBytes };
+  }
+  return detected;
 }

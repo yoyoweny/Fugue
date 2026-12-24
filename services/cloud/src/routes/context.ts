@@ -29,6 +29,41 @@ function firstForwardedValue(raw: string | string[] | undefined): string | undef
   return first && first.length > 0 ? first : undefined;
 }
 
+function parseCommaHeaderList(raw: string | string[] | undefined): string[] {
+  const values = Array.isArray(raw) ? raw : raw !== undefined ? [raw] : [];
+  const entries: string[] = [];
+  for (const item of values) {
+    if (typeof item !== 'string') continue;
+    for (const part of item.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed.length > 0) entries.push(trimmed);
+    }
+  }
+  return entries;
+}
+
+function normalizeIpAddress(raw: string | undefined): string {
+  if (!raw) {
+    return 'unknown';
+  }
+  let value = raw.trim();
+  if (!value) {
+    return 'unknown';
+  }
+  if (value.startsWith('[')) {
+    const endBracket = value.indexOf(']');
+    if (endBracket > 1) {
+      value = value.slice(1, endBracket);
+    }
+  } else if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(value)) {
+    value = value.slice(0, value.indexOf(':'));
+  }
+  if (value.toLowerCase().startsWith('::ffff:')) {
+    value = value.slice(7);
+  }
+  return value.toLowerCase();
+}
+
 function parseRfc7239Forwarded(headerValue: string | undefined): {
   proto?: 'http' | 'https';
   host?: string;
@@ -173,6 +208,26 @@ export class CloudRouteContext {
 
   isHttpsRequest(req: IncomingMessage): boolean {
     return this.resolveRequestBaseUrl(req).startsWith('https://');
+  }
+
+  resolveClientIp(req: IncomingMessage): string {
+    if (this.config.trustProxy) {
+      const explicitHeader = this.config.trustedIpHeader?.trim().toLowerCase();
+      if (explicitHeader) {
+        const headerIps = parseCommaHeaderList(req.headers[explicitHeader]);
+        const explicitIp = headerIps[headerIps.length - 1];
+        if (explicitIp) {
+          return normalizeIpAddress(explicitIp);
+        }
+      }
+      const xffChain = parseCommaHeaderList(req.headers['x-forwarded-for']);
+      if (xffChain.length > 0) {
+        const hops = Math.max(1, Math.floor(this.config.trustedProxyHops ?? 1));
+        const idx = Math.max(0, xffChain.length - hops);
+        return normalizeIpAddress(xffChain[idx]);
+      }
+    }
+    return normalizeIpAddress(req.socket.remoteAddress);
   }
 
   applySecurityHeaders(req: IncomingMessage, res: ServerResponse): void {

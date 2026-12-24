@@ -194,13 +194,20 @@ export async function writeConversationArtifactsToDocs(
 
 export async function migrateLegacyStateBlob(
   documentStore: MobileDocumentStore,
-  rawState: string
+  rawState: string,
+  isStale?: () => boolean
 ): Promise<{
   meta: PersistedSyncMetaDoc;
   conversationsDoc: PersistedConversationsIndexDoc;
   secrets: PersistedMobileSecrets;
   deletedIds: string[];
 }> {
+  const assertFresh = (): void => {
+    if (isStale?.()) {
+      throw new Error('Aborted stale legacy state migration');
+    }
+  };
+  assertFresh();
   const parsed = JSON.parse(rawState) as Partial<MobileStoreSnapshot> & {
     outboxItems?: PendingOutboxItemIntent[];
     outboxEvents?: PendingOutboxEventIntent[];
@@ -215,6 +222,7 @@ export async function migrateLegacyStateBlob(
     : [];
 
   for (const session of sessions) {
+    assertFresh();
     if (session?.sessionId) {
       await writeConversationArtifactsToDocs(documentStore, session);
     }
@@ -293,8 +301,11 @@ export async function migrateLegacyStateBlob(
     ...(parsed.e2eePassphrase ? { e2eePassphrase: parsed.e2eePassphrase } : {})
   };
 
+  assertFresh();
   await documentStore.writeJson(DOC_INDEX_META_PATH, meta);
+  assertFresh();
   await documentStore.writeJson(DOC_INDEX_CONVERSATIONS_PATH, conversationsDoc);
+  assertFresh();
   await documentStore.writeJson(DOC_INDEX_DELETED_PATH, {
     deletedConversationIds: deletedIds
   } satisfies PersistedDeletedConversationsDoc);
@@ -311,11 +322,15 @@ export async function readConversationDocBundle(
   activePlan: AgentPlanSnapshot | null;
 }> {
   const [messagesDoc, stateCard, activePlan] = await Promise.all([
-    documentStore.readJson<PersistedConversationMessagesDoc>(
-      conversationMessagesPath(conversationId)
-    ),
-    documentStore.readJson<AnchoredStateCard>(conversationStateCardPath(conversationId)),
-    documentStore.readJson<AgentPlanSnapshot>(conversationPlanPath(conversationId))
+    documentStore
+      .readJson<PersistedConversationMessagesDoc>(conversationMessagesPath(conversationId))
+      .catch(() => null),
+    documentStore
+      .readJson<AnchoredStateCard>(conversationStateCardPath(conversationId))
+      .catch(() => null),
+    documentStore
+      .readJson<AgentPlanSnapshot>(conversationPlanPath(conversationId))
+      .catch(() => null)
   ]);
   return { messagesDoc, stateCard, activePlan };
 }

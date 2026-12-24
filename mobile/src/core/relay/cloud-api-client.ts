@@ -70,7 +70,7 @@ export class CloudApiClient {
       } catch {
         // Ignore secondary text read errors.
       }
-      throw new Error(`Cloud request ${path} failed (${detail})`);
+      throw Object.assign(new Error(`Cloud request ${path} failed (${detail})`), { status: res.status });
     }
     if (res.status === 204) {
       return undefined as T;
@@ -280,26 +280,66 @@ export class CloudApiClient {
   }
 }
 
-function normalizeSemverTuple(raw: string): [number, number, number] {
-  const cleaned = raw.trim().replace(/^v/i, '').split('-')[0] ?? '0.0.0';
-  const parts = cleaned.split('.');
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+function parseSemver(raw: string): ParsedSemver {
+  const noBuild = raw.trim().replace(/^v/i, '').split('+')[0] ?? '0.0.0';
+  const dashIdx = noBuild.indexOf('-');
+  const coreStr = dashIdx >= 0 ? noBuild.slice(0, dashIdx) : noBuild;
+  const preStr = dashIdx >= 0 ? noBuild.slice(dashIdx + 1).trim() : '';
+  const parts = coreStr.split('.');
   const major = Number.parseInt(parts[0] ?? '0', 10);
   const minor = Number.parseInt(parts[1] ?? '0', 10);
   const patch = Number.parseInt(parts[2] ?? '0', 10);
-  return [
-    Number.isFinite(major) ? major : 0,
-    Number.isFinite(minor) ? minor : 0,
-    Number.isFinite(patch) ? patch : 0
-  ];
+  return {
+    major: Number.isFinite(major) ? major : 0,
+    minor: Number.isFinite(minor) ? minor : 0,
+    patch: Number.isFinite(patch) ? patch : 0,
+    prerelease: preStr ? preStr.split('.').filter(Boolean) : []
+  };
 }
 
 export function compareSemverVersions(a: string, b: string): number {
-  const [aMaj, aMin, aPat] = normalizeSemverTuple(a);
-  const [bMaj, bMin, bPat] = normalizeSemverTuple(b);
-  if (aMaj !== bMaj) return aMaj > bMaj ? 1 : -1;
-  if (aMin !== bMin) return aMin > bMin ? 1 : -1;
-  if (aPat !== bPat) return aPat > bPat ? 1 : -1;
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
+  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
+  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
+
+  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
+  if (pa.prerelease.length === 0) return 1;
+  if (pb.prerelease.length === 0) return -1;
+
+  const maxLen = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const idA = pa.prerelease[i];
+    const idB = pb.prerelease[i];
+    if (idA === undefined) return -1;
+    if (idB === undefined) return 1;
+    const aNum = /^\d+$/.test(idA);
+    const bNum = /^\d+$/.test(idB);
+    if (aNum && bNum) {
+      const nA = Number.parseInt(idA, 10);
+      const nB = Number.parseInt(idB, 10);
+      if (nA !== nB) return nA > nB ? 1 : -1;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else if (idA !== idB) {
+      return idA > idB ? 1 : -1;
+    }
+  }
   return 0;
+}
+
+function extractSha256Hex(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const match = raw.match(/\b([0-9a-f]{64})\b/i);
+  return match?.[1]?.toLowerCase();
 }
 
 export async function checkGitHubAndroidRelease(
@@ -328,27 +368,64 @@ export async function checkGitHubAndroidRelease(
       browser_download_url?: string;
       size?: number;
       content_type?: string;
+      digest?: string;
     }>;
   };
 
   const latestRaw = (data.tag_name ?? cleanCurrent).trim().replace(/^v/i, '');
   const hasUpdate = compareSemverVersions(latestRaw, cleanCurrent) > 0;
-  const apkAsset = (data.assets ?? []).find(
+  const assets = data.assets ?? [];
+  const apkAsset = assets.find(
     (asset) =>
-      Boolean(asset.browser_download_url) &&
+      typeof asset.browser_download_url === 'string' &&
+      asset.browser_download_url.startsWith('https://') &&
       ((asset.name ?? '').toLowerCase().endsWith('.apk') ||
         asset.content_type === 'application/vnd.android.package-archive')
   );
+
+  let apkSha256 = extractSha256Hex(apkAsset?.digest);
+  if (!apkSha256 && apkAsset?.name) {
+    const expectedShaName = `${apkAsset.name.toLowerCase()}.sha256`;
+    const isHttpsShaAsset = (asset: (typeof assets)[number]): boolean =>
+      typeof asset.browser_download_url === 'string' &&
+      asset.browser_download_url.startsWith('https://');
+    const shaAsset =
+      assets.find(
+        (asset) => isHttpsShaAsset(asset) && (asset.name ?? '').toLowerCase() === expectedShaName
+      ) ??
+      assets.find(
+        (asset) => isHttpsShaAsset(asset) && (asset.name ?? '').toLowerCase().endsWith('.apk.sha256')
+      );
+    if (shaAsset?.browser_download_url) {
+      try {
+        const shaRes = await fetcher(shaAsset.browser_download_url, { method: 'GET' });
+        if (shaRes.ok) {
+          apkSha256 = extractSha256Hex(await shaRes.text());
+        }
+      } catch {
+        // Companion .sha256 fetch failed; handled fail-closed below.
+      }
+    }
+  }
+
+  const verifiedApkReady = Boolean(apkAsset?.browser_download_url && apkSha256);
+  const rawReleaseUrl = typeof data.html_url === 'string' ? data.html_url.trim() : '';
+  const releaseUrl = /^https:\/\//i.test(rawReleaseUrl)
+    ? rawReleaseUrl
+    : 'https://github.com/yoyoweny/Fugue/releases';
 
   return {
     hasUpdate,
     currentVersion: cleanCurrent,
     latestVersion: latestRaw,
-    ...(apkAsset?.browser_download_url ? { apkDownloadUrl: apkAsset.browser_download_url } : {}),
-    ...(typeof apkAsset?.size === 'number' && Number.isFinite(apkAsset.size)
+    ...(verifiedApkReady && apkAsset?.browser_download_url
+      ? { apkDownloadUrl: apkAsset.browser_download_url }
+      : {}),
+    ...(verifiedApkReady && typeof apkAsset?.size === 'number' && Number.isFinite(apkAsset.size)
       ? { apkSizeBytes: apkAsset.size }
       : {}),
-    releaseUrl: data.html_url || 'https://github.com/yoyoweny/Fugue/releases',
+    ...(verifiedApkReady && apkSha256 ? { apkSha256 } : {}),
+    releaseUrl,
     ...(typeof data.body === 'string' && data.body.trim()
       ? { releaseNotes: data.body.trim() }
       : {})

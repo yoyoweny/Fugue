@@ -32,6 +32,7 @@ export class HostRelayClient {
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private requestCounter = 0;
+  private connectionEpoch = 0;
   private readonly pendingRpcs = new Map<string, PendingRelayRpc>();
   private readonly hostE2eeByDeviceId = new Map<string, boolean>();
   private devices: CloudDeviceSummary[] = [];
@@ -51,10 +52,15 @@ export class HostRelayClient {
   }
 
   connect(serverUrl: string, accessToken?: string): void {
+    this.connectionEpoch += 1;
     this.manualDisconnect = false;
     this.serverUrl = normalizeCloudServerUrl(serverUrl);
     this.accessToken = accessToken;
+    this.reconnectAttempt = 0;
     this.clearReconnectTimer();
+    if (this.pendingRpcs.size > 0) {
+      this.rejectAllPending('Relay connection switched');
+    }
     this.openSocket(false);
   }
 
@@ -83,6 +89,7 @@ export class HostRelayClient {
   }
 
   disconnect(): void {
+    this.connectionEpoch += 1;
     this.manualDisconnect = true;
     this.clearReconnectTimer();
     this.rejectAllPending('Relay connection closed');
@@ -117,14 +124,22 @@ export class HostRelayClient {
   }
 
   private openSocket(isReconnect: boolean): void {
+    this.connectionEpoch += 1;
     if (this.socket) {
+      if (this.pendingRpcs.size > 0) {
+        this.rejectAllPending('Relay connection replaced');
+      }
+      const prev = this.socket;
+      this.socket = null;
+      prev.onopen = null;
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onclose = null;
       try {
-        this.socket.onclose = null;
-        this.socket.close();
+        prev.close();
       } catch {
         // Ignore stale socket cleanup.
       }
-      this.socket = null;
     }
 
     this.setState(isReconnect ? 'reconnecting' : 'connecting');
@@ -160,6 +175,7 @@ export class HostRelayClient {
 
     ws.onclose = (event) => {
       if (this.socket !== ws) return;
+      this.connectionEpoch += 1;
       this.socket = null;
       this.rejectAllPending(event?.reason || 'Relay WebSocket disconnected');
       if (!this.manualDisconnect && (this.options.autoReconnect ?? true)) {
@@ -251,15 +267,24 @@ export class HostRelayClient {
         if (!pending) return;
         this.pendingRpcs.delete(frame.requestId);
         clearTimeout(pending.timer);
-        handleInboundRelayRpcResponse(frame, pending, this.options.getE2eePassphrase, this.options.resolveE2eeKey);
+        const startEpoch = this.connectionEpoch;
+        handleInboundRelayRpcResponse(
+          frame,
+          pending,
+          this.options.getE2eePassphrase,
+          this.options.resolveE2eeKey,
+          () => this.connectionEpoch === startEpoch
+        );
         return;
       }
       case 'relay.event': {
         if (frame.sourceDeviceId === this.options.deviceId) return;
         if (frame.targetDeviceId && frame.targetDeviceId !== this.options.deviceId) return;
+        const startEpoch = this.connectionEpoch;
         handleInboundRelayEvent(frame, this.hostE2eeByDeviceId.get(frame.sourceDeviceId) === true, {
           getPassphrase: this.options.getE2eePassphrase,
           resolveE2eeKey: this.options.resolveE2eeKey,
+          isConnectionActive: () => this.connectionEpoch === startEpoch,
           onRemoteEvent: this.options.onRemoteEvent,
           onEncryptedEventError: this.options.onEncryptedEventError
         });
@@ -284,7 +309,9 @@ export class HostRelayClient {
     params?: unknown,
     timeoutMs?: number
   ): Promise<TResult> {
-    if (!this.socket || this.socket.readyState !== WS_READY_OPEN) {
+    const startEpoch = this.connectionEpoch;
+    const startSocket = this.socket;
+    if (!startSocket || startSocket.readyState !== WS_READY_OPEN) {
       throw new Error('Cannot send remote RPC while relay is offline');
     }
     this.requestCounter += 1;
@@ -304,6 +331,9 @@ export class HostRelayClient {
       shouldEncrypt && passphrase && cachedSalt && this.options.resolveE2eeKey
         ? await this.options.resolveE2eeKey(passphrase, cachedSalt)
         : undefined;
+    if (this.connectionEpoch !== startEpoch || this.socket !== startSocket || this.socket.readyState !== WS_READY_OPEN) {
+      throw new Error('Relay connection switched before RPC dispatch');
+    }
     const encryptedPayload = shouldEncrypt && passphrase
       ? await encryptE2eeEnvelope({ method, params: params ?? {} }, {
           passphrase,
@@ -311,6 +341,9 @@ export class HostRelayClient {
           ...(cachedKey ? { kdfSaltBase64: cachedKey.kdfSaltBase64, cachedKey } : {})
         })
       : undefined;
+    if (this.connectionEpoch !== startEpoch || this.socket !== startSocket || this.socket.readyState !== WS_READY_OPEN) {
+      throw new Error('Relay connection switched before RPC dispatch');
+    }
     const effectiveTimeout = timeoutMs ?? this.options.rpcTimeoutMs ?? 15_000;
 
     return new Promise<TResult>((resolve, reject) => {

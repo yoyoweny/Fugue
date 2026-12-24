@@ -150,6 +150,7 @@ export async function* runKernelTurnLoop(
         model: input.model,
         ...(input.knowledgeAllowedTiers !== undefined ? { knowledgeAllowedTiers: input.knowledgeAllowedTiers } : {}),
         ...(input.disableSharedStateCard ? { disableSharedStateCard: true } : {}),
+        ...(cfg.useIsolatedProjectionCache ? { useIsolatedProjectionCache: true } : {}),
         compactFocus: input.compactFocus,
         signal: input.signal,
         goalAnchor: ledger.goalAnchor,

@@ -218,6 +218,11 @@ export async function switchStoreThreadToHostEngine(
   }
 ): Promise<void> {
   const { deviceId, engineType, modelId, reasoningEffort, acpConfigOptions, mode = 'continue' } = params;
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const isStale = (): boolean =>
+    store.authEpoch !== startEpoch ||
+    (Boolean(startUserId) && store.snapshot.authSession?.user?.userId !== startUserId);
   const cache = store.snapshot.hostWorkspaces[deviceId];
   const projectId = cache?.selectedProjectId ?? cache?.projects[0]?.projectId ?? GENERAL_WORKSPACE_PROJECT_ID;
   const activeStandalone = store.getActiveStandaloneSession();
@@ -246,5 +251,6 @@ export async function switchStoreThreadToHostEngine(
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(acpConfigOptions ? { acpConfigOptions } : {})
   });
+  if (isStale()) return;
   await store.selectRemoteAgent(deviceId, projectId, activeAgentId);
 }

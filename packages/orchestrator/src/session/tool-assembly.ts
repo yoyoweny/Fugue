@@ -182,7 +182,8 @@ export async function buildToolsForAgent(
   const includeRecallTool =
     !isGeneralChat ||
     session.messages.length >= 6 ||
-    session.projectionCache.hasAny(agent.agentId);
+    session.projectionCache.hasAny(agent.agentId) ||
+    session.isolatedProjectionCache?.hasAny(agent.agentId) === true;
   const recallTools: SandboxedTool[] = includeRecallTool
     ? [
         createRecallSessionHistoryTool({

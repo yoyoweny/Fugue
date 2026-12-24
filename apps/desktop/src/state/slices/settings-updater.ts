@@ -1,14 +1,41 @@
 import {
   GITHUB_RELEASES_FALLBACK_URL,
   isNewerSemver,
-  parseUpdaterError
+  parseSemver,
+  parseUpdaterError,
+  type AppUpdateChannel
 } from '../../services/updater-client';
 import type { WorkbenchStoreContext } from './context';
 import type { UpdateCheckSource } from './types';
 
+export function resetUpdateStateForChannelSwitch(
+  ctx: WorkbenchStoreContext,
+  nextChannel?: AppUpdateChannel
+): void {
+  ctx.bumpUpdateChannelEpoch();
+  ctx.setState((prev) => ({
+    ...prev,
+    updateNotice: null,
+    updateState: {
+      ...prev.updateState,
+      ...(nextChannel !== undefined ? { channel: nextChannel } : {}),
+      status: 'idle',
+      latestVersion: undefined,
+      releaseNotes: undefined,
+      pubDate: undefined,
+      downloadProgress: undefined,
+      error: undefined,
+      isReadOnlyVolume: false,
+      manualInstallRequired: false,
+      releaseUrl: undefined,
+      lastCheckedAt: undefined
+    }
+  }));
+}
+
 export async function checkForUpdate(
   ctx: WorkbenchStoreContext,
-  options?: { silent?: boolean; source?: UpdateCheckSource }
+  options?: { silent?: boolean; source?: UpdateCheckSource; force?: boolean }
 ): Promise<void> {
   const source: UpdateCheckSource =
     options?.source ?? (options?.silent === true ? 'auto' : 'settings');
@@ -44,11 +71,13 @@ export async function checkForUpdate(
   if (
     currentStatus === 'checking' ||
     currentStatus === 'downloading' ||
-    currentStatus === 'ready'
+    (!options?.force && currentStatus === 'ready')
   ) {
     return;
   }
 
+  const startChannelEpoch = ctx.getUpdateChannelEpoch();
+  const isStale = () => ctx.isDisposed() || ctx.getUpdateChannelEpoch() !== startChannelEpoch;
   const previousState = ctx.getState().updateState;
   ctx.setState((prev) => ({
     ...prev,
@@ -64,7 +93,7 @@ export async function checkForUpdate(
 
   try {
     const info = await updater.checkForUpdate();
-    if (ctx.isDisposed()) {
+    if (isStale()) {
       return;
     }
 
@@ -74,17 +103,25 @@ export async function checkForUpdate(
       ctx.getState().updateState.currentVersion?.trim() ||
       (await updater.getAppVersion().catch(() => '')).trim()
     );
-    if (ctx.isDisposed()) {
+    if (isStale()) {
       return;
     }
 
     const candidateVersion = info?.version?.trim() ?? '';
+    const effectiveChannel =
+      ctx.getState().updateState.channel ??
+      ctx.getState().generalPreferences.updateChannel ??
+      'stable';
+    const parsedCandidate = parseSemver(candidateVersion);
+    const isPrereleaseOnStable =
+      effectiveChannel === 'stable' &&
+      (parsedCandidate ? parsedCandidate.prerelease.length > 0 : candidateVersion.includes('-'));
     const isStrictlyNewer =
       candidateVersion.length > 0 &&
       (resolvedCurrentVersion.length === 0 ||
         isNewerSemver(candidateVersion, resolvedCurrentVersion));
 
-    if (!info || !isStrictlyNewer) {
+    if (!info || !isStrictlyNewer || isPrereleaseOnStable) {
       const effectiveVersion =
         resolvedCurrentVersion || ctx.getState().updateState.currentVersion;
       ctx.setState((prev) => ({
@@ -157,10 +194,13 @@ export async function checkForUpdate(
     }
 
     if (ctx.getState().updateState.autoDownload || source === 'menu') {
+      if (isStale()) {
+        return;
+      }
       await downloadUpdate(ctx, { silent });
     }
   } catch (err) {
-    if (ctx.isDisposed()) {
+    if (isStale()) {
       return;
     }
     if (silent) {
@@ -223,6 +263,8 @@ export async function downloadUpdate(
     return;
   }
 
+  const startChannelEpoch = ctx.getUpdateChannelEpoch();
+  const isStale = () => ctx.isDisposed() || ctx.getUpdateChannelEpoch() !== startChannelEpoch;
   const previousStatus = currentStatus;
   ctx.setState((prev) => ({
     ...prev,
@@ -238,7 +280,7 @@ export async function downloadUpdate(
 
   try {
     await updater.downloadUpdate((progress) => {
-      if (ctx.isDisposed()) {
+      if (isStale()) {
         return;
       }
       ctx.setState((prev) => {
@@ -255,7 +297,7 @@ export async function downloadUpdate(
       });
     });
 
-    if (ctx.isDisposed()) {
+    if (isStale()) {
       return;
     }
 
@@ -284,7 +326,7 @@ export async function downloadUpdate(
       };
     });
   } catch (err) {
-    if (ctx.isDisposed()) {
+    if (isStale()) {
       return;
     }
     const parsed = parseUpdaterError(err);
@@ -350,5 +392,23 @@ export async function installAndRestartUpdate(ctx: WorkbenchStoreContext): Promi
         ...(parsed.isManualInstallRequired ? { manualInstallRequired: true } : {})
       }
     }));
+    // Fallback check: if update-install recovery restarted the daemon on a new port/token, rebind cleanly.
+    await ctx.verifyOrRebindDaemonConnection().catch(() => undefined);
   }
+}
+
+export function reportAsyncInstallError(ctx: WorkbenchStoreContext, rawMessage: string): void {
+  if (ctx.isDisposed()) return;
+  const parsed = parseUpdaterError(new Error(rawMessage));
+  ctx.setState((prev) => ({
+    ...prev,
+    updateState: {
+      ...prev.updateState,
+      supported: true,
+      status: 'error',
+      error: parsed.message,
+      isReadOnlyVolume: parsed.isReadOnlyVolume,
+      ...(parsed.isManualInstallRequired ? { manualInstallRequired: true } : {})
+    }
+  }));
 }

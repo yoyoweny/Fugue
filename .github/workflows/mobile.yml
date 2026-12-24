@@ -86,6 +86,8 @@ jobs:
   build-android-apk:
     name: Build Installable Android APK
     needs: verify-mobile
+    permissions:
+      contents: write
     if: >-
       startsWith(github.ref, 'refs/tags/v') ||
       (github.event_name == 'workflow_dispatch' && inputs.build_android_apk != false)
@@ -126,12 +128,56 @@ jobs:
         working-directory: mobile
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
+      - name: Prepare Android release signing keystore
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.FUGUE_ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.FUGUE_ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.FUGUE_ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.FUGUE_ANDROID_KEY_PASSWORD }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
+          HAS_ANY="false"
+          HAS_ALL="true"
+          for val in "$KEYSTORE_BASE64" "$STORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD"; do
+            if [[ -n "$val" ]]; then
+              HAS_ANY="true"
+            else
+              HAS_ALL="false"
+            fi
+          done
+          if [[ "$IS_TAG_RELEASE" == "true" ]]; then
+            echo "FUGUE_REQUIRE_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+            if [[ "$HAS_ALL" != "true" ]]; then
+              echo "::error::Release tag build requires FUGUE_ANDROID_KEYSTORE_BASE64, FUGUE_ANDROID_STORE_PASSWORD, FUGUE_ANDROID_KEY_ALIAS, and FUGUE_ANDROID_KEY_PASSWORD Secrets." >&2
+              exit 1
+            fi
+          elif [[ "$HAS_ANY" == "true" && "$HAS_ALL" != "true" ]]; then
+            echo "::error::Incomplete FUGUE_ANDROID_* signing secrets detected; provide all four or none." >&2
+            exit 1
+          fi
+          if [[ "$HAS_ALL" == "true" ]]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/fugue-release.keystore"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+            echo "FUGUE_ANDROID_STORE_FILE=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
+          fi
+
       - name: Expo native Android prebuild
         working-directory: mobile
+        env:
+          FUGUE_ANDROID_STORE_PASSWORD: ${{ secrets.FUGUE_ANDROID_STORE_PASSWORD }}
+          FUGUE_ANDROID_KEY_ALIAS: ${{ secrets.FUGUE_ANDROID_KEY_ALIAS }}
+          FUGUE_ANDROID_KEY_PASSWORD: ${{ secrets.FUGUE_ANDROID_KEY_PASSWORD }}
         run: npx expo prebuild --platform android --non-interactive
 
       - name: Assemble Android Release APK via Gradle
         working-directory: mobile/android
+        env:
+          FUGUE_ANDROID_STORE_PASSWORD: ${{ secrets.FUGUE_ANDROID_STORE_PASSWORD }}
+          FUGUE_ANDROID_KEY_ALIAS: ${{ secrets.FUGUE_ANDROID_KEY_ALIAS }}
+          FUGUE_ANDROID_KEY_PASSWORD: ${{ secrets.FUGUE_ANDROID_KEY_PASSWORD }}
         run: |
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
           if [[ -f gradle.properties ]]; then
@@ -142,26 +188,67 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
 
-      - name: Collect APK artifact
+      - name: Collect & verify signed APK + SHA-256
         run: |
+          set -euo pipefail
           mkdir -p /tmp/fugue-go-apk
           shopt -s nullglob
           APKS=(mobile/android/app/build/outputs/apk/release/*.apk)
+          shopt -u nullglob
           if [[ "${#APKS[@]}" -eq 0 ]]; then
             echo "No release APK found under mobile/android/app/build/outputs/apk/release/" >&2
             exit 1
           fi
           APP_VER="$(node -p "require('./mobile/package.json').version")"
-          cp "${APKS[0]}" "/tmp/fugue-go-apk/Fugue-Go-v${APP_VER}-android.apk"
+          APK_OUT="/tmp/fugue-go-apk/Fugue-Go-v${APP_VER}-android.apk"
+          cp "${APKS[0]}" "$APK_OUT"
+          if [[ "${FUGUE_REQUIRE_RELEASE_SIGNING:-}" == "true" ]]; then
+            APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner -type f | sort -V | tail -n 1 || true)"
+            if [[ -z "$APKSIGNER" ]]; then
+              echo "::error::apksigner not found under ${ANDROID_HOME}/build-tools; cannot verify release APK signature." >&2
+              exit 1
+            fi
+            CERTS_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_OUT")"
+            printf '%s\n' "$CERTS_OUT"
+            if grep -qi 'CN=Android Debug' <<<"$CERTS_OUT"; then
+              echo "::error::Release APK appears signed with Android Debug certificate! Aborting publish." >&2
+              exit 1
+            fi
+          fi
+          (cd /tmp/fugue-go-apk && sha256sum "Fugue-Go-v${APP_VER}-android.apk" > "Fugue-Go-v${APP_VER}-android.apk.sha256")
           ls -lh /tmp/fugue-go-apk/
+          cat "/tmp/fugue-go-apk/Fugue-Go-v${APP_VER}-android.apk.sha256"
 
-      - name: Upload Android APK artifact
+      - name: Upload Android APK & SHA-256 artifact
         uses: actions/upload-artifact@v4
         with:
           name: fugue-go-android-apk
-          path: /tmp/fugue-go-apk/*.apk
+          path: /tmp/fugue-go-apk/*
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish signed APK & SHA-256 to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            EXTRA_FLAGS=()
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              EXTRA_FLAGS+=("--prerelease")
+            fi
+            gh release create "$RELEASE_TAG" --title "Fugue ${RELEASE_TAG}" --generate-notes "${EXTRA_FLAGS[@]}" || gh release view "$RELEASE_TAG" >/dev/null
+          fi
+          gh release upload "$RELEASE_TAG" /tmp/fugue-go-apk/*.apk.sha256 --clobber
+          gh release upload "$RELEASE_TAG" /tmp/fugue-go-apk/*.apk --clobber
+
+      - name: Clean up release keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/fugue-release.keystore"
 
   ios-preflight-and-testflight:
     name: iOS Prebuild Preflight & Optional EAS TestFlight

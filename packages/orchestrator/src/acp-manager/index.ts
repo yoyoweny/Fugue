@@ -1,13 +1,18 @@
 export {
+  DEFAULT_ORPHAN_SWEEP_MIN_AGE_MS,
   runManagedNpmInstall,
   sanitizeInstallLogLine,
+  sweepOrphanManagedStagingDirs,
+  verifyRealManagedBinaryNotStub,
   type InstallManagedAgentOutcome,
   type InstallManagedAgentParams
 } from './installer.js';
 export {
   detectAgentInstallState,
+  detectAgentInstallStateAsync,
   getManagedAgentDir,
   getManagedAgentsRootDir,
+  invalidateManagedDirSizeCache,
   MANAGED_AGENTS_DIR_NAME,
   MANAGED_RECEIPT_FILENAME,
   readInstalledNpmPackageMeta,
@@ -20,8 +25,10 @@ export {
 export {
   ALLOWED_OFFICIAL_CONFIG_PATHS,
   computePathSizeBytes,
+  computePathSizeBytesAsync,
   isSafeRemovableHomeDescendant,
   removeSafeOfficialConfigPaths,
+  removeSafeOfficialConfigPathsAsync,
   resolveSafeRemovableConfigPaths,
   selectPlatformOfficialConfigRelPaths,
   validateOfficialConfigRelPath
@@ -42,6 +49,7 @@ export {
   ensurePortableNodeShimDir,
   ensurePortableNpmShim,
   extractTarGzSafe,
+  extractTarGzSafeAsync,
   MANAGED_RUNTIME_DIR_NAME,
   prependPathEnv,
   verifyTarballIntegrity,

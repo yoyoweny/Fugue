@@ -32,15 +32,24 @@ function replaceOrMergeAgent(
     : [...list, updated];
 }
 
+function commitAgents(
+  ctx: WorkbenchStoreContext,
+  updater: (prevAgents: AcpAgentDescriptor[]) => AcpAgentDescriptor[]
+): void {
+  ctx.setState((prev) => {
+    const nextAgents = updater(prev.acpAgents);
+    return { ...prev, acpAgents: nextAgents, acpHealthById: deriveAcpHealthMap(nextAgents) };
+  });
+}
+
 function deriveStateFromProgress(
   prevState: AcpAgentInstallState | undefined,
   progress: AcpAgentInstallProgress
 ): AcpAgentInstallState | undefined {
-  if (
-    progress.phase === 'done' ||
-    progress.phase === 'cancelled' ||
-    progress.phase === 'failed'
-  ) {
+  if (progress.phase === 'done') {
+    return progress.operation === 'uninstall' ? 'not_installed' : 'installed_managed';
+  }
+  if (progress.phase === 'cancelled' || progress.phase === 'failed') {
     if (prevState === 'installing') return 'not_installed';
     if (prevState === 'updating' || prevState === 'uninstalling') return 'installed_managed';
     return prevState;
@@ -81,8 +90,9 @@ export function applyAcpLifecycleProgressEvent(
     };
   });
 
-  if (progress.phase === 'done' || progress.phase === 'cancelled') {
-    scheduleConvergentAcpRefresh(ctx);
+  if (progress.phase === 'done' || progress.phase === 'cancelled' || progress.phase === 'failed') {
+    ctx.bumpAcpMutationEpoch();
+    if (progress.phase !== 'failed') scheduleConvergentAcpRefresh(ctx);
   }
 }
 
@@ -126,52 +136,29 @@ export async function installAcpAgent(
     try {
       const res = await client.installAcpAgent(params);
       if (ctx.isDisposed() || ctx.getClient() !== client) return res;
-      if (ctx.getAcpMutationEpoch() !== myEpoch) {
-        scheduleConvergentAcpRefresh(ctx);
-      }
-      ctx.setState((prev) => {
-        const nextAgents = replaceOrMergeAgent(prev.acpAgents, res.agent);
-        return {
-          ...prev,
-          acpAgents: nextAgents,
-          acpHealthById: deriveAcpHealthMap(nextAgents)
-        };
-      });
+      const hadConcurrentMutation = ctx.getAcpMutationEpoch() !== myEpoch;
+      ctx.bumpAcpMutationEpoch();
+      commitAgents(ctx, (prevAgents) => replaceOrMergeAgent(prevAgents, res.agent));
+      if (hadConcurrentMutation) scheduleConvergentAcpRefresh(ctx);
       return res;
     } catch (err) {
       if (ctx.isDisposed() || ctx.getClient() !== client) throw err;
+      ctx.bumpAcpMutationEpoch();
       const errMsg = err instanceof Error ? err.message : String(err);
       const isCancelled = /cancel/i.test(errMsg);
-      ctx.setState((prev) => {
-        const nextAgents = prev.acpAgents.map((agent) => {
+      commitAgents(ctx, (prevAgents) =>
+        prevAgents.map((agent) => {
           if (!matchesAcpAgent(agent, params.id)) return agent;
-          const next: AcpAgentDescriptor = {
-            ...agent,
-            installState: 'not_installed'
-          };
-          if (isCancelled) {
-            delete next.installProgress;
-          } else {
+          const next: AcpAgentDescriptor = { ...agent, installState: 'not_installed' };
+          if (isCancelled) delete next.installProgress;
+          else {
             next.installProgress = agent.installProgress?.phase === 'failed'
               ? agent.installProgress
-              : {
-                  agentId: agent.id,
-                  operation: 'install',
-                  phase: 'failed',
-                  percent: 0,
-                  error: errMsg,
-                  logTail: agent.installProgress?.logTail,
-                  updatedAt: Date.now()
-                };
+              : { agentId: agent.id, operation: 'install', phase: 'failed', percent: 0, error: errMsg, logTail: agent.installProgress?.logTail, updatedAt: Date.now() };
           }
           return next;
-        });
-        return {
-          ...prev,
-          acpAgents: nextAgents,
-          acpHealthById: deriveAcpHealthMap(nextAgents)
-        };
-      });
+        })
+      );
       throw err;
     }
   }
@@ -248,39 +235,27 @@ export async function updateAcpAgent(
     try {
       const res = await client.updateAcpAgent(params);
       if (ctx.isDisposed() || ctx.getClient() !== client) return res;
-      ctx.setState((prev) => {
-        const nextAgents = replaceOrMergeAgent(prev.acpAgents, res.agent);
-        return {
-          ...prev,
-          acpAgents: nextAgents,
-          acpHealthById: deriveAcpHealthMap(nextAgents)
-        };
-      });
+      ctx.bumpAcpMutationEpoch();
+      commitAgents(ctx, (prevAgents) => replaceOrMergeAgent(prevAgents, res.agent));
       return res;
     } catch (err) {
       if (ctx.isDisposed() || ctx.getClient() !== client) throw err;
+      ctx.bumpAcpMutationEpoch();
       const errMsg = err instanceof Error ? err.message : String(err);
-      ctx.setState((prev) => ({
-        ...prev,
-        acpAgents: prev.acpAgents.map((agent) => {
+      const isCancelled = /cancel/i.test(errMsg);
+      commitAgents(ctx, (prevAgents) =>
+        prevAgents.map((agent) => {
           if (!matchesAcpAgent(agent, params.id)) return agent;
-          return {
-            ...agent,
-            installState: 'installed_managed',
-            installProgress: agent.installProgress?.phase === 'failed'
+          const next: AcpAgentDescriptor = { ...agent, installState: 'installed_managed' };
+          if (isCancelled) delete next.installProgress;
+          else {
+            next.installProgress = agent.installProgress?.phase === 'failed'
               ? agent.installProgress
-              : {
-                  agentId: agent.id,
-                  operation: 'update',
-                  phase: 'failed',
-                  percent: 0,
-                  error: errMsg,
-                  logTail: agent.installProgress?.logTail,
-                  updatedAt: Date.now()
-                }
-          };
+              : { agentId: agent.id, operation: 'update', phase: 'failed', percent: 0, error: errMsg, logTail: agent.installProgress?.logTail, updatedAt: Date.now() };
+          }
+          return next;
         })
-      }));
+      );
       throw err;
     }
   }
@@ -339,20 +314,32 @@ export async function uninstallAcpAgent(
     try {
       const res = await client.uninstallAcpAgent({
         id: params.id,
-        purgeOfficialConfig: params.purgeOfficialConfig !== false
+        ...(params.purgeOfficialConfig !== undefined
+          ? { purgeOfficialConfig: params.purgeOfficialConfig }
+          : {})
       });
       if (ctx.isDisposed() || ctx.getClient() !== client) return res;
-      ctx.setState((prev) => {
-        const nextAgents = replaceOrMergeAgent(prev.acpAgents, res.agent);
-        return {
-          ...prev,
-          acpAgents: nextAgents,
-          acpHealthById: deriveAcpHealthMap(nextAgents)
-        };
-      });
+      ctx.bumpAcpMutationEpoch();
+      commitAgents(ctx, (prevAgents) => replaceOrMergeAgent(prevAgents, res.agent));
       return res;
     } catch (err) {
       if (ctx.isDisposed() || ctx.getClient() !== client) throw err;
+      ctx.bumpAcpMutationEpoch();
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isCancelled = /cancel/i.test(errMsg);
+      commitAgents(ctx, (prevAgents) =>
+        prevAgents.map((agent) => {
+          if (!matchesAcpAgent(agent, params.id)) return agent;
+          const next: AcpAgentDescriptor = { ...agent, installState: 'installed_managed' };
+          if (isCancelled) delete next.installProgress;
+          else {
+            next.installProgress = agent.installProgress?.phase === 'failed'
+              ? agent.installProgress
+              : { agentId: agent.id, operation: 'uninstall', phase: 'failed', percent: 0, error: errMsg, logTail: agent.installProgress?.logTail, updatedAt: Date.now() };
+          }
+          return next;
+        })
+      );
       scheduleConvergentAcpRefresh(ctx);
       throw err;
     }

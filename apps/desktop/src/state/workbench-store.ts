@@ -47,6 +47,7 @@ export {
   type RemoteExecutionTarget,
   type RevertDiffHunkInput,
   type SendPromptOptions,
+  type SystemAlertItem,
   type UpdateAgentConfigPatch,
   type UpdateCheckSource,
   type WorkbenchState,

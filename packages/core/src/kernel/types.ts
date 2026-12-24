@@ -132,6 +132,8 @@ export interface AgentRunInput {
   tokenEstimator?: DynamicTokenEstimator;
   /** Optional per-session window-scoped projection cache for lossless multi-model switching. */
   projectionCache?: SessionProjectionCache;
+  /** Optional isolated single-engine projection cache used when `disableSharedStateCard` is true. */
+  isolatedProjectionCache?: SessionProjectionCache;
   /** When true (`shareCrossEngineMemory: false`), skips loading the shared cross-engine AnchoredStateCard and GoalAnchor. */
   disableSharedStateCard?: boolean;
   /** Optional global turn floor (`max(turnIndex)` across persisted history) preventing turnIndex collisions when prior foreign turns are filtered. */
@@ -167,7 +169,9 @@ export interface CompactSessionInput {
   tokenEstimator?: DynamicTokenEstimator;
   /** Optional per-session projection cache updated when manual compaction succeeds. */
   projectionCache?: SessionProjectionCache;
-  /** When true (`shareCrossEngineMemory: false`), skips loading/writing shared cross-engine anchors & projection cache. */
+  /** Optional isolated single-engine projection cache used when `disableSharedStateCard` is true. */
+  isolatedProjectionCache?: SessionProjectionCache;
+  /** When true (`shareCrossEngineMemory: false`), skips loading/writing shared cross-engine anchors & shared projection cache. */
   disableSharedStateCard?: boolean;
   seq?: number;
   signal?: AbortSignal;

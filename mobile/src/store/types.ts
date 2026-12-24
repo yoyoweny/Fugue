@@ -253,6 +253,15 @@ export interface MobileStoreSnapshot {
   lastBannerError?: string;
 }
 
+export interface UnlockCredentialOverride {
+  passphrase: string;
+  kdfSaltBase64?: string;
+  keyFingerprint?: string;
+  allowCache?: () => boolean;
+  tempCache?: Map<string, DerivedE2eeKeyMaterial>;
+  isUnlockActive?: () => boolean;
+}
+
 export interface MobileStoreOptions {
   deviceId?: string;
   deviceName?: string;
@@ -346,7 +355,9 @@ export interface MobileStoreInternals {
   readonly syncedLocalMessageIds: Set<string>;
   readonly deletedConversationIds: Set<string>;
   readonly dirtyConversationIds: Set<string>;
+  readonly conversationVersions: Map<string, number>;
   persistChain: Promise<void>;
+  hydrationInFlight: Promise<void> | null;
   deltaPushInFlight: Promise<void> | null;
 
   computeOutboxCount(): number;
@@ -398,6 +409,6 @@ export interface MobileStoreInternals {
   getOrDeriveKeyMaterial(passphrase: string, kdfSaltBase64?: string): Promise<DerivedE2eeKeyMaterial>;
   pushOutboxDeltas(): Promise<void>;
   pullRemoteDeltas(): Promise<{ latestSeq: number; appliedItems: number; appliedEvents: number; canonicalSaltBase64?: string; canonicalFingerprint?: string }>;
-  syncAllDomains(initialSaltBase64?: string, initialFingerprint?: string): Promise<CloudSyncDomain[]>;
+  syncAllDomains(initialSaltBase64?: string, initialFingerprint?: string, unlockOverride?: UnlockCredentialOverride): Promise<CloudSyncDomain[]>;
   flushAndPullDeltasBestEffort(): Promise<void>;
 }

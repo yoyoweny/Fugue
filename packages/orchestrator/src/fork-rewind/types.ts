@@ -16,6 +16,7 @@ export interface RewindableSessionView {
   lastEngineType?: AgentEngineType;
   readonly inbox: CanonicalMessage[];
   readonly projectionCache: SessionProjectionCache;
+  readonly isolatedProjectionCache?: SessionProjectionCache;
   pendingSteeringFollowup?: boolean;
   pendingSteeringOptions?: unknown;
   readonly activeRun?: unknown;

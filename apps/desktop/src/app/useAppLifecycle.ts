@@ -3,6 +3,7 @@ import type { UpdateChannel } from '@fugue/protocol';
 import type { SettingsSection } from '../components/SettingsDialog';
 import { resolveEffectiveLocale, type EffectiveLocale } from '../i18n';
 import { browserHideAll, listenBrowserAgentOpened } from '../services/native-workbench-client';
+import type { DesktopVaultRecoveryNotice } from '../services/desktop-bridge';
 import {
   getDataDirPath,
   getDesktopUpdateChannel,
@@ -56,6 +57,9 @@ export function useAppLifecycle({
 }: UseAppLifecycleParams) {
   const [dataDirPath, setDataDirPath] = useState<string | null>(null);
   const [updateChannel, setUpdateChannel] = useState<UpdateChannel>('stable');
+  const channelSwitchSeqRef = useRef(0);
+  const channelPersistChainRef = useRef<Promise<void>>(Promise.resolve());
+  const desktopChannelRef = useRef<UpdateChannel | null>(null);
 
   // Bootstrap and dispose WorkbenchStore once
   useEffect(() => {
@@ -75,19 +79,86 @@ export function useAppLifecycle({
       .catch(() => undefined);
     void getDesktopUpdateChannel()
       .then((ch) => {
-        if (!cancelled) setUpdateChannel(ch);
+        if (!cancelled && channelSwitchSeqRef.current === 0 && desktopChannelRef.current === null) {
+          desktopChannelRef.current = ch;
+          setUpdateChannel(ch);
+        }
       })
       .catch(() => undefined);
+    const bridge = typeof window !== 'undefined' ? window.fugueDesktop : undefined;
+    const applyVaultNotice = (notice: DesktopVaultRecoveryNotice) => {
+      store.upsertSystemAlert({
+        id: 'vault-recovery',
+        kind: 'vault-recovery',
+        noticeKind: notice.kind,
+        backupFiles: notice.backupFiles,
+        createdAt: notice.detectedAt
+      });
+    };
+    void bridge?.getVaultRecoveryNotice?.()
+      .then((notice) => {
+        if (!cancelled && notice) applyVaultNotice(notice);
+      })
+      .catch(() => undefined);
+    const unlistenVaultNotice = bridge?.onVaultRecoveryNotice?.((notice) => {
+      if (!cancelled && notice) applyVaultNotice(notice);
+    });
+    const unlistenDaemonConnection = bridge?.onDaemonConnectionChanged?.((conn) => {
+      if (!cancelled && conn?.baseUrl && conn?.daemonToken) {
+        void store.rebindDaemonConnection(conn);
+      }
+    });
+    const unlistenRecoveryFailed = bridge?.onDaemonRecoveryFailed?.((payload) => {
+      if (!cancelled && payload?.message) {
+        store.upsertSystemAlert({
+          id: 'daemon-recovery',
+          kind: 'daemon-recovery',
+          detail: payload.message,
+          createdAt: Date.now()
+        });
+      }
+    });
+    const unlistenInstallFailed = bridge?.onUpdaterInstallFailed?.((payload) => {
+      if (!cancelled && payload?.message) {
+        store.reportAsyncInstallError(payload.message);
+      }
+    });
+    return () => {
+      cancelled = true;
+      unlistenVaultNotice?.();
+      unlistenDaemonConnection?.();
+      unlistenRecoveryFailed?.();
+      unlistenInstallFailed?.();
+    };
+  }, [store]);
+
+  useEffect(() => {
+    if (
+      channelSwitchSeqRef.current !== 0 ||
+      (prefUpdateChannel !== 'stable' && prefUpdateChannel !== 'beta')
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setUpdateChannel(prefUpdateChannel);
+    void (async () => {
+      const mainChannel =
+        desktopChannelRef.current ?? (await getDesktopUpdateChannel().catch(() => null));
+      if (cancelled || channelSwitchSeqRef.current !== 0 || mainChannel === null) return;
+      desktopChannelRef.current = mainChannel;
+      if (mainChannel === prefUpdateChannel) return;
+      store.resetUpdateStateForChannelSwitch(prefUpdateChannel);
+      const applied = await setDesktopUpdateChannel(prefUpdateChannel).catch(() => mainChannel);
+      desktopChannelRef.current = applied;
+      if (!cancelled && channelSwitchSeqRef.current === 0) {
+        setUpdateChannel(applied);
+        if (applied !== prefUpdateChannel) store.resetUpdateStateForChannelSwitch(applied);
+      }
+    })();
     return () => {
       cancelled = true;
     };
-  }, []);
-
-  useEffect(() => {
-    if (prefUpdateChannel === 'stable' || prefUpdateChannel === 'beta') {
-      setUpdateChannel(prefUpdateChannel);
-    }
-  }, [prefUpdateChannel]);
+  }, [prefUpdateChannel, store]);
 
   // Listen for autonomous browser agent open events
   useEffect(() => {
@@ -253,9 +324,21 @@ export function useAppLifecycle({
 
   const handleChangeUpdateChannel = useCallback(
     async (channel: UpdateChannel) => {
+      const seq = ++channelSwitchSeqRef.current;
+      store.resetUpdateStateForChannelSwitch(channel);
       const applied = await setDesktopUpdateChannel(channel);
+      desktopChannelRef.current = applied;
+      if (channelSwitchSeqRef.current !== seq) {
+        return;
+      }
+      if (applied !== channel) store.resetUpdateStateForChannelSwitch(applied);
       setUpdateChannel(applied);
-      void store.updateGeneralPreferences({ updateChannel: applied }).catch(() => undefined);
+      channelPersistChainRef.current = channelPersistChainRef.current
+        .then(async () => {
+          if (channelSwitchSeqRef.current !== seq) return;
+          await store.updateGeneralPreferences({ updateChannel: applied });
+        })
+        .catch(() => undefined);
     },
     [store]
   );

@@ -8,6 +8,12 @@ export const DEFAULT_ACP_POOL_IDLE_TTL_MS = 12 * 60 * 1_000;
 export const DEFAULT_ACP_CANCEL_GRACE_MS = 2_000;
 const DEFAULT_ACP_POOL_SWEEP_MS = 60_000;
 const EVICT_EXIT_WAIT_CAP_MS = 2_000;
+const MAX_TRACKED_EPOCHS = 2_048;
+
+interface TrackedEpochEntry {
+  epoch: number;
+  updatedAt: number;
+}
 
 export interface PooledAcpProcessEntry {
   readonly key: string;
@@ -39,6 +45,7 @@ export interface AcpProcessPoolOptions {
   maxWarmProcesses?: number;
   getMaxWarmProcesses?: () => number;
   idleTtlMs?: number;
+  epochTtlMs?: number;
   cancelGraceMs?: number;
   sweepIntervalMs?: number;
   onEntryRemoved?: (info: AcpPoolEntryRemovedInfo) => void;
@@ -98,15 +105,16 @@ export class AcpProcessPool {
   private readonly entries = new Map<string, PooledAcpProcessEntry>();
   private readonly getMaxWarmFn: () => number;
   private readonly idleTtlMs: number;
+  private readonly epochTtlMs: number;
   private readonly cancelGraceMsValue: number;
   private readonly nowFn: () => number;
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
   private disposed = false;
   private disposePromise: Promise<void> | undefined;
   private poolEpoch = 0;
-  private readonly agentEpochs = new Map<string, number>();
+  private readonly agentEpochs = new Map<string, TrackedEpochEntry>();
   private readonly engineEpochs = new Map<ExternalBridgeEngineType, number>();
-  private readonly keyEpochs = new Map<string, number>();
+  private readonly keyEpochs = new Map<string, TrackedEpochEntry>();
   private readonly entryRemovedListeners = new Set<(info: AcpPoolEntryRemovedInfo) => void>();
 
   constructor(options: AcpProcessPoolOptions = {}) {
@@ -114,6 +122,8 @@ export class AcpProcessPool {
     this.nowFn = options.now ?? Date.now;
     const rawTtl = options.idleTtlMs ?? DEFAULT_ACP_POOL_IDLE_TTL_MS;
     this.idleTtlMs = Number.isFinite(rawTtl) && rawTtl > 0 ? Math.floor(rawTtl) : DEFAULT_ACP_POOL_IDLE_TTL_MS;
+    const rawEpochTtl = options.epochTtlMs ?? this.idleTtlMs * 2;
+    this.epochTtlMs = Number.isFinite(rawEpochTtl) && rawEpochTtl > 0 ? Math.floor(rawEpochTtl) : this.idleTtlMs * 2;
     const rawCancel = options.cancelGraceMs ?? DEFAULT_ACP_CANCEL_GRACE_MS;
     this.cancelGraceMsValue =
       Number.isFinite(rawCancel) && rawCancel >= 0 ? Math.floor(rawCancel) : DEFAULT_ACP_CANCEL_GRACE_MS;
@@ -152,11 +162,49 @@ export class AcpProcessPool {
     }
   }
 
+  private bumpTrackedEpoch(map: Map<string, TrackedEpochEntry>, id: string): void {
+    const now = this.nowFn();
+    const next = (map.get(id)?.epoch ?? 0) + 1;
+    map.delete(id);
+    map.set(id, { epoch: next, updatedAt: now });
+    if (map.size > MAX_TRACKED_EPOCHS) {
+      this.pruneStaleEpochs(now);
+    }
+  }
+
+  private pruneStaleEpochs(now: number): void {
+    const activeAgents = new Set<string>();
+    for (const entry of this.entries.values()) activeAgents.add(entry.agentId);
+    let evictedByCap = false;
+    for (const [id, rec] of this.agentEpochs.entries()) {
+      if (activeAgents.has(id)) continue;
+      const overCap = this.agentEpochs.size > MAX_TRACKED_EPOCHS;
+      if (now - rec.updatedAt >= this.epochTtlMs || overCap) {
+        this.agentEpochs.delete(id);
+        if (overCap) evictedByCap = true;
+      }
+    }
+    for (const [key, rec] of this.keyEpochs.entries()) {
+      if (this.entries.has(key)) continue;
+      const overCap = this.keyEpochs.size > MAX_TRACKED_EPOCHS;
+      if (now - rec.updatedAt >= this.epochTtlMs || overCap) {
+        this.keyEpochs.delete(key);
+        if (overCap) evictedByCap = true;
+      }
+    }
+    if (evictedByCap) this.poolEpoch += 1;
+  }
+
   captureSpawnEpoch(agentId: string, engineType: ExternalBridgeEngineType): AcpPoolSpawnEpoch {
     const key = buildAcpPoolKey(agentId, engineType);
+    const now = this.nowFn();
+    const agentRec = this.agentEpochs.get(agentId);
+    const keyRec = this.keyEpochs.get(key);
+    if (agentRec) agentRec.updatedAt = now;
+    if (keyRec) keyRec.updatedAt = now;
     return {
-      poolEpoch: this.poolEpoch, agentEpoch: this.agentEpochs.get(agentId) ?? 0,
-      engineEpoch: this.engineEpochs.get(engineType) ?? 0, keyEpoch: this.keyEpochs.get(key) ?? 0
+      poolEpoch: this.poolEpoch, agentEpoch: agentRec?.epoch ?? 0,
+      engineEpoch: this.engineEpochs.get(engineType) ?? 0, keyEpoch: keyRec?.epoch ?? 0
     };
   }
 
@@ -164,9 +212,9 @@ export class AcpProcessPool {
     const key = buildAcpPoolKey(agentId, engineType);
     return (
       this.disposed || this.poolEpoch !== epoch.poolEpoch ||
-      (this.agentEpochs.get(agentId) ?? 0) !== epoch.agentEpoch ||
+      (this.agentEpochs.get(agentId)?.epoch ?? 0) !== epoch.agentEpoch ||
       (this.engineEpochs.get(engineType) ?? 0) !== epoch.engineEpoch ||
-      (this.keyEpochs.get(key) ?? 0) !== epoch.keyEpoch
+      (this.keyEpochs.get(key)?.epoch ?? 0) !== epoch.keyEpoch
     );
   }
 
@@ -205,6 +253,7 @@ export class AcpProcessPool {
         evicted += 1;
       }
     }
+    this.pruneStaleEpochs(now);
     return evicted;
   }
 
@@ -331,14 +380,14 @@ export class AcpProcessPool {
     const targets: PooledAcpProcessEntry[] = [];
     if (engineType !== undefined) {
       const key = buildAcpPoolKey(agentId, engineType);
-      this.keyEpochs.set(key, (this.keyEpochs.get(key) ?? 0) + 1);
+      this.bumpTrackedEpoch(this.keyEpochs, key);
       const entry = this.entries.get(key);
       if (entry) {
         this.deleteAndNotify(key, entry);
         targets.push(entry);
       }
     } else {
-      this.agentEpochs.set(agentId, (this.agentEpochs.get(agentId) ?? 0) + 1);
+      this.bumpTrackedEpoch(this.agentEpochs, agentId);
       for (const [key, entry] of [...this.entries.entries()]) {
         if (entry.agentId === agentId) {
           this.deleteAndNotify(key, entry);
@@ -364,7 +413,7 @@ export class AcpProcessPool {
     const targets: PooledAcpProcessEntry[] = [];
     for (const [key, entry] of [...this.entries.entries()]) {
       if (predicate(entry)) {
-        this.keyEpochs.set(key, (this.keyEpochs.get(key) ?? 0) + 1);
+        this.bumpTrackedEpoch(this.keyEpochs, key);
         this.deleteAndNotify(key, entry);
         targets.push(entry);
       }

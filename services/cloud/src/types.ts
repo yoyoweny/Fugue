@@ -121,6 +121,8 @@ export interface CloudServerConfig {
   port: number;
   publicBaseUrl?: string;
   trustProxy: boolean;
+  trustedProxyHops?: number;
+  trustedIpHeader?: string;
   dbPath: string;
   nodeEnv: string;
   corsOrigin: string;
@@ -138,6 +140,9 @@ export interface CloudServerConfig {
   maxWsPayloadBytes: number;
   wsHeartbeatIntervalMs: number;
   wsHeartbeatTimeoutMs?: number;
+  wsMaxPreHelloPerIp?: number;
+  wsMaxPreHelloGlobal?: number;
+  wsPreHelloTimeoutMs?: number;
   maxDevicesPerUser: number;
   agentsManifestPath?: string;
   tls?: CloudTlsConfig;
@@ -238,6 +243,7 @@ export interface StoredPushToken extends CloudPushTokenRegistration {
  * for Postgres in multi-instance production deployments.
  */
 export interface CloudStore {
+  getSchemaVersion?(): number;
   getUserById(userId: string): CloudUserProfile | null;
   deleteUserAccount(userId: string, now: number): boolean;
   getUserByEmail(email: string): StoredUserRecord | null;

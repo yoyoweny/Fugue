@@ -61,6 +61,7 @@ import {
 export interface RunLoopRuntimeConfig {
   tokenEstimator: DynamicTokenEstimator;
   projectionCache: SessionProjectionCache;
+  useIsolatedProjectionCache: boolean;
   artifactMaxBytes: number;
   artifactMaxFiles: number;
   doomLoop: DoomLoopDetector;
@@ -89,11 +90,15 @@ export function resolveRunLoopConfig(
   for (const tool of deps.tools) {
     toolMap.set(tool.definition.name, tool);
   }
+  const useIsolatedProjectionCache = Boolean(
+    input.disableSharedStateCard && input.isolatedProjectionCache !== undefined
+  );
   return {
     tokenEstimator: input.tokenEstimator ?? options.tokenEstimator ?? new DynamicTokenEstimator(),
     projectionCache: input.disableSharedStateCard
-      ? new SessionProjectionCache()
+      ? (input.isolatedProjectionCache ?? new SessionProjectionCache())
       : (input.projectionCache ?? options.projectionCache ?? new SessionProjectionCache()),
+    useIsolatedProjectionCache,
     artifactMaxBytes: options.artifactMaxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES,
     artifactMaxFiles: options.artifactMaxFiles ?? DEFAULT_ARTIFACT_MAX_FILES,
     doomLoop: new DoomLoopDetector(options.doomLoopOptions),

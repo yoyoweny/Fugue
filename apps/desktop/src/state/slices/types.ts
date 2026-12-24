@@ -119,6 +119,29 @@ export interface DiffUndoToastState {
   expiresAt: number;
 }
 
+export type SystemAlertItem =
+  | {
+      id: 'vault-recovery';
+      kind: 'vault-recovery';
+      noticeKind: 'legacy_v2_migrated' | 'dpapi_decrypt_failed';
+      backupFiles: string[];
+      createdAt: number;
+    }
+  | {
+      id: 'daemon-recovery';
+      kind: 'daemon-recovery';
+      detail: string;
+      createdAt: number;
+    }
+  | {
+      id: 'history-error';
+      kind: 'history-error';
+      projectId: string;
+      agentId: string;
+      detail: string;
+      createdAt: number;
+    };
+
 export interface RevertDiffHunkInput {
   projectId?: string;
   agentId?: string;
@@ -218,6 +241,8 @@ export interface WorkbenchState extends WorkbenchDataset {
   selectedInspectorTurnId?: string;
   activeCitation: ActiveCitationModal | null;
   statusBanner?: string;
+  /** High-priority actionable alerts (vault recovery, daemon recovery, history load failure). */
+  systemAlerts: SystemAlertItem[];
   updateState: AppUpdateState & { checkSource?: UpdateCheckSource };
   updateNotice: AppUpdateNotice | null;
   /** Short-lived 4s Undo toast for block-level diff hunk reverts. */

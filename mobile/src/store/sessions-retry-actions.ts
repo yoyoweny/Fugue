@@ -17,13 +17,28 @@ import { switchStoreThreadToHostEngine } from './host-thread-bridge';
 import { buildReferencedPeersFallbackDirective } from './peer-fallback-context';
 import { generateShortId } from './selectors';
 import {
+  enqueueSyncedRetryVersion,
+  recordFailedDirectRetry,
+  restorePreviousVersionOnAbort
+} from './sessions-retry-helpers';
+import {
   ensureInitialVersions,
   findPrecedingUserIndex,
   forkStoreSessionFromMessage
 } from './sessions-turn-actions';
 import { StreamingDeltaBatcher } from './stream-batcher';
-import { serializeMobileMessageForSync } from './sync-message-mapper';
 import type { MobileStoreInternals } from './types';
+
+function isRetryAuthStale(
+  store: MobileStoreInternals,
+  startEpoch: number,
+  startUserId: string | undefined
+): boolean {
+  return (
+    store.authEpoch !== startEpoch ||
+    (Boolean(startUserId) && store.snapshot.authSession?.user?.userId !== startUserId)
+  );
+}
 
 export interface RetryAssistantEngineParams {
   messageId: string;
@@ -72,12 +87,16 @@ export async function retryStoreAssistantTurnWithEngine(
       isPocket && activeStandalone?.boundHostId === deviceId && activeStandalone?.boundAgentId
     );
     const nextOriginType: MessageOriginEngineType = params.engineType;
+    const startEpoch = store.authEpoch;
+    const startUserId = store.snapshot.authSession?.user?.userId;
+    const isStale = () => isRetryAuthStale(store, startEpoch, startUserId);
     await switchStoreThreadToHostEngine(store, {
       deviceId,
       engineType: params.engineType,
       modelId: params.modelId,
       mode: isPocket && !isBoundToTargetHost ? 'new' : 'continue'
     });
+    if (isStale()) return;
 
     const refreshedCache = store.snapshot.hostWorkspaces[deviceId];
     const projId = refreshedCache?.selectedProjectId;
@@ -129,7 +148,9 @@ export async function retryStoreAssistantTurnWithEngine(
     try {
       if (lan) await store.lanClient.sendPrompt(lan, sendParams);
       else await store.relayClient.sendPrompt(deviceId, sendParams);
+      if (isStale()) return;
     } catch (err) {
+      if (isStale()) return;
       clearHostRetryBinding(store, deviceId, agId);
       const detail = redactDiagnosticText(err instanceof Error ? err.message : String(err));
       store.recordLog(lan ? 'lan' : 'relay', 'warn', 'Host engine retry failed', detail);
@@ -184,7 +205,13 @@ async function runInPlaceDirectRetry(
   modelSpec: (typeof BUILTIN_DIRECT_MODELS)[number],
   credential: NonNullable<MobileStoreInternals['snapshot']['directCredentials'][keyof MobileStoreInternals['snapshot']['directCredentials']]>
 ): Promise<void> {
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const isStale = () =>
+    isRetryAuthStale(store, startEpoch, startUserId) || store.deletedConversationIds.has(sessionId);
+
   store.stopActiveRun();
+  if (isStale()) return;
   const sess = store.snapshot.standaloneSessions.find((x) => x.sessionId === sessionId);
   if (!sess) return;
 
@@ -238,7 +265,7 @@ async function runInPlaceDirectRetry(
   let accThinking = '';
   let latestUsage: TokenUsage | undefined;
   const batcher = new StreamingDeltaBatcher<{ text: string; thinking: string }>((_k, p) => {
-    if (abortController.signal.aborted) return;
+    if (abortController.signal.aborted || isStale()) return;
     const extracted = extractArtifactsFromMarkdown(p.text, assistantMsgId, store.nowFn());
     store.updateStandaloneSession(sessionId, (cur) => ({
       ...cur,
@@ -258,7 +285,7 @@ async function runInPlaceDirectRetry(
       reasoningEffort: sess.reasoningEffort,
       signal: abortController.signal
     })) {
-      if (abortController.signal.aborted) break;
+      if (abortController.signal.aborted || isStale()) break;
       if (chunk.type === 'delta') {
         if (chunk.channel === 'thinking') accThinking += chunk.delta;
         else accText += chunk.delta;
@@ -267,6 +294,7 @@ async function runInPlaceDirectRetry(
         latestUsage = chunk.usage;
       }
     }
+    if (isStale()) return;
     batcher.flushAll();
     const wallEnd = store.nowFn();
     if (abortController.signal.aborted && !accText.trim()) {
@@ -311,6 +339,7 @@ async function runInPlaceDirectRetry(
     });
     enqueueSyncedRetryVersion(store, sessionId, updatedAssistant, wallEnd);
   } catch (err) {
+    if (isStale()) return;
     if (!abortController.signal.aborted) {
       recordFailedDirectRetry(store, sessionId, assistantMsgId, baseVersions, modelSpec, err);
     } else if (!accText.trim()) {
@@ -320,112 +349,9 @@ async function runInPlaceDirectRetry(
     batcher.cancelAll();
     if (store.activeDirectAbortController === abortController) {
       store.activeDirectAbortController = null;
-      store.updateSnapshot({ activeDirectStreaming: false }, false);
+      if (!isStale()) {
+        store.updateSnapshot({ activeDirectStreaming: false }, false);
+      }
     }
   }
-}
-
-function restorePreviousVersionOnAbort(
-  store: MobileStoreInternals,
-  sessionId: string,
-  assistantMsgId: string,
-  baseVersions: MobileMessageResponseVersion[],
-  wallEnd: number
-): void {
-  const orig = baseVersions[baseVersions.length - 1] ?? baseVersions[0];
-  if (!orig) return;
-  const restoredIdx = baseVersions.length - 1;
-  store.updateStandaloneSession(sessionId, (cur) => ({
-    ...cur,
-    messages: cur.messages.map((m) =>
-      m.id === assistantMsgId
-        ? {
-            ...m,
-            text: orig.text,
-            thinking: orig.thinking,
-            originEngineType: orig.originEngineType,
-            originModelId: orig.originModelId,
-            modelId: orig.modelId,
-            durationMs: orig.durationMs,
-            usage: orig.usage,
-            streaming: false,
-            kind: undefined,
-            errorDetail: undefined,
-            retryStatusNotice: 'cancelled',
-            responseVersions: baseVersions,
-            activeVersionIndex: restoredIdx
-          }
-        : m
-    ),
-    updatedAt: wallEnd
-  }));
-}
-
-function enqueueSyncedRetryVersion(
-  store: MobileStoreInternals,
-  sessionId: string,
-  updatedAssistant: MobileChatMessage | undefined,
-  wallEnd: number
-): void {
-  const latestSess = store.snapshot.standaloneSessions.find((s) => s.sessionId === sessionId);
-  if (!latestSess || !updatedAssistant) return;
-  store.recordLocalLwwAndEnqueue({
-    itemKind: 'conversation_meta',
-    itemKey: sessionId,
-    payload: store.buildConversationMetaPayload(latestSess, wallEnd),
-    calibratedTsMs: wallEnd
-  });
-  store.enqueueConversationEvent({
-    eventId: generateShortId('retryv'),
-    conversationId: sessionId,
-    eventType: 'message.assistant_result',
-    calibratedTsMs: wallEnd,
-    payload: serializeMobileMessageForSync({
-      msg: updatedAssistant,
-      conversationId: sessionId,
-      deviceId: store.snapshot.deviceId,
-      originEngineTypeFallback: 'direct'
-    })
-  });
-}
-
-function recordFailedDirectRetry(
-  store: MobileStoreInternals,
-  sessionId: string,
-  assistantMsgId: string,
-  baseVersions: MobileMessageResponseVersion[],
-  modelSpec: (typeof BUILTIN_DIRECT_MODELS)[number],
-  err: unknown
-): void {
-  const wallErr = store.nowFn();
-  const detail = redactDiagnosticText(err instanceof Error ? err.message : String(err));
-  const failedVersion: MobileMessageResponseVersion = {
-    id: generateShortId('ver'),
-    text: '',
-    originEngineType: 'direct',
-    originModelId: modelSpec.modelId,
-    modelId: modelSpec.modelId,
-    engineLabel: modelSpec.displayName,
-    createdAt: wallErr,
-    failedDetail: detail
-  };
-  const nextVersions = [...baseVersions, failedVersion];
-  store.updateStandaloneSession(sessionId, (cur) => ({
-    ...cur,
-    messages: cur.messages.map((m) =>
-      m.id === assistantMsgId
-        ? {
-            ...m,
-            text: '',
-            streaming: false,
-            kind: 'error',
-            errorDetail: detail,
-            retryStatusNotice: undefined,
-            responseVersions: nextVersions,
-            activeVersionIndex: nextVersions.length - 1
-          }
-        : m
-    ),
-    updatedAt: wallErr
-  }));
 }

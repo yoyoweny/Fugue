@@ -138,7 +138,9 @@ export function getOrCreateAgentSession(
     observedDocClearance: new Map<string, AccessClearanceTier>(),
     observedLineageClearance: new Map<string, AccessClearanceTier>(),
     liveAcpMetaByEngine: new Map(),
-    projectionCache: new SessionProjectionCache()
+    projectionCache: new SessionProjectionCache(),
+    isolatedProjectionCache: new SessionProjectionCache(),
+    pendingRemoteSyncMessages: []
   };
   sessions.set(agentId, session);
   return session;

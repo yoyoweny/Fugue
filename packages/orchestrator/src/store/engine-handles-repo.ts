@@ -32,10 +32,11 @@ function parseOptionalJson<T>(raw: string | undefined): T | undefined {
   }
 }
 
-function toStoredEngineHandle(row: SqlRow): StoredSessionEngineHandle {
+function toStoredEngineHandle(row: SqlRow): StoredSessionEngineHandle | undefined {
   const engineType = asString(row.engine_type, 'engine_type') as AgentEngineType;
   if (!isValidAgentEngineType(engineType)) {
-    throw new Error(`Invalid engine_type in session_engine_handles table: ${engineType}`);
+    // Gracefully skip unknown future engine types on downgrade instead of crashing history loads.
+    return undefined;
   }
   const rawTransport = asString(row.transport_kind, 'transport_kind') as EngineHandleTransportKind;
   const transportKind: EngineHandleTransportKind = VALID_TRANSPORT_KINDS.has(rawTransport)
@@ -216,7 +217,9 @@ export class EngineHandlesRepo {
           ORDER BY updated_at DESC, engine_type ASC`
       )
       .all(agentId) as SqlRow[];
-    return rows.map(toStoredEngineHandle);
+    return rows
+      .map(toStoredEngineHandle)
+      .filter((entry): entry is StoredSessionEngineHandle => entry !== undefined);
   }
 
   delete(agentId: string, engineType: AgentEngineType): boolean {

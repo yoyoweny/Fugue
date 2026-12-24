@@ -40,6 +40,19 @@ export interface OpenSseSubscriptionOptions {
   staleTimeoutMs?: number;
 }
 
+export const MAX_SSE_RECONNECT_DELAY_MS = 30_000;
+
+export function computeSseReconnectDelayMs(baseDelayMs: number, attempt: number): number {
+  const safeBase = Number.isFinite(baseDelayMs) && baseDelayMs > 0 ? baseDelayMs : 1_000;
+  const exp = Math.min(
+    MAX_SSE_RECONNECT_DELAY_MS,
+    safeBase * Math.pow(2, Math.min(6, Math.max(0, attempt - 1)))
+  );
+  const jitterCap = Math.min(400, Math.floor(exp * 0.2));
+  const jitter = jitterCap > 0 ? Math.floor(Math.random() * jitterCap) : 0;
+  return Math.min(MAX_SSE_RECONNECT_DELAY_MS, Math.round(exp + jitter));
+}
+
 export function openSseSubscription(
   transport: SseStreamTransportConfig,
   options: OpenSseSubscriptionOptions
@@ -107,7 +120,17 @@ export function openSseSubscription(
     let hasConnectedOnce = false;
     let errorAttempts = 0;
     let eofAttempts = 0;
+    let lastReportedErrorKey: string | undefined;
     const healthySessionThresholdMs = 5_000;
+    const emitErrorDeduped = (err: Error, force = false): void => {
+      const status = (err as { status?: unknown }).status;
+      const key = `${typeof status === 'number' ? status : ''}:${err.message}`;
+      if (!force && key === lastReportedErrorKey) {
+        return;
+      }
+      lastReportedErrorKey = key;
+      options.onError?.(err);
+    };
 
     while (!closed) {
       const controller = new AbortController();
@@ -157,7 +180,7 @@ export function openSseSubscription(
             return;
           }
           options.onStatusChange?.('error');
-          options.onError?.(httpErr);
+          emitErrorDeduped(httpErr);
           // Non-retryable auth/client errors stop immediately.
           if (
             httpErr.status === 400 ||
@@ -178,6 +201,7 @@ export function openSseSubscription(
         const isReconnect = hasConnectedOnce;
         hasConnectedOnce = true;
         errorAttempts = 0;
+        lastReportedErrorKey = undefined;
         const connectedAt = Date.now();
         options.onStatusChange?.('connected');
         if (isReconnect) {
@@ -265,15 +289,19 @@ export function openSseSubscription(
           const streamDesc = state.useGlobalScope
             ? 'global stream'
             : `project "${options.projectId ?? ''}"`;
-          options.onError?.(
+          emitErrorDeduped(
             new Error(
               `Local engine event stream for ${streamDesc} closed unexpectedly after ${maxReconnectAttempts} reconnect attempt(s).`
-            )
+            ),
+            true
           );
           return;
         }
 
-        await sleepAbortable(reconnectDelayMs, subscriptionCloseController.signal);
+        await sleepAbortable(
+          computeSseReconnectDelayMs(reconnectDelayMs, eofAttempts),
+          subscriptionCloseController.signal
+        );
       } catch (err) {
         if (closed) {
           return;
@@ -288,7 +316,7 @@ export function openSseSubscription(
           return;
         }
         const error = err instanceof Error ? err : new Error(String(err));
-        options.onError?.(error);
+        emitErrorDeduped(error);
 
         if (!autoReconnect) {
           closed = true;
@@ -303,7 +331,10 @@ export function openSseSubscription(
           return;
         }
 
-        await sleepAbortable(reconnectDelayMs, subscriptionCloseController.signal);
+        await sleepAbortable(
+          computeSseReconnectDelayMs(reconnectDelayMs, errorAttempts),
+          subscriptionCloseController.signal
+        );
       }
     }
   })();

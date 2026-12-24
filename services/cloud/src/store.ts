@@ -62,19 +62,29 @@ export class SqliteCloudStore implements CloudStore, SqliteContext {
     }
     this.dbPath = dbPath;
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA foreign_keys = ON;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    if (readPragmaInt(this.db, 'page_count', 'page_count') === 0) {
-      this.db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
+    try {
+      this.db.exec('PRAGMA foreign_keys = ON;');
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+      if (readPragmaInt(this.db, 'page_count', 'page_count') === 0) {
+        this.db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
+      }
+      if (dbPath !== ':memory:') {
+        this.db.exec('PRAGMA journal_mode = WAL;');
+      }
+      initCloudSchema(this.db);
+      this.users = new UsersRepo(this);
+      this.tokens = new TokensRepo(this);
+      this.devices = new DevicesRepo(this);
+      this.sync = new SyncRepo(this);
+    } catch (err) {
+      this.closed = true;
+      try {
+        this.db.close();
+      } catch {
+        // Ignore close error after initialization failure.
+      }
+      throw err;
     }
-    if (dbPath !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL;');
-    }
-    initCloudSchema(this.db);
-    this.users = new UsersRepo(this);
-    this.tokens = new TokensRepo(this);
-    this.devices = new DevicesRepo(this);
-    this.sync = new SyncRepo(this);
   }
 
   withTransaction<T>(fn: () => T): T {
@@ -109,6 +119,10 @@ export class SqliteCloudStore implements CloudStore, SqliteContext {
     } finally {
       this.txDepth -= 1;
     }
+  }
+
+  getSchemaVersion(): number {
+    return readPragmaInt(this.db, 'user_version', 'user_version');
   }
 
   ping(): boolean {

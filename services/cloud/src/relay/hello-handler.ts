@@ -167,7 +167,7 @@ export function handleRelayHello(params: {
 
   const helloAfterSeq =
     typeof raw.afterSeq === 'number' &&
-    Number.isInteger(raw.afterSeq) &&
+    Number.isSafeInteger(raw.afterSeq) &&
     raw.afterSeq >= 0
       ? raw.afterSeq
       : session.catchupAfterSeq;

@@ -299,7 +299,16 @@ export async function sendStorePrompt(
     if (projId && agId && fallbackModelSpec) {
       const hostAgent = (cache?.agentsByProject[projId] ?? []).find((a) => a.agentId === agId);
       if (hostAgent) {
+        const startEpoch = store.authEpoch;
+        const startUserId = store.snapshot.authSession?.user?.userId;
         await store.ensureConversationLoaded(agId);
+        if (
+          store.authEpoch !== startEpoch ||
+          (Boolean(startUserId) && store.snapshot.authSession?.user?.userId !== startUserId) ||
+          store.deletedConversationIds.has(agId)
+        ) {
+          return { mode: 'pocket-direct' };
+        }
         const existingMirror = store.snapshot.standaloneSessions.find((s) => s.sessionId === agId);
         const usableModel =
           existingMirror &&

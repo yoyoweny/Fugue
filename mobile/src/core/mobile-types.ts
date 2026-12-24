@@ -248,6 +248,7 @@ export interface AndroidReleaseUpdateInfo {
   latestVersion: string;
   apkDownloadUrl?: string;
   apkSizeBytes?: number;
+  apkSha256?: string;
   releaseUrl: string;
   releaseNotes?: string;
 }

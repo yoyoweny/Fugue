@@ -3,20 +3,32 @@ import type { CloudSyncDomain, E2eeEncryptedEnvelope } from '@fugue/protocol';
 import { MOBILE_CLOUD_SYNC_DOMAINS } from '../core/mobile-types';
 import { runWithFreshCloudToken } from './auth-slice';
 import { buildOutboundDomainPayload, mergeIncomingDomainPayload } from './sync-legacy-payloads';
-import { createSyncSessionGuard } from './sync-outbox-helpers';
-import type { MobileStoreInternals } from './types';
+import { createSyncSessionGuard, getOrDeriveStoreKeyMaterial } from './sync-outbox-helpers';
+import type { MobileStoreInternals, UnlockCredentialOverride } from './types';
 
 export async function syncStoreAllDomains(
   store: MobileStoreInternals,
   initialSaltBase64?: string,
-  initialFingerprint?: string
+  initialFingerprint?: string,
+  unlockOverride?: UnlockCredentialOverride
 ): Promise<CloudSyncDomain[]> {
   const auth = store.snapshot.authSession;
-  const passphrase = store.e2eePassphrase;
+  const passphrase = unlockOverride
+    ? unlockOverride.passphrase
+    : store.snapshot.e2eeUnlocked
+      ? store.e2eePassphrase
+      : undefined;
   if (!auth || !passphrase) {
     throw new Error('Cloud session and unlocked E2EE passphrase are required to sync.');
   }
-  const isSyncActive = createSyncSessionGuard(store);
+  const startEpoch = store.authEpoch;
+  const startUserId = auth.user.userId;
+  const isSyncActive = unlockOverride
+    ? () =>
+        store.authEpoch === startEpoch &&
+        store.snapshot.authSession?.user?.userId === startUserId &&
+        (unlockOverride.isUnlockActive?.() ?? true)
+    : createSyncSessionGuard(store);
 
   store.updateSnapshot({ syncInFlight: true }, false);
 
@@ -38,7 +50,13 @@ export async function syncStoreAllDomains(
     for (const domain of MOBILE_CLOUD_SYNC_DOMAINS) {
       const env = remoteItems[domain];
       if (!env) continue;
-      const keyMat = await store.getOrDeriveKeyMaterial(passphrase, env.kdfSaltBase64);
+      const keyMat = await getOrDeriveStoreKeyMaterial(
+        store,
+        passphrase,
+        env.kdfSaltBase64,
+        unlockOverride?.allowCache,
+        unlockOverride?.tempCache
+      );
       const payload = await decryptE2eeEnvelope<unknown>(env, passphrase, { cachedKey: keyMat });
       if (!isSyncActive()) return [];
       activeSaltBase64 = env.kdfSaltBase64;
@@ -46,7 +64,13 @@ export async function syncStoreAllDomains(
       decryptedRemote.set(domain, { envelope: env, payload });
     }
 
-    const activeKeyMat = await store.getOrDeriveKeyMaterial(passphrase, activeSaltBase64);
+    const activeKeyMat = await getOrDeriveStoreKeyMaterial(
+      store,
+      passphrase,
+      activeSaltBase64,
+      unlockOverride?.allowCache,
+      unlockOverride?.tempCache
+    );
     if (!isSyncActive()) return [];
     activeSaltBase64 = activeKeyMat.kdfSaltBase64;
     activeFingerprint = activeKeyMat.keyFingerprint;
@@ -87,9 +111,12 @@ export async function syncStoreAllDomains(
 
       if (!pushRes.ok && pushRes.conflictEnvelope) {
         const conflict = pushRes.conflictEnvelope;
-        const conflictKeyMat = await store.getOrDeriveKeyMaterial(
+        const conflictKeyMat = await getOrDeriveStoreKeyMaterial(
+          store,
           passphrase,
-          conflict.kdfSaltBase64
+          conflict.kdfSaltBase64,
+          unlockOverride?.allowCache,
+          unlockOverride?.tempCache
         );
         const conflictPayload = await decryptE2eeEnvelope<unknown>(
           conflict,
@@ -126,37 +153,69 @@ export async function syncStoreAllDomains(
     }
     if (!isSyncActive()) return [];
 
-    store.updateSnapshot({
-      e2eeUnlocked: true,
-      kdfSaltBase64: activeSaltBase64,
-      keyFingerprint: activeFingerprint,
-      domainRevisions: nextRevisions,
-      lastSyncedAt: store.calibratedNowMs(),
-      syncInFlight: false,
-      lastUiError: undefined,
-      lastBannerError: undefined
-    });
+    if (!unlockOverride) {
+      store.updateSnapshot({
+        e2eeUnlocked: true,
+        kdfSaltBase64: activeSaltBase64,
+        keyFingerprint: activeFingerprint,
+        domainRevisions: nextRevisions,
+        lastSyncedAt: store.calibratedNowMs(),
+        syncInFlight: false,
+        lastUiError: undefined,
+        lastBannerError: undefined
+      });
+    } else {
+      store.updateSnapshot(
+        {
+          kdfSaltBase64: activeSaltBase64,
+          keyFingerprint: activeFingerprint,
+          domainRevisions: nextRevisions,
+          lastSyncedAt: store.calibratedNowMs()
+        },
+        false
+      );
+    }
 
     return syncedDomains;
   } catch (err) {
     if (!isSyncActive()) return [];
-    const code = store.classifyErrorCode(err, 'ERR_E2EE_PASSPHRASE');
-    store.updateSnapshot({ syncInFlight: false });
-    store.raiseUiError(code);
+    if (!unlockOverride) {
+      const code = store.classifyErrorCode(err, 'ERR_E2EE_PASSPHRASE');
+      store.updateSnapshot({ syncInFlight: false }, false);
+      store.raiseUiError(code);
+    }
     throw err;
   }
 }
 
 export async function syncStoreSingleDomain(
   store: MobileStoreInternals,
-  domain: CloudSyncDomain
+  domain: CloudSyncDomain,
+  unlockOverride?: UnlockCredentialOverride
 ): Promise<void> {
   const auth = store.snapshot.authSession;
-  const passphrase = store.e2eePassphrase;
+  const passphrase = unlockOverride
+    ? unlockOverride.passphrase
+    : store.snapshot.e2eeUnlocked
+      ? store.e2eePassphrase
+      : undefined;
   if (!auth || !passphrase) return;
-  const isSyncActive = createSyncSessionGuard(store);
+  const startEpoch = store.authEpoch;
+  const startUserId = auth.user.userId;
+  const isSyncActive = unlockOverride
+    ? () =>
+        store.authEpoch === startEpoch &&
+        store.snapshot.authSession?.user?.userId === startUserId &&
+        (unlockOverride.isUnlockActive?.() ?? true)
+    : createSyncSessionGuard(store);
   const baseRevision = store.snapshot.domainRevisions[domain] ?? 0;
-  const keyMat = await store.getOrDeriveKeyMaterial(passphrase, store.snapshot.kdfSaltBase64);
+  const keyMat = await getOrDeriveStoreKeyMaterial(
+    store,
+    passphrase,
+    unlockOverride?.kdfSaltBase64 ?? store.snapshot.kdfSaltBase64,
+    unlockOverride?.allowCache,
+    unlockOverride?.tempCache
+  );
   if (!isSyncActive()) return;
   const payload = buildOutboundDomainPayload(store, domain);
   const envelope = await encryptE2eeEnvelope(payload, {

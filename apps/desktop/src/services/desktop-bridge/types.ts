@@ -143,6 +143,13 @@ export interface PickedChatAttachmentFile {
   isBinary: boolean;
 }
 
+export interface DesktopVaultRecoveryNotice {
+  kind: 'legacy_v2_migrated' | 'dpapi_decrypt_failed';
+  message: string;
+  backupFiles: string[];
+  detectedAt: number;
+}
+
 export interface FugueDesktopApi {
   readonly runtime: 'electron';
   readonly platform: string;
@@ -150,6 +157,10 @@ export interface FugueDesktopApi {
   // Daemon lifecycle
   getDaemonConnection(): Promise<DesktopDaemonConnectionInfo>;
   restartDaemon(): Promise<DesktopDaemonConnectionInfo>;
+  getVaultRecoveryNotice?(): Promise<DesktopVaultRecoveryNotice | null>;
+  onVaultRecoveryNotice?(listener: (notice: DesktopVaultRecoveryNotice) => void): () => void;
+  onDaemonConnectionChanged?(listener: (info: DesktopDaemonConnectionInfo) => void): () => void;
+  onDaemonRecoveryFailed?(listener: (payload: { message: string }) => void): () => void;
 
   // App metadata & OS helpers
   getAppVersion(): Promise<string>;
@@ -186,6 +197,7 @@ export interface FugueDesktopApi {
   getUpdateChannel?(): Promise<DesktopUpdateChannel>;
   setUpdateChannel?(channel: DesktopUpdateChannel): Promise<DesktopUpdateChannel>;
   onUpdateProgress(listener: (payload: DesktopUpdateProgressPayload) => void): () => void;
+  onUpdaterInstallFailed?(listener: (payload: { message: string }) => void): () => void;
 
   // Native Chromium `WebContentsView` multi-tab browser
   browserTabOpen(params: DesktopBrowserTabOpenParams): Promise<void>;

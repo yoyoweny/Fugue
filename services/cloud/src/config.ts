@@ -116,6 +116,8 @@ export function loadCloudConfigFromEnv(
   const tlsCertPem = normalizePrivateKeyPem(env.CLOUD_TLS_CERT, env.CLOUD_TLS_CERT_PATH);
   const tlsKeyPem = normalizePrivateKeyPem(env.CLOUD_TLS_KEY, env.CLOUD_TLS_KEY_PATH);
   const tlsCaPem = normalizePrivateKeyPem(env.CLOUD_TLS_CA, env.CLOUD_TLS_CA_PATH);
+  const hasNativeTls = Boolean(tlsCertPem && tlsKeyPem);
+  const trustedIpHeader = readOptionalTrimmed(env.CLOUD_TRUSTED_IP_HEADER)?.toLowerCase();
   const wsHeartbeatIntervalMs = readPositiveInt(
     env.CLOUD_WS_HEARTBEAT_INTERVAL_MS,
     25_000
@@ -124,13 +126,27 @@ export function loadCloudConfigFromEnv(
     env.CLOUD_WS_HEARTBEAT_TIMEOUT_MS,
     Math.max(wsHeartbeatIntervalMs * 3, 75_000)
   );
+  const wsMaxPreHelloPerIp = readPositiveInt(
+    env.CLOUD_WS_MAX_PRE_HELLO_PER_IP,
+    8
+  );
+  const wsMaxPreHelloGlobal = readPositiveInt(
+    env.CLOUD_WS_MAX_PRE_HELLO_GLOBAL,
+    256
+  );
+  const wsPreHelloTimeoutMs = readPositiveInt(
+    env.CLOUD_WS_PRE_HELLO_TIMEOUT_MS,
+    10_000
+  );
   const agentsManifestPath = readOptionalTrimmed(env.FUGUE_AGENTS_MANIFEST_PATH);
 
   return {
     host: readOptionalTrimmed(env.CLOUD_HOST) ?? '0.0.0.0',
     port: readPositiveInt(env.CLOUD_PORT ?? env.PORT, 8787),
     ...(publicBaseUrl !== undefined ? { publicBaseUrl } : {}),
-    trustProxy: readBoolean(env.CLOUD_TRUST_PROXY, true),
+    trustProxy: readBoolean(env.CLOUD_TRUST_PROXY, !hasNativeTls),
+    trustedProxyHops: readPositiveInt(env.CLOUD_TRUSTED_PROXY_HOPS, 1),
+    ...(trustedIpHeader !== undefined ? { trustedIpHeader } : {}),
     dbPath: readOptionalTrimmed(env.CLOUD_DB_PATH) ?? './data/fugue-cloud.sqlite',
     nodeEnv,
     corsOrigin: readOptionalTrimmed(env.CLOUD_CORS_ORIGIN) ?? '*',
@@ -164,6 +180,9 @@ export function loadCloudConfigFromEnv(
     ),
     wsHeartbeatIntervalMs,
     wsHeartbeatTimeoutMs,
+    wsMaxPreHelloPerIp,
+    wsMaxPreHelloGlobal,
+    wsPreHelloTimeoutMs,
     maxDevicesPerUser: readPositiveInt(
       readOptionalTrimmed(env.FUGUE_CLOUD_MAX_DEVICES) ?? env.CLOUD_MAX_DEVICES,
       32

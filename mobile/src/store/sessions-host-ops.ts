@@ -10,6 +10,10 @@ import { mirrorPocketTurnToBoundHostWorkspace } from './host-thread-bridge';
 import { generateShortId } from './selectors';
 import type { MobileStoreInternals, SendPromptOptions } from './types';
 
+function isHostOpStale(store: MobileStoreInternals, startEpoch: number, startUserId: string | undefined): boolean {
+  return store.authEpoch !== startEpoch || (Boolean(startUserId) && store.snapshot.authSession?.user?.userId !== startUserId);
+}
+
 export async function sendStoreHostRelayPrompt(
   store: MobileStoreInternals,
   deviceId: string,
@@ -28,6 +32,9 @@ export async function sendStoreHostRelayPrompt(
     throw new Error('Select a project and agent on the host computer first.');
   }
 
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const isStale = () => isHostOpStale(store, startEpoch, startUserId);
   const lan = store.getLanEndpoint(resolvedDeviceId);
   if (/^\/compact(?:\s+|$)/i.test(prompt)) {
     const focus = prompt.replace(/^\/compact\s*/i, '').trim() || undefined;
@@ -37,6 +44,7 @@ export async function sendStoreHostRelayPrompt(
       else await store.relayClient.callRpc(resolvedDeviceId, 'session.compact', rpcParams);
       return {};
     } catch (err) {
+      if (isStale()) return {};
       store.restoreDraft(savedTargetKey, prompt);
       store.raiseUiError(
         store.classifyErrorCode(err, 'ERR_RPC_FAILED'),
@@ -101,14 +109,16 @@ export async function sendStoreHostRelayPrompt(
     const result = lan
       ? await store.lanClient.sendPrompt(lan, sendParams)
       : await store.relayClient.sendPrompt(resolvedDeviceId, sendParams);
+    if (isStale()) return {};
     return { queued: result.queued };
   } catch (err) {
-    const latestCache = store.snapshot.hostWorkspaces[deviceId];
+    if (isStale()) return {};
+    const latestCache = store.snapshot.hostWorkspaces[resolvedDeviceId];
     if (latestCache) {
       store.updateSnapshot({
         hostWorkspaces: {
           ...store.snapshot.hostWorkspaces,
-          [deviceId]: {
+          [resolvedDeviceId]: {
             ...latestCache,
             messagesByAgent: {
               ...latestCache.messagesByAgent,
@@ -123,9 +133,9 @@ export async function sendStoreHostRelayPrompt(
     store.restoreDraft(savedTargetKey, prompt);
     const code = store.classifyErrorCode(
       err,
-      store.isLanNode(deviceId) ? 'ERR_LAN_UNREACHABLE' : 'ERR_HOST_OFFLINE'
+      store.isLanNode(resolvedDeviceId) ? 'ERR_LAN_UNREACHABLE' : 'ERR_HOST_OFFLINE'
     );
-    store.raiseUiError(code, store.buildHostErrorParams(deviceId), savedTargetKey);
+    store.raiseUiError(code, store.buildHostErrorParams(resolvedDeviceId), savedTargetKey);
     throw err;
   }
 }
@@ -197,6 +207,8 @@ export function stopStoreActiveRun(store: MobileStoreInternals): void {
     }
   });
 
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
   const lan = store.getLanEndpoint(deviceId);
   const abortPromise = lan
     ? store.lanClient.abortSession(lan, { projectId: selectedProjectId, agentId: selectedAgentId })
@@ -205,6 +217,7 @@ export function stopStoreActiveRun(store: MobileStoreInternals): void {
         agentId: selectedAgentId
       });
   void abortPromise.catch((err) => {
+    if (isHostOpStale(store, startEpoch, startUserId)) return;
     store.raiseUiError(
       store.classifyErrorCode(err, 'ERR_RPC_FAILED'),
       store.buildHostErrorParams(deviceId)
@@ -226,6 +239,9 @@ export async function respondStoreToToolApproval(
   const { approval } = params;
   const cache = store.snapshot.hostWorkspaces[deviceId];
   if (!cache) throw new Error('Target host workspace is unavailable');
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const isStale = () => isHostOpStale(store, startEpoch, startUserId);
 
   const prevList = cache.pendingApprovalsByAgent[approval.agentId] ?? [];
   const targetScopedKey =
@@ -266,8 +282,10 @@ export async function respondStoreToToolApproval(
     const lan = store.getLanEndpoint(deviceId);
     if (lan) await store.lanClient.approveTool(lan, rpcParams);
     else await store.relayClient.approveTool(deviceId, rpcParams);
+    if (isStale()) return;
     trackApprovalDecision(params.approved, Boolean(params.rememberForSession));
   } catch (err) {
+    if (isStale()) return;
     const latest = store.snapshot.hostWorkspaces[deviceId];
     if (latest) {
       store.updateSnapshot({
@@ -302,6 +320,9 @@ export async function respondStoreToUserChoice(
   const { choice } = params;
   const cache = store.snapshot.hostWorkspaces[deviceId];
   if (!cache) throw new Error('Target host workspace is unavailable');
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const isStale = () => isHostOpStale(store, startEpoch, startUserId);
 
   const prevChoices = cache.pendingChoicesByAgent[choice.agentId] ?? [];
   store.updateSnapshot({
@@ -331,7 +352,9 @@ export async function respondStoreToUserChoice(
     const lan = store.getLanEndpoint(deviceId);
     if (lan) await store.lanClient.answerChoice(lan, rpcParams);
     else await store.relayClient.answerChoice(deviceId, rpcParams);
+    if (isStale()) return;
   } catch (err) {
+    if (isStale()) return;
     const latest = store.snapshot.hostWorkspaces[deviceId];
     if (latest) {
       store.updateSnapshot({

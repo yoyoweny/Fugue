@@ -17,13 +17,13 @@ import type { RuntimeSettingsStore, StoredAcpAgentConfig } from '../runtime-conf
 import type { AgentSessionHost } from '../session-host.js';
 import { mergeProcessEnv } from './acp-metadata-discovery.js';
 
-export function enrichAcpDescriptor(
+export async function enrichAcpDescriptor(
   desc: AcpAgentDescriptor,
   runtimeSettings: RuntimeSettingsStore,
   lifecycleService?: ManagedAcpLifecycleService
-): AcpAgentDescriptor {
+): Promise<AcpAgentDescriptor> {
   if (lifecycleService) {
-    return lifecycleService.enrichDescriptor(desc);
+    return lifecycleService.enrichDescriptorAsync(desc);
   }
   const manifestEntry = getBuiltinManifestEntry(desc.id);
   const detected = detectAgentInstallState({
@@ -44,6 +44,9 @@ export function enrichAcpDescriptor(
     updateAvailable: false,
     ...(detected.resolvedBinaryPath !== undefined
       ? { resolvedBinaryPath: detected.resolvedBinaryPath }
+      : {}),
+    ...(detected.externalBinaryPath !== undefined
+      ? { externalBinaryPath: detected.externalBinaryPath }
       : {}),
     removableConfigPaths: detected.removableConfigPaths,
     registryMirror: mirror
@@ -119,9 +122,8 @@ export function createAcpLifecycleMethods(deps: {
       deps.clearDiagnosticCache(cfg.engineType);
       await deps.sessionHost.evictBridgeEngine(cfg.engineType);
     },
-    evictAndUnregister: async (cfg) => {
+    unregisterBridge: async (cfg) => {
       deps.clearDiagnosticCache(cfg.engineType);
-      await deps.sessionHost.evictBridgeEngine(cfg.engineType);
       await deps.sessionHost.unregisterBridge(cfg.engineType);
     },
     onInstallCompleteEnable: async (id, enableOnComplete) => {

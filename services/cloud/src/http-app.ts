@@ -49,6 +49,14 @@ function parseOptionalAfterSeq(
   });
 }
 
+function tryParseRequestUrl(rawUrl: string | undefined): URL | null {
+  try {
+    return new URL(rawUrl ?? '/', 'http://127.0.0.1');
+  } catch {
+    return null;
+  }
+}
+
 export function handleCloudUpgrade(
   ctx: CloudRouteContext,
   req: IncomingMessage,
@@ -59,53 +67,68 @@ export function handleCloudUpgrade(
     // Guard against abrupt TCP/TLS RSTs prior to handshake completion.
   });
 
-  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-  if (url.pathname !== '/v1/relay') {
-    rejectUpgrade(socket, 404, 'Not Found');
-    return;
-  }
-
-  const token =
-    ctx.extractBearerToken(req) ?? url.searchParams.get('token')?.trim() ?? null;
-  if (!token) {
-    rejectUpgrade(socket, 401, 'Unauthorized');
-    return;
-  }
-
-  const claims = verifyAccessToken(token, ctx.config.jwtSigningKey);
-  if (!claims) {
-    rejectUpgrade(socket, 401, 'Unauthorized');
-    return;
-  }
-
-  const user = ctx.store.getUserById(claims.sub);
-  if (!user) {
-    rejectUpgrade(socket, 401, 'Unauthorized');
-    return;
-  }
-
-  const rawAfterSeq = url.searchParams.get('afterSeq');
-  let afterSeq: number | undefined;
-  if (rawAfterSeq !== null && rawAfterSeq.trim().length > 0) {
-    const parsed = Number(rawAfterSeq.trim());
-    if (!Number.isInteger(parsed) || parsed < 0) {
+  try {
+    const url = tryParseRequestUrl(req.url);
+    if (!url) {
       rejectUpgrade(socket, 400, 'Bad Request');
       return;
     }
-    afterSeq = parsed;
-  }
+    if (url.pathname !== '/v1/relay') {
+      rejectUpgrade(socket, 404, 'Not Found');
+      return;
+    }
 
-  const ws = upgradeToWebSocket(req, socket, head, {
-    maxPayloadBytes: ctx.config.maxWsPayloadBytes
-  });
-  if (!ws) {
-    return;
+    const token =
+      ctx.extractBearerToken(req) ?? url.searchParams.get('token')?.trim() ?? null;
+    if (!token) {
+      rejectUpgrade(socket, 401, 'Unauthorized');
+      return;
+    }
+
+    const claims = verifyAccessToken(token, ctx.config.jwtSigningKey);
+    if (!claims) {
+      rejectUpgrade(socket, 401, 'Unauthorized');
+      return;
+    }
+
+    const user = ctx.store.getUserById(claims.sub);
+    if (!user) {
+      rejectUpgrade(socket, 401, 'Unauthorized');
+      return;
+    }
+
+    const rawAfterSeq = url.searchParams.get('afterSeq');
+    let afterSeq: number | undefined;
+    if (rawAfterSeq !== null && rawAfterSeq.trim().length > 0) {
+      const parsed = Number(rawAfterSeq.trim());
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        rejectUpgrade(socket, 400, 'Bad Request');
+        return;
+      }
+      afterSeq = parsed;
+    }
+
+    const clientIp = ctx.resolveClientIp(req);
+    const admission = ctx.relayHub.canAcceptPreHello(user.userId, clientIp);
+    if (!admission.ok) {
+      rejectUpgrade(socket, 429, 'Too Many Requests');
+      return;
+    }
+
+    const ws = upgradeToWebSocket(req, socket, head, {
+      maxPayloadBytes: ctx.config.maxWsPayloadBytes
+    });
+    if (!ws) {
+      return;
+    }
+    ctx.relayHub.attachConnection(user.userId, ws, {
+      ...(afterSeq !== undefined ? { afterSeq } : {}),
+      clientIp
+    });
+  } catch (err) {
+    console.error('[fugue-cloud] unhandled WS upgrade error:', err);
+    rejectUpgrade(socket, 500, 'Internal Server Error');
   }
-  ctx.relayHub.attachConnection(
-    user.userId,
-    ws,
-    afterSeq !== undefined ? { afterSeq } : {}
-  );
 }
 
 export async function handleCloudHttpRequest(
@@ -121,10 +144,14 @@ export async function handleCloudHttpRequest(
   }
 
   const method = (req.method ?? 'GET').toUpperCase();
-  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-  const path = url.pathname;
+  let path = req.url ?? '/';
 
   try {
+    const url = tryParseRequestUrl(req.url);
+    if (!url) {
+      throw new CloudHttpError(400, 'bad_request', 'Malformed request URL');
+    }
+    path = url.pathname;
     if (method === 'GET' && (path === '/healthz' || path === '/v1/health')) {
       const storageStats = ctx.store.getStorageStats?.();
       ctx.sendJson(req, res, 200, {
@@ -286,14 +313,18 @@ export async function handleCloudHttpRequest(
     });
   } catch (err) {
     if (err instanceof CloudHttpError) {
-      if (err.statusCode === 413 && !res.headersSent && !res.destroyed) {
-        res.setHeader('Connection', 'close');
+      if (!res.headersSent && !res.destroyed) {
+        if (err.statusCode === 413) {
+          res.setHeader('Connection', 'close');
+        }
+        ctx.sendJson(req, res, err.statusCode, {
+          error: err.code,
+          message: err.message,
+          ...(err.details ? err.details : {})
+        });
+      } else if (!res.destroyed && !res.writableEnded) {
+        res.end();
       }
-      ctx.sendJson(req, res, err.statusCode, {
-        error: err.code,
-        message: err.message,
-        ...(err.details ? err.details : {})
-      });
       return;
     }
     console.error(`[fugue-cloud] unhandled HTTP error on ${method} ${path}:`, err);

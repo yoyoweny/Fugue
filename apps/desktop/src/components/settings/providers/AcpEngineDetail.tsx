@@ -28,7 +28,10 @@ import {
   getActionableAcpHint,
   getPresetNaturalDescription
 } from './acp-health';
-import { UninstallManagedAgentModal } from './UninstallManagedAgentModal';
+import {
+  executeUninstallModalConfirm,
+  UninstallManagedAgentModal
+} from './UninstallManagedAgentModal';
 
 export interface AcpEngineDetailProps {
   locale: EffectiveLocale;
@@ -200,7 +203,9 @@ export function AcpEngineDetail({
           progress={activeProgress}
           mirror={effectiveMirror}
           onRetry={(overrideMirror) => {
-            if (activeProgress.operation === 'update' && onUpdateAgent) {
+            if (activeProgress.operation === 'uninstall') {
+              setUninstallModalOpen(true);
+            } else if (activeProgress.operation === 'update' && onUpdateAgent) {
               void onUpdateAgent(overrideMirror);
             } else if (onInstallAgent) {
               void onInstallAgent(overrideMirror);
@@ -383,21 +388,21 @@ export function AcpEngineDetail({
         locale={locale}
         displayName={displayName}
         managedSizeBytes={descriptor?.managedSizeBytes}
+        externalBinaryPath={descriptor?.externalBinaryPath}
         removableConfigPaths={descriptor?.removableConfigPaths}
         busy={uninstallingModal || installState === 'uninstalling'}
         onCancel={() => {
           if (!uninstallingModal) setUninstallModalOpen(false);
         }}
-        onConfirm={async (purgeOfficialConfig) => {
-          if (!onUninstallAgent || uninstallingModal) return;
-          setUninstallingModal(true);
-          try {
-            await onUninstallAgent(purgeOfficialConfig);
-            setUninstallModalOpen(false);
-          } finally {
-            setUninstallingModal(false);
-          }
-        }}
+        onConfirm={(purgeOfficialConfig) =>
+          executeUninstallModalConfirm({
+            onUninstallAgent,
+            purgeOfficialConfig,
+            busy: uninstallingModal,
+            setBusy: setUninstallingModal,
+            setOpen: setUninstallModalOpen
+          })
+        }
       />
     </section>
   );

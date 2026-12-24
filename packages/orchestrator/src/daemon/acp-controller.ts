@@ -114,7 +114,7 @@ export function createDaemonAcpController(deps: {
       : { ...ACP_BRIDGE_CAPABILITIES };
     const peerCollabCapability =
       baseCapabilities.peerCollabCapability ?? resolveEnginePeerCollabCapability(cfg.engineType);
-    return enrichAcpDescriptor({
+    return await enrichAcpDescriptor({
       engineType: cfg.engineType,
       presetId: cfg.presetId,
       id: cfg.id,

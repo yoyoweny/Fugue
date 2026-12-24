@@ -29,56 +29,97 @@ async function ensureDirForFile(fileUri: string): Promise<void> {
  * `expo-secure-store` free of >2 KiB transcript/StateCard payloads on iOS/Android.
  */
 export function createFileSystemDocumentStore(): MobileDocumentStore {
+  const pathLocks = new Map<string, Promise<unknown>>();
+  let writeSeq = 0;
+  let clearEpoch = 0;
+  let clearInFlight: Promise<void> | null = null;
+
+  const withPathLock = <T>(cleanPath: string, task: () => Promise<T>): Promise<T> => {
+    const prev = pathLocks.get(cleanPath) ?? Promise.resolve();
+    const next = prev.then(task, task);
+    const tail = next.then(() => undefined, () => undefined);
+    pathLocks.set(cleanPath, tail);
+    void tail.finally(() => {
+      if (pathLocks.get(cleanPath) === tail) pathLocks.delete(cleanPath);
+    });
+    return next;
+  };
+
   return {
     async readJson<T>(relativePath: string): Promise<T | null> {
       const root = resolveRootUri();
       if (!root) return null;
       const clean = normalizeRelativePath(relativePath);
-      const uri = `${root}${clean}`;
-      try {
-        const info = await FileSystem.getInfoAsync(uri);
-        if (!info.exists || info.isDirectory) return null;
-        const raw = await FileSystem.readAsStringAsync(uri, {
-          encoding: FileSystem.EncodingType.UTF8
-        });
-        if (!raw) return null;
-        return JSON.parse(raw) as T;
-      } catch {
-        return null;
-      }
+      return withPathLock(clean, async () => {
+        const uri = `${root}${clean}`;
+        try {
+          const info = await FileSystem.getInfoAsync(uri);
+          if (!info.exists || info.isDirectory) return null;
+          const raw = await FileSystem.readAsStringAsync(uri, {
+            encoding: FileSystem.EncodingType.UTF8
+          });
+          if (!raw) return null;
+          return JSON.parse(raw) as T;
+        } catch {
+          return null;
+        }
+      });
     },
 
     async writeJson(relativePath: string, value: unknown): Promise<void> {
+      while (clearInFlight) {
+        await clearInFlight.catch(() => undefined);
+      }
       const root = resolveRootUri();
       if (!root) return;
       const clean = normalizeRelativePath(relativePath);
-      const uri = `${root}${clean}`;
-      await ensureDirForFile(uri);
-      const serialized = JSON.stringify(value);
-      const tempUri = `${uri}.tmp`;
-      try {
-        await FileSystem.writeAsStringAsync(tempUri, serialized, {
-          encoding: FileSystem.EncodingType.UTF8
-        });
-        await FileSystem.moveAsync({ from: tempUri, to: uri });
-      } catch {
-        await FileSystem.writeAsStringAsync(uri, serialized, {
-          encoding: FileSystem.EncodingType.UTF8
-        });
-      }
+      const writeEpoch = clearEpoch;
+      return withPathLock(clean, async () => {
+        if (clearEpoch !== writeEpoch) return;
+        const uri = `${root}${clean}`;
+        await ensureDirForFile(uri);
+        if (clearEpoch !== writeEpoch) return;
+        const serialized = JSON.stringify(value);
+        writeSeq += 1;
+        const tempUri = `${uri}.tmp.${Date.now()}.${writeSeq}`;
+        try {
+          await FileSystem.writeAsStringAsync(tempUri, serialized, {
+            encoding: FileSystem.EncodingType.UTF8
+          });
+          if (clearEpoch !== writeEpoch) return;
+          await FileSystem.moveAsync({ from: tempUri, to: uri });
+        } finally {
+          await FileSystem.deleteAsync(tempUri, { idempotent: true }).catch(() => undefined);
+        }
+      });
     },
 
     async deletePath(relativePath: string): Promise<void> {
       const root = resolveRootUri();
       if (!root) return;
       const clean = normalizeRelativePath(relativePath);
-      await FileSystem.deleteAsync(`${root}${clean}`, { idempotent: true }).catch(() => undefined);
+      return withPathLock(clean, async () => {
+        await FileSystem.deleteAsync(`${root}${clean}`, { idempotent: true }).catch(() => undefined);
+      });
     },
 
     async clearAll(): Promise<void> {
-      const root = resolveRootUri();
-      if (!root) return;
-      await FileSystem.deleteAsync(root, { idempotent: true }).catch(() => undefined);
+      clearEpoch += 1;
+      const prev = clearInFlight;
+      let self!: Promise<void>;
+      self = (async () => {
+        if (prev) await prev.catch(() => undefined);
+        const root = resolveRootUri();
+        while (pathLocks.size > 0) {
+          await Promise.allSettled(Array.from(pathLocks.values()));
+        }
+        if (!root) return;
+        await FileSystem.deleteAsync(root, { idempotent: true }).catch(() => undefined);
+      })().finally(() => {
+        if (clearInFlight === self) clearInFlight = null;
+      });
+      clearInFlight = self;
+      await self;
     },
 
     async getStorageStats(): Promise<{ conversationDocCount: number; totalBytes: number }> {

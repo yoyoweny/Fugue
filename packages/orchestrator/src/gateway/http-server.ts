@@ -122,7 +122,9 @@ export class GatewayHttpServer {
     const tryBindPort = (portToTry: number): Promise<number> =>
       new Promise<number>((resolvePort, rejectBind) => {
         const candidate = createServer((req, res) => {
-          void this.handleRequest(req, res, true);
+          void this.handleRequest(req, res, true).catch((err) => {
+            this.handleUnhandledRequestError(res, err);
+          });
         });
         // Prevent Node 22's default 5-min requestTimeout from aborting slow-network managed ACP installs/updates.
         candidate.requestTimeout = 0;
@@ -179,7 +181,9 @@ export class GatewayHttpServer {
     }
 
     this.server = createServer((req, res) => {
-      void this.handleRequest(req, res, false);
+      void this.handleRequest(req, res, false).catch((err) => {
+        this.handleUnhandledRequestError(res, err);
+      });
     });
     // Prevent Node 22's default 5-min requestTimeout from aborting slow-network managed ACP installs/updates.
     this.server.requestTimeout = 0;
@@ -246,7 +250,37 @@ export class GatewayHttpServer {
     });
   }
 
+  private handleUnhandledRequestError(res: ServerResponse, err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err);
+    try {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        writeJson(res, 500, {
+          error: 'INTERNAL_SERVER_ERROR',
+          message: message || 'Unexpected local engine gateway error.'
+        });
+        return;
+      }
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    } catch {
+      try { res.destroy(); } catch { /* ignore */ }
+    }
+  }
+
   private async handleRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    isLanListener = false
+  ): Promise<void> {
+    try {
+      await this.dispatchRequest(req, res, isLanListener);
+    } catch (err) {
+      this.handleUnhandledRequestError(res, err);
+    }
+  }
+
+  private async dispatchRequest(
     req: IncomingMessage,
     res: ServerResponse,
     isLanListener = false

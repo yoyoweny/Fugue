@@ -50,6 +50,7 @@ import {
 } from './inbox-steerer.js';
 import { answerSessionUserChoice, resolveSessionToolApproval } from './interaction-bridge.js';
 import { cloneCanonicalMessages } from './message-helpers.js';
+import { stageRemoteSyncMessagesDuringActiveRun } from './message-merge.js';
 import {
   ensureCrossProjectPeerAccessForAgent,
   grantPeerAccessForAgent,
@@ -288,10 +289,25 @@ export class AgentSessionHost implements SwarmSessionHostBridge {
     return cloneCanonicalMessages(this.orchestrator.store.listAgentMessages(agentId));
   }
 
-  reloadAgentMessagesFromStore(agentId: string): void {
+  reloadAgentMessagesFromStore(
+    agentId: string,
+    newlySyncedRemoteMessages?: readonly CanonicalMessage[]
+  ): void {
     const session = this.state.sessions.get(agentId);
-    if (!session || session.activeRun) return;
+    if (!session) return;
+    if (session.activeRun) {
+      const prePersistedId = session.activeRun.prePersistedUserMessageId;
+      const candidates =
+        newlySyncedRemoteMessages && newlySyncedRemoteMessages.length > 0
+          ? newlySyncedRemoteMessages
+          : this.orchestrator.store
+              .listAgentMessages(agentId)
+              .filter((msg) => !prePersistedId || msg.id !== prePersistedId);
+      stageRemoteSyncMessagesDuringActiveRun(session, candidates);
+      return;
+    }
     session.messages = cloneCanonicalMessages(this.orchestrator.store.listAgentMessages(agentId));
+    if (session.pendingRemoteSyncMessages) session.pendingRemoteSyncMessages.length = 0;
   }
 
   getAgentFileHashTracker(agentId: string): Map<string, string> {

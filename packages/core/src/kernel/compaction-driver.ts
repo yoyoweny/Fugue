@@ -62,6 +62,7 @@ export async function applyTier2ProjectionCompaction(params: {
   model: ModelProfile;
   knowledgeAllowedTiers?: readonly AccessClearanceTier[];
   disableSharedStateCard?: boolean;
+  useIsolatedProjectionCache?: boolean;
   compactFocus?: string;
   signal?: AbortSignal;
   goalAnchor?: SessionGoalAnchor;
@@ -128,11 +129,18 @@ export async function applyTier2ProjectionCompaction(params: {
     await params.deps.anchors.saveStateCard?.(params.projectId, params.sessionId, nextCard);
   }
 
-  if (!params.disableSharedStateCard && newCoveredPrefixLen > 0 && lastCoveredMsg !== undefined) {
+  const allowProjectionCache =
+    !params.disableSharedStateCard || params.useIsolatedProjectionCache === true;
+  const baseScope = computeClearanceCacheScope(
+    params.model.trustDomain,
+    params.knowledgeAllowedTiers
+  );
+  const clearanceScope = params.disableSharedStateCard ? `${baseScope}|isolated` : baseScope;
+  if (allowProjectionCache && newCoveredPrefixLen > 0 && lastCoveredMsg !== undefined) {
     params.projectionCache.set({
       sessionId: params.sessionId,
       effectiveContextLimit: params.model.effectiveContextLimit,
-      clearanceScope: computeClearanceCacheScope(params.model.trustDomain, params.knowledgeAllowedTiers),
+      clearanceScope,
       coveredPrefixLen: newCoveredPrefixLen,
       lastCoveredMessageId: lastCoveredMsg.id,
       coveredThroughTurn,
@@ -178,6 +186,7 @@ export async function* prepareTurnContextProjection(params: {
   model: ModelProfile;
   knowledgeAllowedTiers?: readonly AccessClearanceTier[];
   disableSharedStateCard?: boolean;
+  useIsolatedProjectionCache?: boolean;
   compactFocus?: string;
   signal?: AbortSignal;
   goalAnchor?: SessionGoalAnchor;
@@ -216,10 +225,16 @@ export async function* prepareTurnContextProjection(params: {
     params.sortedToolDefinitions
   );
 
-  const clearanceScope = computeClearanceCacheScope(params.model.trustDomain, params.knowledgeAllowedTiers);
-  const cached = params.disableSharedStateCard
-    ? undefined
-    : params.projectionCache.get(params.sessionId, params.model.effectiveContextLimit, clearanceScope);
+  const allowProjectionCache =
+    !params.disableSharedStateCard || params.useIsolatedProjectionCache === true;
+  const baseScope = computeClearanceCacheScope(
+    params.model.trustDomain,
+    params.knowledgeAllowedTiers
+  );
+  const clearanceScope = params.disableSharedStateCard ? `${baseScope}|isolated` : baseScope;
+  const cached = allowProjectionCache
+    ? params.projectionCache.get(params.sessionId, params.model.effectiveContextLimit, clearanceScope)
+    : undefined;
   const cacheValid =
     cached !== undefined &&
     cached.coveredPrefixLen > 0 &&
@@ -268,6 +283,7 @@ export async function* prepareTurnContextProjection(params: {
           model: params.model,
           ...(params.knowledgeAllowedTiers !== undefined ? { knowledgeAllowedTiers: params.knowledgeAllowedTiers } : {}),
           ...(params.disableSharedStateCard ? { disableSharedStateCard: true } : {}),
+          ...(params.useIsolatedProjectionCache ? { useIsolatedProjectionCache: true } : {}),
           compactFocus: params.compactFocus,
           signal: params.signal,
           goalAnchor: params.goalAnchor,
@@ -332,6 +348,7 @@ export async function* prepareTurnContextProjection(params: {
         model: params.model,
         ...(params.knowledgeAllowedTiers !== undefined ? { knowledgeAllowedTiers: params.knowledgeAllowedTiers } : {}),
         ...(params.disableSharedStateCard ? { disableSharedStateCard: true } : {}),
+        ...(params.useIsolatedProjectionCache ? { useIsolatedProjectionCache: true } : {}),
         compactFocus: params.compactFocus,
         signal: params.signal,
         goalAnchor: params.goalAnchor,

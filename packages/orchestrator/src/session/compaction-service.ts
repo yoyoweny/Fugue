@@ -3,6 +3,7 @@ import { formatStateCardMarkdown } from '@fugue/client-core';
 import {
   cloneAnchoredStateCard,
   NativeRuntimeKernel,
+  SessionProjectionCache,
   type DynamicTokenEstimator,
   type RuntimeKernelOptions
 } from '@fugue/core';
@@ -209,6 +210,7 @@ export async function compactAgentSession(
       });
 
       session.projectionCache.clearSession(agent.agentId);
+      session.isolatedProjectionCache?.clearSession(agent.agentId);
       return {
         empty: false as const,
         beforeTokens,
@@ -333,7 +335,11 @@ export async function compactAgentSession(
       tokenEstimator: deps.getTokenEstimatorForModel(model.id),
       ...(shareCrossEngineMemory
         ? { projectionCache: session.projectionCache }
-        : { disableSharedStateCard: true }),
+        : {
+            disableSharedStateCard: true,
+            isolatedProjectionCache:
+              (session.isolatedProjectionCache ??= new SessionProjectionCache())
+          }),
       seq: deps.orchestrator.getLatestEventSeq(project.projectId)
     })
   );

@@ -134,6 +134,17 @@ export function toggleStoreDirectModelEnabled(
   });
 }
 
+function isProviderCallStale(
+  store: MobileStoreInternals,
+  startEpoch: number,
+  startUserId: string | undefined
+): boolean {
+  return (
+    store.authEpoch !== startEpoch ||
+    (Boolean(startUserId) && store.snapshot.authSession?.user?.userId !== startUserId)
+  );
+}
+
 export async function fetchStoreModelsForProvider(
   store: MobileStoreInternals,
   slotId: DirectVendorSlotId
@@ -143,9 +154,13 @@ export async function fetchStoreModelsForProvider(
     store.raiseUiError('ERR_MISSING_API_KEY', { provider: slotId });
     throw new Error(`API key not configured for ${slotId}`);
   }
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const isStale = () => isProviderCallStale(store, startEpoch, startUserId);
 
   try {
     const fetched = await store.directClient.fetchModels(credential);
+    if (isStale()) return [];
     const existingById = new Map<string, MobileDirectModelSpec>();
     for (const m of store.snapshot.directModels) {
       existingById.set(m.modelId, m);
@@ -172,6 +187,7 @@ export async function fetchStoreModelsForProvider(
     });
     return fetched;
   } catch (err) {
+    if (isStale()) return [];
     const code = store.classifyErrorCode(err, 'ERR_NETWORK');
     store.recordLog(
       'provider',
@@ -193,8 +209,12 @@ export async function testStoreProviderConnection(
     store.raiseUiError('ERR_MISSING_API_KEY', { provider: slotId });
     throw new Error(`API key not configured for ${slotId}`);
   }
+  const startEpoch = store.authEpoch;
+  const startUserId = store.snapshot.authSession?.user?.userId;
+  const isStale = () => isProviderCallStale(store, startEpoch, startUserId);
   try {
     const res = await store.directClient.testConnectivity(credential, store.nowFn);
+    if (isStale()) return { ok: false, latencyMs: 0, modelCount: 0 };
     store.recordLog(
       'provider',
       'info',
@@ -203,6 +223,7 @@ export async function testStoreProviderConnection(
     store.clearUiError();
     return res;
   } catch (err) {
+    if (isStale()) return { ok: false, latencyMs: 0, modelCount: 0 };
     const code = store.classifyErrorCode(err, 'ERR_NETWORK');
     store.recordLog(
       'provider',

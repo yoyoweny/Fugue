@@ -287,6 +287,7 @@ describe('Phase U5 Round 2 — Security P0s & Data-Flow P1s', () => {
     // P1-1: transient 500 must NOT fallback to legacy syncAllDomains; 404 DOES
     rebooted.setAuthSession({ accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 900_000, serverUrl: 'https://cloud.fugue.test', user: { userId: 'u', email: 'u@f.t', displayName: 'U', providers: ['email'], createdAt: 1 } });
     (rebooted as unknown as { e2eePassphrase: string }).e2eePassphrase = 'p';
+    rebooted.updateSnapshot({ e2eeUnlocked: true }, false);
     deltaPullStatus = 500;
     await rebooted.flushAndPullDeltasBestEffort();
     expect(legacyPulledCount).toBe(0);
@@ -622,6 +623,7 @@ describe('Phase U5 Round 2 — Security P0s & Data-Flow P1s', () => {
 
     // Trigger in-flight pullRemoteDeltas for A, then logout mid-await!
     (store as unknown as { e2eePassphrase: string }).e2eePassphrase = passA;
+    store.updateSnapshot({ e2eeUnlocked: true }, false);
     const pullP = store.pullRemoteDeltas();
     while (!gatePull) await new Promise((r) => setTimeout(r, 5));
     await store.logout();
@@ -644,6 +646,7 @@ describe('Phase U5 Round 2 — Security P0s & Data-Flow P1s', () => {
     releasePull = true;
     store.setAuthSession(sessA);
     (store as unknown as { e2eePassphrase: string }).e2eePassphrase = passA;
+    store.updateSnapshot({ e2eeUnlocked: true }, false);
     store.recordLocalLwwAndEnqueue({
       itemKind: 'conversation_meta',
       itemKey: 'conv_push_A',
@@ -661,6 +664,7 @@ describe('Phase U5 Round 2 — Security P0s & Data-Flow P1s', () => {
     releasePush = true;
     store.setAuthSession(sessA);
     (store as unknown as { e2eePassphrase: string }).e2eePassphrase = passA;
+    store.updateSnapshot({ e2eeUnlocked: true }, false);
     const frameP = store.ingestSyncDeltaFrame({
       type: 'sync.delta',
       serverTimeMs: 55_000,
@@ -681,6 +685,7 @@ describe('Phase U5 Round 2 — Security P0s & Data-Flow P1s', () => {
     // In-flight legacy syncAllDomains interrupted by A -> B switch
     store.setAuthSession(sessA);
     (store as unknown as { e2eePassphrase: string }).e2eePassphrase = passA;
+    store.updateSnapshot({ e2eeUnlocked: true }, false);
     const legacyP = store.syncAllDomains();
     while (!gateLegacy) await new Promise((r) => setTimeout(r, 5));
     store.setAuthSession(sessB);

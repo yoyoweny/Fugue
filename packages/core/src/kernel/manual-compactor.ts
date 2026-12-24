@@ -108,7 +108,12 @@ export async function compactSessionCore(
 
   const focusInstruction =
     input.focusInstruction?.trim() || input.compactFocus?.trim() || undefined;
-  const projectionCache = input.projectionCache ?? options.projectionCache;
+  const useIsolatedProjectionCache = Boolean(
+    input.disableSharedStateCard && input.isolatedProjectionCache !== undefined
+  );
+  const projectionCache = input.disableSharedStateCard
+    ? input.isolatedProjectionCache
+    : (input.projectionCache ?? options.projectionCache);
 
   if (repairedInputMessages.length === 0) {
     const unchangedCard: AnchoredStateCard = priorCardSnapshot ?? {
@@ -189,16 +194,19 @@ export async function compactSessionCore(
     await deps.anchors.saveStateCard?.(input.projectId, sessionId, nextStateCard);
   }
 
-  if (!input.disableSharedStateCard && projectionCache !== undefined && split.deltaMessages.length > 0) {
+  const allowProjectionCache = !input.disableSharedStateCard || useIsolatedProjectionCache;
+  const baseScope = computeClearanceCacheScope(
+    input.model.trustDomain,
+    input.knowledgeAllowedTiers
+  );
+  const clearanceScope = input.disableSharedStateCard ? `${baseScope}|isolated` : baseScope;
+  if (allowProjectionCache && projectionCache !== undefined && split.deltaMessages.length > 0) {
     const lastCoveredMsg = split.deltaMessages[split.deltaMessages.length - 1];
     if (lastCoveredMsg !== undefined) {
       projectionCache.set({
         sessionId,
         effectiveContextLimit: input.model.effectiveContextLimit,
-        clearanceScope: computeClearanceCacheScope(
-          input.model.trustDomain,
-          input.knowledgeAllowedTiers
-        ),
+        clearanceScope,
         coveredPrefixLen: split.deltaMessages.length,
         lastCoveredMessageId: lastCoveredMsg.id,
         coveredThroughTurn: nextStateCard.coveredThroughTurn ?? maxDeltaTurn,
